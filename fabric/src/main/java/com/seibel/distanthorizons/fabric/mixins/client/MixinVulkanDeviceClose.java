@@ -2,6 +2,7 @@ package com.seibel.distanthorizons.fabric.mixins.client;
 
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkProbe;
+import com.seibel.distanthorizons.fabric.rawvk.RawVkDhTerrainRenderer;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkRuntime;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -16,6 +17,7 @@ public abstract class MixinVulkanDeviceClose
 	private void rawvk$release(CallbackInfo ci)
 	{
 		RawVkProbe.release();
+		RawVkDhTerrainRenderer.INSTANCE.release();
 		RawVkRuntime.setDevice(null);
 	}
 }

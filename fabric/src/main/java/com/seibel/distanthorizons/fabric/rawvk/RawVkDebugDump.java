@@ -1,0 +1,304 @@
+package com.seibel.distanthorizons.fabric.rawvk;
+
+import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import com.seibel.distanthorizons.common.render.blaze.BlazeDhMetaRenderer;
+import com.seibel.distanthorizons.common.render.blaze.wrappers.texture.BlazeTextureWrapper;
+import com.seibel.distanthorizons.core.logging.DhLogger;
+import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.ByteBuffer;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.minecraft.client.gui.screens.PauseScreen;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.util.Util;
+
+/**
+ * Debug-only readback of the DH color + depth textures (plus a full MC screenshot).
+ * Triggered by {@code <gameDir>/rawvk.trigger}, or automatically via -Drawvk.dumpAt=N.
+ * Also hosts the optional camera/time lock (-Drawvk.lockView) used for Blaze-vs-raw parity runs.
+ */
+public final class RawVkDebugDump
+{
+	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
+	private static volatile boolean dumping = false;
+	/** -Drawvk.dumpAt=N: dump after N active frames (auto mode); -1 disables */
+	private static final int DUMP_AT = Integer.getInteger("rawvk.dumpAt", -1);
+	private static final boolean AUTO_EXIT = Boolean.getBoolean("rawvk.autoExit");
+ 	/** opt-in: poll <gameDir>/rawvk.trigger each frame (default off to keep normal frames syscall-free) */
+ 	private static final boolean TRIGGER_FILE = Boolean.getBoolean("rawvk.triggerFile");
+	private static final boolean LOCK_VIEW = Boolean.getBoolean("rawvk.lockView");
+	private static final float LOCK_YAW = Float.parseFloat(System.getProperty("rawvk.lockYaw", "0"));
+	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", "15"));
+	private static int activeFrames = 0;
+	private static boolean dumpRequested = false;
+	private static int framesSinceDump = 0;
+	private static boolean lockHasPos = false;
+	private static double lockX;
+	private static double lockY;
+	private static double lockZ;
+
+	private RawVkDebugDump() { }
+
+	/** Called at the end of Minecraft.tick(); only does work when -Drawvk.lockView is set. */
+	public static void lockBeforeRender()
+	{
+		if (!LOCK_VIEW)
+		{
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.gui.screen() instanceof PauseScreen)
+		{
+			mc.gui.setScreen(null);
+		}
+		LocalPlayer player = mc.player;
+		if (player == null)
+		{
+			return;
+		}
+		if (!lockHasPos)
+		{
+			lockX = player.getX();
+			lockY = player.getY();
+			lockZ = player.getZ();
+			lockHasPos = true;
+			LOGGER.info("[rawvk] lock view pos=" + lockX + "," + lockY + "," + lockZ
+					+ " yaw=" + LOCK_YAW + " pitch=" + LOCK_PITCH);
+		}
+		player.setPos(lockX, lockY, lockZ);
+		player.setDeltaMovement(0.0, 0.0, 0.0);
+		player.setYRot(LOCK_YAW);
+		player.setXRot(LOCK_PITCH);
+		player.setYHeadRot(LOCK_YAW);
+	}
+
+	public static void tick()
+	{
+		if (dumping)
+		{
+			return;
+		}
+		BlazeTextureWrapper colorWrapper = BlazeDhMetaRenderer.INSTANCE.dhColorTextureWrapper;
+		if (colorWrapper == null || colorWrapper.isEmpty())
+		{
+			return;
+		}
+		if (DUMP_AT >= 0)
+		{
+			if (!dumpRequested)
+			{
+				if (++activeFrames < DUMP_AT)
+				{
+					return;
+				}
+				dumpRequested = true;
+			}
+			else
+			{
+				if (AUTO_EXIT && ++framesSinceDump >= 60)
+				{
+					framesSinceDump = Integer.MIN_VALUE;
+					Minecraft mc = Minecraft.getInstance();
+					mc.execute(mc::stop);
+				}
+				return;
+			}
+		}
+		else
+		{
+ 			if (!TRIGGER_FILE)
+ 			{
+ 				return;
+ 			}
+			File trigger = new File(gameDir(), "rawvk.trigger");
+			if (!trigger.isFile())
+			{
+				return;
+			}
+			if (!trigger.delete())
+			{
+				return;
+			}
+		}
+		if (!(colorWrapper.getTextureView() instanceof VulkanGpuTextureView colorView))
+		{
+			return;
+		}
+		VulkanGpuTexture colorTexture = colorView.texture();
+		int width = colorWrapper.getWidth();
+		int height = colorWrapper.getHeight();
+		if (colorTexture == null || colorTexture.isClosed() || width <= 0 || height <= 0)
+		{
+			return;
+		}
+		dumping = true;
+		try
+		{
+			dumpColorTexture(colorTexture, width, height);
+			dumpDepthTexture(width, height);
+			takeScreenshot();
+			Util.ioPool().execute(() -> dumping = false);
+		}
+		catch (Throwable t)
+		{
+			LOGGER.error("[rawvk] debug dump failed", t);
+			dumping = false;
+		}
+	}
+
+	private static void dumpColorTexture(VulkanGpuTexture texture, int width, int height)
+	{
+		int blockSize = texture.getFormat().blockSize();
+		GpuBuffer buffer = RenderSystem.getDevice().createBuffer(() -> "rawvk dump buffer", 9, (long)width * height * blockSize);
+		RenderSystem.getDevice().createCommandEncoder().copyTextureToBuffer(
+				texture, buffer, 0L, 0);
+		RenderSystem.queueFencedTask(() -> {
+			try (GpuBufferSlice.MappedView view = buffer.map(true, false))
+			{
+				ByteBuffer data = view.data();
+				NativeImage image = new NativeImage(width, height, false);
+				int magentaCount = 0;
+				long sum = 0;
+				for (int y = 0; y < height; y++)
+				{
+					for (int x = 0; x < width; x++)
+					{
+						int argb = data.getInt((x + y * width) * blockSize);
+						int r = (argb >> 16) & 0xFF;
+						int g = (argb >> 8) & 0xFF;
+						int b = argb & 0xFF;
+						if (r > 128 && g < 80 && b > 128)
+						{
+							magentaCount++;
+						}
+						sum += r + g + b;
+						image.setPixelABGR(x, height - y - 1, argb | 0xFF000000);
+					}
+				}
+				int total = width * height;
+				LOGGER.info("[rawvk] dh color dump: " + width + "x" + height + " magentaPixels=" + magentaCount + "/" + total
+						+ " meanRgb=" + Math.round(sum / (double)(total * 3) * 100.0) / 100.0);
+				ByteBuffer raw = data.duplicate();
+				byte[] rawBytes = new byte[raw.remaining()];
+				raw.get(rawBytes);
+				writeBytesAsync(rawBytes, new File(gameDir(), "rawvk-dump/dh-color.rgba"));
+				writeAsync(image, new File(gameDir(), "rawvk-dump/dh-color.png"));
+			}
+			finally
+			{
+				buffer.close();
+			}
+		});
+	}
+
+	private static void dumpDepthTexture(int width, int height)
+	{
+		BlazeTextureWrapper depthWrapper = BlazeDhMetaRenderer.INSTANCE.dhDepthTextureWrapper;
+		if (depthWrapper == null || depthWrapper.isEmpty() || !(depthWrapper.getTextureView() instanceof VulkanGpuTextureView depthView))
+		{
+			return;
+		}
+		VulkanGpuTexture depthTexture = depthView.texture();
+		if (depthTexture == null || depthTexture.isClosed())
+		{
+			return;
+		}
+		int blockSize = depthTexture.getFormat().blockSize();
+		GpuBuffer buffer = RenderSystem.getDevice().createBuffer(() -> "rawvk depth dump buffer", 9, (long)width * height * blockSize);
+		RenderSystem.getDevice().createCommandEncoder().copyTextureToBuffer(depthTexture, buffer, 0L, 0);
+		RenderSystem.queueFencedTask(() -> {
+			try (GpuBufferSlice.MappedView view = buffer.map(true, false))
+			{
+				ByteBuffer data = view.data();
+				int nonZero = 0;
+				float min = Float.MAX_VALUE;
+				float max = 0.0f;
+				for (int i = 0; i < width * height; i++)
+				{
+					float d = data.getFloat(i * blockSize);
+					if (d != 0.0f)
+					{
+						nonZero++;
+					}
+					if (d < min) min = d;
+					if (d > max) max = d;
+				}
+				LOGGER.info("[rawvk] dh depth dump: nonZero=" + nonZero + "/" + (width * height) + " min=" + min + " max=" + max);
+				ByteBuffer raw = data.duplicate();
+				byte[] rawBytes = new byte[raw.remaining()];
+				raw.get(rawBytes);
+				writeBytesAsync(rawBytes, new File(gameDir(), "rawvk-dump/dh-depth.f32"));
+			}
+			finally
+			{
+				buffer.close();
+			}
+		});
+	}
+
+	private static void takeScreenshot()
+	{
+		Minecraft mc = Minecraft.getInstance();
+		Screenshot.grab(mc.gameDirectory, "rawvk-mc.png", mc.gameRenderer.mainRenderTarget(), 1,
+				component -> LOGGER.info("[rawvk] screenshot: " + component.getString()));
+	}
+
+	private static File gameDir()
+	{
+		return Minecraft.getInstance().gameDirectory;
+	}
+
+	private static void writeAsync(NativeImage image, File file)
+	{
+		Util.ioPool().execute(() -> {
+			try
+			{
+				File parent = file.getParentFile();
+				if (parent != null)
+				{
+					parent.mkdirs();
+				}
+				image.writeToFile(file);
+				LOGGER.info("[rawvk] wrote " + file.getAbsolutePath());
+			}
+			catch (Throwable t)
+			{
+				LOGGER.error("[rawvk] failed to write " + file, t);
+			}
+			finally
+			{
+				image.close();
+			}
+		});
+	}
+
+	private static void writeBytesAsync(byte[] bytes, File file)
+	{
+		Util.ioPool().execute(() -> {
+			try
+			{
+				File parent = file.getParentFile();
+				if (parent != null)
+				{
+					parent.mkdirs();
+				}
+				try (FileOutputStream out = new FileOutputStream(file))
+				{
+					out.write(bytes);
+				}
+				LOGGER.info("[rawvk] wrote " + file.getAbsolutePath());
+			}
+			catch (Throwable t)
+			{
+				LOGGER.error("[rawvk] failed to write " + file, t);
+			}
+		});
+	}
+}

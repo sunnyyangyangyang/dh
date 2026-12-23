@@ -31,7 +31,9 @@
     "client.MixinVulkanBackend",
     "client.MixinVulkanFeatureSets",
     "client.MixinVulkanCommandEncoderAccessor",
-    "client.MixinVulkanDeviceClose"
+    "client.MixinVulkanDeviceClose",
+    "client.MixinBlazeDhRenderApiDefinition"
+    ,"client.MixinMinecraftRawVkDebug"
   ],
   "server": [],
   "injectors": {

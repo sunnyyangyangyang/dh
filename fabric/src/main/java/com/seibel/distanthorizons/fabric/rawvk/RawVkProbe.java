@@ -51,7 +51,7 @@ public final class RawVkProbe
 {
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
 	
-	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.probe", "true"));
+	private static final boolean ENABLED = "true".equals(System.getProperty("rawvk.probe", "false"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
 	private static final String PROBE_SPV = "/assets/distanthorizons/shaders/rawvk/probe.spv";
@@ -63,7 +63,9 @@ public final class RawVkProbe
 	private static long renderPass = 0L;
 	private static long framebuffer = 0L;
 	private static int currentFormat = 0;
+	private static int currentDepthFormat = 0;
 	private static long currentColorView = 0L;
+	private static long currentDepthView = 0L;
 	private static int currentWidth = 0;
 	private static int currentHeight = 0;
 	
@@ -91,13 +93,28 @@ public final class RawVkProbe
 			{
 				return;
 			}
+			BlazeTextureWrapper depthWrapper = BlazeDhMetaRenderer.INSTANCE.dhDepthTextureWrapper;
+			if (depthWrapper == null || depthWrapper.isEmpty())
+			{
+				return;
+			}
 			GpuTextureView textureView = colorWrapper.getTextureView();
 			if (!(textureView instanceof VulkanGpuTextureView colorView))
 			{
 				return;
 			}
+			GpuTextureView depthTextureView = depthWrapper.getTextureView();
+			if (!(depthTextureView instanceof VulkanGpuTextureView depthView))
+			{
+				return;
+			}
 			VulkanGpuTexture colorTexture = colorView.texture();
 			if (colorTexture == null || colorTexture.isClosed())
+			{
+				return;
+			}
+			VulkanGpuTexture depthTexture = depthView.texture();
+			if (depthTexture == null || depthTexture.isClosed())
 			{
 				return;
 			}
@@ -117,13 +134,14 @@ public final class RawVkProbe
 			
 			VkDevice vk = device.vkDevice();
 			int colorFormat = VulkanConst.toVk(colorTexture.getFormat());
-			ensure(vk, colorFormat, colorView.vkImageView(), width, height);
+			int depthFormat = VulkanConst.toVk(depthTexture.getFormat());
+			ensure(vk, colorFormat, colorView.vkImageView(), depthFormat, depthView.vkImageView(), width, height);
 			record(commandBuffer, width, height);
 			
 			if (!announced)
 			{
 				announced = true;
-				LOGGER.info("[rawvk] probe pass active: " + width + "x" + height + " format=" + colorFormat);
+				LOGGER.info("[rawvk] probe pass active: " + width + "x" + height + " format=" + colorFormat + " depthFormat=" + depthFormat);
 			}
 		}
 		catch (Throwable t)
@@ -133,19 +151,22 @@ public final class RawVkProbe
 		}
 	}
 	
-	private static void ensure(VkDevice vk, int colorFormat, long colorView, int width, int height)
+	private static void ensure(VkDevice vk, int colorFormat, long colorView, int depthFormat, long depthView, int width, int height)
 	{
-		if (pipeline == 0L || currentFormat != colorFormat)
+		if (pipeline == 0L || currentFormat != colorFormat || currentDepthFormat != depthFormat)
 		{
 			destroySceneObjects(vk);
-			createRenderPass(vk, colorFormat);
+			createRenderPass(vk, colorFormat, depthFormat);
 			createPipeline(vk);
 			currentFormat = colorFormat;
+			currentDepthFormat = depthFormat;
 			currentColorView = 0L;
+			currentDepthView = 0L;
 		}
 		
 		if (framebuffer == 0L
 				|| currentColorView != colorView
+				|| currentDepthView != depthView
 				|| currentWidth != width
 				|| currentHeight != height)
 		{
@@ -154,20 +175,30 @@ public final class RawVkProbe
 				VK12.vkDestroyFramebuffer(vk, framebuffer, null);
 				framebuffer = 0L;
 			}
-			createFramebuffer(vk, colorView, width, height);
+			createFramebuffer(vk, colorView, depthView, width, height);
 			currentColorView = colorView;
+			currentDepthView = depthView;
 			currentWidth = width;
 			currentHeight = height;
 		}
 	}
 	
-	private static void createRenderPass(VkDevice vk, int colorFormat)
+	private static void createRenderPass(VkDevice vk, int colorFormat, int depthFormat)
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
-			VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(1, stack);
+			VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
 			attachments.get(0)
 					.format(colorFormat)
+					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
+					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
+					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
+					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
+					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
+					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+			attachments.get(1)
+					.format(depthFormat)
 					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
 					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
 					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
@@ -178,21 +209,24 @@ public final class RawVkProbe
 			
 			VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
 			colorRef.get(0).attachment(0).layout(VK12.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+			VkAttachmentReference.Buffer depthRef = VkAttachmentReference.calloc(1, stack);
+			depthRef.get(0).attachment(1).layout(VK12.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 			
 			VkSubpassDescription.Buffer subpass = VkSubpassDescription.calloc(1, stack);
 			subpass.get(0)
 					.pipelineBindPoint(VK12.VK_PIPELINE_BIND_POINT_GRAPHICS)
 					.colorAttachmentCount(1)
-					.pColorAttachments(colorRef);
+					.pColorAttachments(colorRef)
+					.pDepthStencilAttachment(depthRef.get(0));
 			
 			VkSubpassDependency.Buffer dependency = VkSubpassDependency.calloc(1, stack);
 			dependency.get(0)
 					.srcSubpass(VK12.VK_SUBPASS_EXTERNAL)
 					.dstSubpass(0)
-					.srcStageMask(VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-					.dstStageMask(VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-					.srcAccessMask(VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-					.dstAccessMask(VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+					.srcStageMask(VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+					.dstStageMask(VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK12.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+					.srcAccessMask(VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+					.dstAccessMask(VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
 			
 			VkRenderPassCreateInfo info = VkRenderPassCreateInfo.calloc(stack)
 					.sType$Default()
@@ -205,15 +239,15 @@ public final class RawVkProbe
 		}
 	}
 	
-	private static void createFramebuffer(VkDevice vk, long colorView, int width, int height)
+	private static void createFramebuffer(VkDevice vk, long colorView, long depthView, int width, int height)
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
 			VkFramebufferCreateInfo info = VkFramebufferCreateInfo.calloc(stack)
 					.sType$Default()
 					.renderPass(renderPass)
-					.attachmentCount(1)
-					.pAttachments(stack.longs(colorView))
+					.attachmentCount(2)
+					.pAttachments(stack.longs(colorView, depthView))
 					.width(width)
 					.height(height)
 					.layers(1);
@@ -261,19 +295,14 @@ public final class RawVkProbe
 					.rasterizationSamples(VK12.VK_SAMPLE_COUNT_1_BIT);
 			var depthStencil = VkPipelineDepthStencilStateCreateInfo.calloc(stack)
 					.sType$Default()
-					.depthTestEnable(false)
-					.depthWriteEnable(false)
+					.depthTestEnable(true)
+					.depthWriteEnable(true)
+					.depthCompareOp(VK12.VK_COMPARE_OP_ALWAYS)
 					.stencilTestEnable(false);
 			VkPipelineColorBlendAttachmentState.Buffer blend = VkPipelineColorBlendAttachmentState.calloc(1, stack);
 			blend.get(0)
-					.blendEnable(true)
-					.colorWriteMask(0xF)
-					.srcColorBlendFactor(VK12.VK_BLEND_FACTOR_SRC_ALPHA)
-					.dstColorBlendFactor(VK12.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
-					.colorBlendOp(VK12.VK_BLEND_OP_ADD)
-					.srcAlphaBlendFactor(VK12.VK_BLEND_FACTOR_ONE)
-					.dstAlphaBlendFactor(VK12.VK_BLEND_FACTOR_ZERO)
-					.alphaBlendOp(VK12.VK_BLEND_OP_ADD);
+					.blendEnable(false)
+					.colorWriteMask(0xF);
 			var colorBlend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
 					.sType$Default()
 					.attachmentCount(1)
@@ -378,7 +407,9 @@ public final class RawVkProbe
 			renderPass = 0L;
 		}
 		currentFormat = 0;
+		currentDepthFormat = 0;
 		currentColorView = 0L;
+		currentDepthView = 0L;
 		currentWidth = 0;
 		currentHeight = 0;
 	}

@@ -119,6 +119,15 @@ tasks.named('runClient') {
 }
 
 sourcesJar {
+// dev-only: forward -Drawvk.* properties from Gradle to the runClient JVM (e.g. -Drawvk.terrain=false)
+tasks.matching { it.name == 'runClient' }.configureEach {
+    gradle.startParameter.systemPropertiesArgs.each { k, v ->
+        if (k.startsWith('rawvk.')) {
+            jvmArgs "-D${k}=${v}".toString()
+        }
+    }
+}
+
     def commonSources = project(":common").sourcesJar
     dependsOn commonSources
     from commonSources.archiveFile.map { zipTree(it) }
