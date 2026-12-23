@@ -65,12 +65,50 @@ dependencies {
 
 // ==================== Tasks ====================
 
+// --- Raw VK 实验：Slang -> SPIR-V（构建期离线编译）---
+def rawVkSlangcProperty = rootProject.findProperty('dhSlangc')
+def rawVkSlangc = rawVkSlangcProperty != null
+        ? file(rawVkSlangcProperty)
+        : rootProject.file('tools/slangc/2026.21/bin/slangc')
+
+tasks.register('compileRawVkSlang') {
+    group = 'build'
+    description = 'Compile raw VK Slang shaders to SPIR-V'
+    def srcDir = file('src/main/slang')
+    def outDir = layout.buildDirectory.dir('rawvk-slang')
+    inputs.dir(srcDir)
+    inputs.property('slangc', rawVkSlangc.absolutePath)
+    outputs.dir(outDir)
+    doLast {
+        if (!rawVkSlangc.canExecute()) {
+            throw new GradleException("slangc not found or not executable: " + rawVkSlangc + " (pass -PdhSlangc=/path/to/slangc)")
+        }
+        def out = outDir.get().asFile
+        out.mkdirs()
+        srcDir.listFiles().findAll { it.name.endsWith('.slang') }.sort { it.name }.each { src ->
+            def target = new File(out, src.name.replaceAll(/\.slang$/, '.spv'))
+            def result = providers.exec {
+                commandLine rawVkSlangc.absolutePath, src.absolutePath,
+                        '-target', 'spirv', '-emit-spirv-directly', '-profile', 'spirv_1_5',
+                        '-O2', '-o', target.absolutePath
+            }.result.get()
+            if (result.exitValue != 0 || !target.exists()) {
+                throw new GradleException("Slang compile failed: " + src.name)
+            }
+        }
+    }
+}
+
 task deleteResources(type: Delete) {
     delete file("build/resources/main")
 }
 
 processResources {
     dependsOn(copyCoreResources)
+    dependsOn(tasks.named('compileRawVkSlang'))
+    from(layout.buildDirectory.dir('rawvk-slang')) {
+        into 'assets/distanthorizons/shaders/rawvk'
+    }
     // dependsOn(copyCommonLoaderResources)
 }
 

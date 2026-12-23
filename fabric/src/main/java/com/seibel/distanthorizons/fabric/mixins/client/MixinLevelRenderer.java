@@ -77,6 +77,7 @@ import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 #else
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.seibel.distanthorizons.common.render.blaze.apply.BlazeDhMcCompositeRenderer;
+import com.seibel.distanthorizons.fabric.rawvk.RawVkProbe;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 #endif
@@ -368,6 +369,8 @@ public class MixinLevelRenderer
 		ClientApi.RENDER_STATE.canRenderOrThrow();
 		
 		ClientApi.INSTANCE.renderLods();
+		// raw VK 实验探针：在 DH 自己的颜色/深度纹理上追加一个 Slang 三角形，验证互操作
+		RawVkProbe.render();
 	}
 	
 	/**

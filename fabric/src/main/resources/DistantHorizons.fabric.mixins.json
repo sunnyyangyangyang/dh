@@ -27,7 +27,11 @@
     "client.MixinOptionsScreen",
     "client.MixinSharedConstants",
     "client.MixinProjectionMatrixBuffer",
-    "client.MixinMain"
+    "client.MixinMain",
+    "client.MixinVulkanBackend",
+    "client.MixinVulkanFeatureSets",
+    "client.MixinVulkanCommandEncoderAccessor",
+    "client.MixinVulkanDeviceClose"
   ],
   "server": [],
   "injectors": {
