@@ -35,13 +35,21 @@ struct FragUniformBlock
     int uNoiseEnabled;
 };
 
-[[vk::binding(0, 0)]] ConstantBuffer<VertUniqueUniformBlock> vertUnique;
-[[vk::binding(1, 0)]] ConstantBuffer<VertSharedUniformBlock> vertShared;
-[[vk::binding(2, 0)]] ConstantBuffer<FragUniformBlock> fragUniform;
-[[vk::binding(3, 0)]] Sampler2D uLightMap;
-[[vk::binding(4, 0)]] Sampler2D uBlockAtlas;
-[[vk::binding(5, 0)]] Sampler2D uQuadRecords;
-[[vk::binding(6, 0)]] Buffer<uint4> uModelQuadTable;
+// Per-draw data travels through descriptor-heap push data (vkCmdPushDataEXT).
+// uint2.x is the descriptor index in the bound resource/sampler heap; .y is 0.
+struct TerrainRoot
+{
+    VertSharedUniformBlock vertShared;
+    FragUniformBlock fragUniform;
+    int4 modelOffset;
+    uint2 lightMapImage;
+    uint2 lightMapSampler;
+    uint2 atlasImage;
+    uint2 atlasSampler;
+    uint2 quadRecords;
+    uint2 modelTable;
+};
+[[vk::push_constant]] TerrainRoot root;
 
 // the same as LodQuadBuilder.RECORD_TEXTURE_WIDTH
 static const int DH_QUAD_RECORD_TEXTURE_WIDTH = 1024;
@@ -79,7 +87,8 @@ struct DhVertex
 
 float4 dh_fetchRecordTexel(int texelIndex)
 {
-    return uQuadRecords.Load(int3(texelIndex % DH_QUAD_RECORD_TEXTURE_WIDTH, texelIndex / DH_QUAD_RECORD_TEXTURE_WIDTH, 0));
+    DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)root.quadRecords;
+    return (*tex).Load(int3(texelIndex % DH_QUAD_RECORD_TEXTURE_WIDTH, texelIndex / DH_QUAD_RECORD_TEXTURE_WIDTH, 0));
 }
 
 uint2 dh_unpackRgba16Words(float4 texel)
@@ -101,7 +110,8 @@ void dh_readRecord(int recordIndex, out uint4 firstWords, out uint4 lastWords)
 
 uint4 dh_readModelCorner(int entryIndex, int corner)
 {
-    return uModelQuadTable[entryIndex * 4 + corner];
+    DescriptorHandle<StructuredBuffer<uint4>> table = (DescriptorHandle<StructuredBuffer<uint4>>)root.modelTable;
+    return (*table)[entryIndex * 4 + corner];
 }
 
 float4 dh_unpackColor(uint word)

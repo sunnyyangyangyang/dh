@@ -1,10 +1,6 @@
 #include "dh_gpu_types.slangh"
 
-[[vk::binding(6, 0)]] RWStructuredBuffer<DrawItem> uItems;
-[[vk::binding(8, 0)]] RWStructuredBuffer<uint> uVisibleCount;
-[[vk::binding(9, 0)]] StructuredBuffer<SceneNode> uScene;
-[[vk::binding(10, 0)]] StructuredBuffer<WrapperInfo> uWrappers;
-[[vk::binding(12, 0)]] StructuredBuffer<uint> uMeshCounts;
+// Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
 
 // 128-byte push constant block written by Java (matches RawVkGpuTerrainRenderer.SELECT_PUSH_CONSTANT_BYTES).
 struct SelectParams
@@ -17,12 +13,23 @@ struct SelectParams
     int4 rootsB;    // root node indices 4-7
     int4 rootsC;    // root node indices 8-11
     int4 rootsD;    // root node indices 12-15
+    uint2 items;
+    uint2 visibleCount;
+    uint2 scene;
+    uint2 wrappers;
+    uint2 meshCounts;
 };
 [[vk::push_constant]] SelectParams select;
 
+SceneNode getSceneNode(int nodeIndex)
+{
+    DescriptorHandle<StructuredBuffer<SceneNode>> scene = (DescriptorHandle<StructuredBuffer<SceneNode>>)select.scene;
+    return (*scene)[nodeIndex];
+}
+
 float nodeDistance(int nodeIndex)
 {
-    SceneNode node = uScene[nodeIndex];
+    SceneNode node = getSceneNode(nodeIndex);
     float dx = float(node.centerDetail.x - select.player.x);
     float dz = float(node.centerDetail.y - select.player.y);
     return sqrt(dx * dx + dz * dz);
@@ -39,6 +46,11 @@ float nodeDistance(int nodeIndex)
 [numthreads(1, 1, 1)]
 void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
+    DescriptorHandle<RWStructuredBuffer<DrawItem>> items = (DescriptorHandle<RWStructuredBuffer<DrawItem>>)select.items;
+    DescriptorHandle<RWStructuredBuffer<uint>> visibleCount = (DescriptorHandle<RWStructuredBuffer<uint>>)select.visibleCount;
+    DescriptorHandle<StructuredBuffer<SceneNode>> scene = (DescriptorHandle<StructuredBuffer<SceneNode>>)select.scene;
+    DescriptorHandle<StructuredBuffer<WrapperInfo>> wrappers = (DescriptorHandle<StructuredBuffer<WrapperInfo>>)select.wrappers;
+    DescriptorHandle<StructuredBuffer<uint>> meshCounts = (DescriptorHandle<StructuredBuffer<uint>>)select.meshCounts;
     int roots[16];
     roots[0] = select.rootsA.x; roots[1] = select.rootsA.y; roots[2] = select.rootsA.z; roots[3] = select.rootsA.w;
     roots[4] = select.rootsB.x; roots[5] = select.rootsB.y; roots[6] = select.rootsB.z; roots[7] = select.rootsB.w;
@@ -73,7 +85,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     while (sp > 0)
     {
         int nodeIndex = stack[--sp];
-        SceneNode node = uScene[nodeIndex];
+        SceneNode node = getSceneNode(nodeIndex);
         float dist = max(nodeDistance(nodeIndex), 0.0001);
         int rawDetail = int(log(dist / select.drop.x) / select.drop.y);
         int expectedDetail = min(max(rawDetail, select.params1.x), select.params1.y) + select.params1.z;
@@ -150,7 +162,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 break;
             }
             int wrapperIndex = firstWrapper + w;
-            WrapperInfo wrapperInfo = uWrappers[wrapperIndex];
+            WrapperInfo wrapperInfo = (*wrappers)[wrapperIndex];
             uint wrapperSelector = uint(wrapperInfo.indexCountPad.x);
             if ((wrapperSelector & 0x80000000u) != 0u)
             {
@@ -159,7 +171,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 // The shared DH index buffer covers at most 32768 quads per draw, so split larger
                 // sections into multiple draws with consecutive arena record ranges.
                 int slot = int(wrapperSelector & 0x7FFFFFFFu);
-                uint count = uMeshCounts[uint(slot) * 4u + uint(passIndex)];
+                uint count = (*meshCounts)[uint(slot) * 4u + uint(passIndex)];
                 if (count == 0u) { continue; }
                 uint cap = (passIndex == 0) ? 65536u : ((passIndex == 1) ? 16384u : 8192u);
                 int remaining = int(min(count, cap));
@@ -173,7 +185,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                             int(uint(recordBase + chunkOffset) | 0x80000000u));
                     item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
                     item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
-                    uItems[passBase + emitted] = item;
+                    (*items)[passBase + emitted] = item;
                     emitted++;
                     remaining -= chunkQuads;
                     chunkOffset += chunkQuads;
@@ -186,10 +198,10 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperIndex);
                 item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, indexCount);
                 item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
-                uItems[passBase + emitted] = item;
+                (*items)[passBase + emitted] = item;
                 emitted++;
             }
         }
     }
-    uVisibleCount[3u + select.params0.z] = uint(emitted);
+    (*visibleCount)[3u + select.params0.z] = uint(emitted);
 }

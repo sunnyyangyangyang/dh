@@ -1,8 +1,6 @@
 #include "dh_gpu_types.slangh"
 
-[[vk::binding(6, 0)]] StructuredBuffer<DrawItem> uItems;
-[[vk::binding(7, 0)]] RWStructuredBuffer<uint> uIndirect;
-[[vk::binding(8, 0)]] RWStructuredBuffer<uint> uVisibleCount;
+// Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
 
 // Layout must match the 112-byte push constant block written by Java.
 struct CullParams
@@ -12,6 +10,9 @@ struct CullParams
     uint itemCount;     // number of items in this pass
     uint countIndex;    // visible count slot (per pass)
     uint compact;       // 1 = compact into visible list, 0 = keep 1:1 order
+    uint2 items;
+    uint2 indirect;
+    uint2 visibleCount;
 };
 [[vk::push_constant]] CullParams cull;
 
@@ -19,13 +20,16 @@ struct CullParams
 [numthreads(64, 1, 1)]
 void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
+    DescriptorHandle<StructuredBuffer<DrawItem>> items = (DescriptorHandle<StructuredBuffer<DrawItem>>)cull.items;
+    DescriptorHandle<RWStructuredBuffer<uint>> indirect = (DescriptorHandle<RWStructuredBuffer<uint>>)cull.indirect;
+    DescriptorHandle<RWStructuredBuffer<uint>> visibleCount = (DescriptorHandle<RWStructuredBuffer<uint>>)cull.visibleCount;
     uint local = dispatchThreadId.x;
     if (local >= cull.itemCount)
     {
         return;
     }
     uint itemIndex = cull.itemBase + local;
-    DrawItem item = uItems[itemIndex];
+    DrawItem item = (*items)[itemIndex];
     float3 boundsMin = float3(item.minIndexCount.xyz);
     float3 boundsMax = float3(item.maxFlags.xyz);
 
@@ -52,22 +56,22 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (visible)
         {
             uint slot;
-            InterlockedAdd(uVisibleCount[cull.countIndex], 1u, slot);
+            InterlockedAdd((*visibleCount)[cull.countIndex], 1u, slot);
             uint base = (cull.itemBase + slot) * 5u;
-            uIndirect[base + 0u] = indexCount;
-            uIndirect[base + 1u] = 1u;
-            uIndirect[base + 2u] = 0u;
-            uIndirect[base + 3u] = 0u;
-            uIndirect[base + 4u] = itemIndex;
+            (*indirect)[base + 0u] = indexCount;
+            (*indirect)[base + 1u] = 1u;
+            (*indirect)[base + 2u] = 0u;
+            (*indirect)[base + 3u] = 0u;
+            (*indirect)[base + 4u] = itemIndex;
         }
     }
     else
     {
         uint base = (cull.itemBase + local) * 5u;
-        uIndirect[base + 0u] = indexCount;
-        uIndirect[base + 1u] = indexCount != 0u ? 1u : 0u;
-        uIndirect[base + 2u] = 0u;
-        uIndirect[base + 3u] = 0u;
-        uIndirect[base + 4u] = itemIndex;
+        (*indirect)[base + 0u] = indexCount;
+        (*indirect)[base + 1u] = indexCount != 0u ? 1u : 0u;
+        (*indirect)[base + 2u] = 0u;
+        (*indirect)[base + 3u] = 0u;
+        (*indirect)[base + 4u] = itemIndex;
     }
 }

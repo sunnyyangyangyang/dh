@@ -1,0 +1,69 @@
+package com.seibel.distanthorizons.fabric.rawvk;
+
+import com.seibel.distanthorizons.core.config.Config;
+import com.seibel.distanthorizons.core.render.RenderParam;
+import com.seibel.distanthorizons.core.util.RenderUtil;
+import com.seibel.distanthorizons.core.util.math.DhMat4f;
+import java.nio.ByteBuffer;
+
+/** Writes the shared terrain uniform bytes into descriptor-heap push-data buffers. */
+final class RawVkTerrainPush
+{
+	static final int VERT_SHARED_BYTES = 128;
+	static final int FRAG_UNIFORM_BYTES = 24;
+
+	private RawVkTerrainPush() { }
+
+	static void putVertShared(ByteBuffer buffer, int base, RenderParam renderParams,
+			int frameIndexMod8, int colorWidth, int colorHeight)
+	{
+		float earthCurveRatio = Config.Client.Advanced.Graphics.Experimental.earthCurveRatio.get();
+		if (earthCurveRatio < -1.0f || earthCurveRatio > 1.0f)
+		{
+			earthCurveRatio = 6371000.0f / earthCurveRatio;
+		}
+		else
+		{
+			earthCurveRatio = 0.0f;
+		}
+		int whiteWorld = Config.Client.Advanced.Debugging.enableWhiteWorld.get() ? 1 : 0;
+		int camFloorX = (int) Math.floor(renderParams.exactCameraPosition.x);
+		int camFloorY = (int) Math.floor(renderParams.exactCameraPosition.y);
+		int camFloorZ = (int) Math.floor(renderParams.exactCameraPosition.z);
+		buffer.putInt(base + 0, whiteWorld);
+		buffer.putFloat(base + 4, (float) renderParams.worldYOffset);
+		buffer.putFloat(base + 8, 0.01f);
+		buffer.putFloat(base + 12, earthCurveRatio);
+		buffer.putFloat(base + 16, (float) frameIndexMod8);
+		buffer.putFloat(base + 20, (float) colorWidth);
+		buffer.putFloat(base + 24, (float) colorHeight);
+		buffer.putFloat(base + 28, 0.0f);
+		buffer.putInt(base + 32, camFloorX);
+		buffer.putInt(base + 36, camFloorY);
+		buffer.putInt(base + 40, camFloorZ);
+		buffer.putFloat(base + 44, 0.0f);
+		buffer.putFloat(base + 48, (float) (renderParams.exactCameraPosition.x - camFloorX));
+		buffer.putFloat(base + 52, (float) (renderParams.exactCameraPosition.y - camFloorY));
+		buffer.putFloat(base + 56, (float) (renderParams.exactCameraPosition.z - camFloorZ));
+		buffer.putFloat(base + 60, 0.0f);
+		ByteBuffer slice = buffer.duplicate();
+		slice.position(base + 64);
+		slice.limit(base + 128);
+		DhMat4f.createJomlMatrix(renderParams.dhMvmProjMatrix).get(slice);
+	}
+
+	static void putFragUniform(ByteBuffer buffer, int base, RenderParam renderParams)
+	{
+		float dhNearClipDistance = RenderUtil.getNearClipPlaneInBlocks();
+		if (!Config.Client.Advanced.Debugging.lodOnlyMode.get())
+		{
+			dhNearClipDistance += 16f;
+		}
+		buffer.putFloat(base + 0, dhNearClipDistance);
+		buffer.putFloat(base + 4, Config.Client.Advanced.Graphics.NoiseTexture.noiseIntensity.get());
+		buffer.putInt(base + 8, Config.Client.Advanced.Graphics.NoiseTexture.noiseSteps.get());
+		buffer.putInt(base + 12, Config.Client.Advanced.Graphics.NoiseTexture.noiseDropoff.get());
+		buffer.putInt(base + 16, Config.Client.Advanced.Graphics.Quality.ditherDhFade.get() ? 1 : 0);
+		buffer.putInt(base + 20, Config.Client.Advanced.Graphics.NoiseTexture.enableNoiseTexture.get() ? 1 : 0);
+	}
+}

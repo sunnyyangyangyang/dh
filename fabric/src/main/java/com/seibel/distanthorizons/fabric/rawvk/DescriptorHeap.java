@@ -235,6 +235,15 @@ public final class DescriptorHeap
 		return (int) (byteOffset / region.arrayStride);
 	}
 
+	/** Rewinds all descriptor regions so a per-frame heap slot can be rewritten. */
+	public void reset()
+	{
+		for (Region region : this.regions.values())
+		{
+			region.next = 0;
+		}
+	}
+
 	public void bindResource(final VkCommandBuffer commandBuffer, final MemoryStack stack)
 	{
 		if (this.samplerHeap)

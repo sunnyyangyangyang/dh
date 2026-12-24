@@ -31,7 +31,7 @@ static const float2 jitterOffsets[8] =
 
 float2 TAAJitter(float2 coord, float w)
 {
-    float2 offset = jitterOffsets[int(vertShared.uFrameMod8)] * (w / float2(vertShared.uViewWidth, vertShared.uViewHeight));
+    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w / float2(root.vertShared.uViewWidth, root.vertShared.uViewHeight));
     return coord + offset;
 }
 
@@ -50,22 +50,22 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID)
     o.vModelUv = vertex.modelUv;
     o.vUsesModelUv = vertex.flags & DH_MODEL_UV_FLAG;
 
-    int3 relOffset = vertUnique.uModelOffset - vertShared.uCorseCameraPos;
-    float3 vertexWorldPos = vPosition + (float3(relOffset) - vertShared.uFineCameraPos);
-    float vertexYPos = vPosition.y + vertShared.uWorldYOffset;
+    int3 relOffset = root.modelOffset.xyz - root.vertShared.uCorseCameraPos;
+    float3 vertexWorldPos = vPosition + (float3(relOffset) - root.vertShared.uFineCameraPos);
+    float vertexYPos = vPosition.y + root.vertShared.uWorldYOffset;
 
     uint mirco = (meta & 0xFF00u) >> 8u;
-    float mx = (mirco & 1u) != 0u ? vertShared.uMircoOffset : 0.0;
+    float mx = (mirco & 1u) != 0u ? root.vertShared.uMircoOffset : 0.0;
     mx = (mirco & 2u) != 0u ? -mx : mx;
-    float mz = (mirco & 16u) != 0u ? vertShared.uMircoOffset : 0.0;
+    float mz = (mirco & 16u) != 0u ? root.vertShared.uMircoOffset : 0.0;
     mz = (mirco & 32u) != 0u ? -mz : mz;
     vertexWorldPos.x += mx;
     vertexWorldPos.z += mz;
 
     // apply the earth curvature if needed
-    if (vertShared.uEarthRadius < -1.0 || vertShared.uEarthRadius > 1.0)
+    if (root.vertShared.uEarthRadius < -1.0 || root.vertShared.uEarthRadius > 1.0)
     {
-        float localRadius = vertShared.uEarthRadius + vertexYPos;
+        float localRadius = root.vertShared.uEarthRadius + vertexYPos;
         float phi = length(vertexWorldPos.xz) / localRadius;
         vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
         vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
@@ -74,9 +74,11 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID)
     uint lights = meta & 0xFFu;
     float skyLight = (float(lights / 16u) + 0.5) / 16.0;
     float blockLight = (fmod(float(lights), 16.0) + 0.5) / 16.0;
-    float4 lightMapColor = uLightMap.SampleLevel(float2(skyLight, blockLight), 0.0);
+    DescriptorHandle<Texture2D<float4>> lightMap = (DescriptorHandle<Texture2D<float4>>)root.lightMapImage;
+    DescriptorHandle<SamplerState> lightMapSampler = (DescriptorHandle<SamplerState>)root.lightMapSampler;
+    float4 lightMapColor = (*lightMap).SampleLevel((*lightMapSampler), float2(skyLight, blockLight), 0.0);
     float4 vertexColor = float4(lightMapColor.xyz, 1.0);
-    if (vertShared.uIsWhiteWorld == 0)
+    if (root.vertShared.uIsWhiteWorld == 0)
     {
         vertexColor *= vertex.color;
     }
@@ -87,8 +89,8 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID)
         vertexWorldPos *= 1.0 - FLAT_MODEL_PULL;
     }
 
-    float4 position = mul(vertShared.uCombinedMatrix, float4(vertexWorldPos, 1.0));
-    if (vertShared.uFrameMod8 >= 0.0)
+    float4 position = mul(root.vertShared.uCombinedMatrix, float4(vertexWorldPos, 1.0));
+    if (root.vertShared.uFrameMod8 >= 0.0)
     {
         position.xy = TAAJitter(position.xy, position.w);
     }
@@ -115,19 +117,19 @@ void applyNoise(inout float4 fragColor, float3 vPos, float viewDist)
     float3 vertexNormal = normalize(cross(ddy(vPos.xyz), ddx(vPos.xyz)));
     float3 fixedVPos = vPos.xyz + vertexNormal * 0.001;
 
-    float noiseAmplification = fragUniform.uNoiseIntensity;
+    float noiseAmplification = root.fragUniform.uNoiseIntensity;
     float lum = (fragColor.r + fragColor.g + fragColor.b) / 3.0;
     noiseAmplification = (1.0 - pow(lum * 2.0 - 1.0, 2.0)) * noiseAmplification;
     noiseAmplification *= fragColor.a;
 
-    float randomValue = rand(quantizeColor(fixedVPos, fragUniform.uNoiseSteps)) * 2.0 * noiseAmplification - noiseAmplification;
+    float randomValue = rand(quantizeColor(fixedVPos, root.fragUniform.uNoiseSteps)) * 2.0 * noiseAmplification - noiseAmplification;
 
     float3 newCol = fragColor.rgb + (1.0 - fragColor.rgb) * randomValue;
     newCol = clamp(newCol, 0.0, 1.0);
 
-    if (fragUniform.uNoiseDropoff != 0)
+    if (root.fragUniform.uNoiseDropoff != 0)
     {
-        float distF = min(viewDist / float(fragUniform.uNoiseDropoff), 1.0);
+        float distF = min(viewDist / float(root.fragUniform.uNoiseDropoff), 1.0);
         newCol = lerp(newCol, fragColor.rgb, distF);
     }
 
@@ -166,22 +168,24 @@ float2 blockFaceUv(TerrainVarying input)
 float4 fragMain(TerrainVarying input) : SV_Target
 {
     float4 fragColor = input.vertexColor;
+    DescriptorHandle<Texture2D<float4>> blockAtlas = (DescriptorHandle<Texture2D<float4>>)root.atlasImage;
+    DescriptorHandle<SamplerState> blockAtlasSampler = (DescriptorHandle<SamplerState>)root.atlasSampler;
 
     if (input.vTextureTileId != 0u)
     {
         uint atlasWidth;
         uint atlasHeight;
-        uBlockAtlas.GetDimensions(atlasWidth, atlasHeight);
+        (*blockAtlas).GetDimensions(atlasWidth, atlasHeight);
         float2 atlasSize = float2(float(atlasWidth), float(atlasHeight));
         float2 tileOrigin = float2(float(input.vTextureTileId % 256u), float(input.vTextureTileId / 256u)) * 16.0;
         float2 faceUv = (input.vUsesModelUv != 0u) ? min(input.vModelUv, float2(0.999, 0.999)) : blockFaceUv(input);
         float2 tileScale = 16.0 / atlasSize;
         float2 uv = tileOrigin / atlasSize + frac(faceUv) * tileScale;
-        float4 tile = uBlockAtlas.SampleGrad(uv, ddx(faceUv) * tileScale, ddy(faceUv) * tileScale);
+        float4 tile = (*blockAtlas).SampleGrad((*blockAtlasSampler), uv, ddx(faceUv) * tileScale, ddy(faceUv) * tileScale);
 
         // clear pixels in model textures are cut out
         if (input.vUsesModelUv != 0u
-            && uBlockAtlas.Load(int3(int2(tileOrigin + faceUv * 16.0), 0)).a == 0.0)
+            && (*blockAtlas).Load(int3(int2(tileOrigin + faceUv * 16.0), 0)).a == 0.0)
         {
             discard;
         }
@@ -198,12 +202,12 @@ float4 fragMain(TerrainVarying input) : SV_Target
 
     float viewDist = length(input.vertexWorldPos);
 
-    if (fragUniform.uDitherDhRendering != 0)
+    if (root.fragUniform.uDitherDhRendering != 0)
     {
         float worldNoise = bayerMatrix4x4(input.position.xy);
         worldNoise += 0.001;
 
-        float fadeStep = smoothstep(fragUniform.uClipDistance, fragUniform.uClipDistance * 1.5, viewDist);
+        float fadeStep = smoothstep(root.fragUniform.uClipDistance, root.fragUniform.uClipDistance * 1.5, viewDist);
         if (fadeStep <= worldNoise)
         {
             discard;
@@ -211,13 +215,13 @@ float4 fragMain(TerrainVarying input) : SV_Target
     }
     else
     {
-        if (viewDist < fragUniform.uClipDistance && fragUniform.uClipDistance > 0.0)
+        if (viewDist < root.fragUniform.uClipDistance && root.fragUniform.uClipDistance > 0.0)
         {
             discard;
         }
     }
 
-    if (fragUniform.uNoiseEnabled != 0
+    if (root.fragUniform.uNoiseEnabled != 0
         && input.vTextureTileId == 0u)
     {
         applyNoise(fragColor, input.vPos, viewDist);
