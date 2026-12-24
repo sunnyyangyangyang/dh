@@ -14,17 +14,32 @@ import com.seibel.distanthorizons.fabric.mixins.client.MixinVulkanCommandEncoder
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.EXTDescriptorHeap;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkAttachmentDescription;
 import org.lwjgl.vulkan.VkAttachmentReference;
+import org.lwjgl.vulkan.VkBufferCreateInfo;
+import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkFramebufferCreateInfo;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
+import org.lwjgl.vulkan.VkHostAddressRangeConstEXT;
+import org.lwjgl.vulkan.VkImageCreateInfo;
+import org.lwjgl.vulkan.VkImageMemoryBarrier;
+import org.lwjgl.vulkan.VkImageSubresourceRange;
+import org.lwjgl.vulkan.VkImageViewCreateInfo;
+import org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo;
+import org.lwjgl.vulkan.VkMemoryAllocateInfo;
+import org.lwjgl.vulkan.VkMemoryRequirements;
+import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
+import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
 import org.lwjgl.vulkan.VkPipelineDepthStencilStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineDynamicStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineInputAssemblyStateCreateInfo;
@@ -33,10 +48,12 @@ import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
+import org.lwjgl.vulkan.VkPushDataInfoEXT;
 import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
 import org.lwjgl.vulkan.VkRect2D;
 import org.lwjgl.vulkan.VkRenderPassBeginInfo;
 import org.lwjgl.vulkan.VkRenderPassCreateInfo;
+import org.lwjgl.vulkan.VkSamplerCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkSubpassDependency;
 import org.lwjgl.vulkan.VkSubpassDescription;
@@ -68,6 +85,18 @@ public final class RawVkProbe
 	private static long currentDepthView = 0L;
 	private static int currentWidth = 0;
 	private static int currentHeight = 0;
+
+	// Phase 0 spike: descriptor-heap probe resources (resource heap + sampler heap).
+	private static DescriptorHeap resourceHeap = null;
+	private static DescriptorHeap samplerHeap = null;
+	private static long probeImage = 0L;
+	private static long probeImageMemory = 0L;
+	private static long probeBuffer = 0L;
+	private static long probeBufferMemory = 0L;
+	private static int probeTexIndex = -1;
+	private static int probeSampIndex = -1;
+	private static int probeBufIndex = -1;
+	private static boolean probeImageCleared = false;
 	
 	
 	private RawVkProbe() { }
@@ -133,6 +162,7 @@ public final class RawVkProbe
 			}
 			
 			VkDevice vk = device.vkDevice();
+			ensureHeapResources(vk);
 			int colorFormat = VulkanConst.toVk(colorTexture.getFormat());
 			int depthFormat = VulkanConst.toVk(depthTexture.getFormat());
 			ensure(vk, colorFormat, colorView.vkImageView(), depthFormat, depthView.vkImageView(), width, height);
@@ -183,6 +213,194 @@ public final class RawVkProbe
 		}
 	}
 	
+	private static void ensureHeapResources(VkDevice vk)
+	{
+		if (resourceHeap != null)
+		{
+			return;
+		}
+		VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			DescriptorHeap res = DescriptorHeap.createResource(vk, physicalDevice, 4, 8, 8);
+			DescriptorHeap samp = DescriptorHeap.createSampler(vk, physicalDevice, 4);
+			try
+			{
+				VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
+						.sType$Default()
+						.imageType(VK12.VK_IMAGE_TYPE_2D)
+						.format(VK12.VK_FORMAT_R8G8B8A8_UNORM);
+				imageInfo.extent().width(4).height(4).depth(1);
+				imageInfo.mipLevels(1).arrayLayers(1).samples(VK12.VK_SAMPLE_COUNT_1_BIT)
+						.tiling(VK12.VK_IMAGE_TILING_OPTIMAL)
+						.usage(VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT)
+						.sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE)
+						.initialLayout(VK12.VK_IMAGE_LAYOUT_UNDEFINED);
+				var imageHandle = stack.callocLong(1);
+				check(VK12.vkCreateImage(vk, imageInfo, null, imageHandle), "vkCreateImage(probe)");
+				probeImage = imageHandle.get(0);
+				VkMemoryRequirements req = VkMemoryRequirements.calloc(stack);
+				VK12.vkGetImageMemoryRequirements(vk, probeImage, req);
+				VkPhysicalDeviceMemoryProperties props = VkPhysicalDeviceMemoryProperties.calloc(stack);
+				VK12.vkGetPhysicalDeviceMemoryProperties(physicalDevice, props);
+				int memType = findMemoryType(props, req.memoryTypeBits(), VK12.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+				VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack).sType$Default()
+						.allocationSize(req.size()).memoryTypeIndex(memType);
+				var memHandle = stack.callocLong(1);
+				check(VK12.vkAllocateMemory(vk, alloc, null, memHandle), "vkAllocateMemory(probe image)");
+				probeImageMemory = memHandle.get(0);
+				check(VK12.vkBindImageMemory(vk, probeImage, probeImageMemory, 0L), "vkBindImageMemory(probe)");
+
+				VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
+						.sType$Default().image(probeImage).viewType(VK12.VK_IMAGE_VIEW_TYPE_2D)
+						.format(VK12.VK_FORMAT_R8G8B8A8_UNORM);
+				viewInfo.subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
+						.baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
+				probeTexIndex = res.writeSampledImage(vk, viewInfo, VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+				VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.calloc(stack)
+						.sType$Default()
+						.magFilter(VK12.VK_FILTER_NEAREST).minFilter(VK12.VK_FILTER_NEAREST)
+						.mipmapMode(VK12.VK_SAMPLER_MIPMAP_MODE_NEAREST)
+						.addressModeU(VK12.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+						.addressModeV(VK12.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+						.addressModeW(VK12.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+						.mipLodBias(0.0f).anisotropyEnable(false).maxAnisotropy(1.0f)
+						.compareEnable(false).minLod(0.0f).maxLod(0.0f)
+						.borderColor(VK12.VK_BORDER_COLOR_INT_OPAQUE_BLACK)
+						.unnormalizedCoordinates(false);
+				probeSampIndex = samp.writeSampler(vk, samplerInfo);
+
+				VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack).sType$Default()
+						.size(256L).usage(VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+						.sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE);
+				var bufferHandle = stack.callocLong(1);
+				check(VK12.vkCreateBuffer(vk, bufferInfo, null, bufferHandle), "vkCreateBuffer(probe ssbo)");
+				probeBuffer = bufferHandle.get(0);
+				VkMemoryRequirements breq = VkMemoryRequirements.calloc(stack);
+				VK12.vkGetBufferMemoryRequirements(vk, probeBuffer, breq);
+				int bmemType = findMemoryType(props, breq.memoryTypeBits(),
+						VK12.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK12.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+				VkMemoryAllocateInfo balloc = VkMemoryAllocateInfo.calloc(stack).sType$Default()
+						.allocationSize(breq.size()).memoryTypeIndex(bmemType);
+				balloc.pNext(VkMemoryAllocateFlagsInfo.calloc(stack).sType$Default().flags(0x2));
+				var bmemHandle = stack.callocLong(1);
+				check(VK12.vkAllocateMemory(vk, balloc, null, bmemHandle), "vkAllocateMemory(probe ssbo)");
+				probeBufferMemory = bmemHandle.get(0);
+				check(VK12.vkBindBufferMemory(vk, probeBuffer, probeBufferMemory, 0L), "vkBindBufferMemory(probe ssbo)");
+				var mapped = stack.callocPointer(1);
+				check(VK12.vkMapMemory(vk, probeBufferMemory, 0L, 256L, 0, mapped), "vkMapMemory(probe ssbo)");
+				long ptr = mapped.get(0);
+				MemoryUtil.memPutFloat(ptr, 1.0f);
+				MemoryUtil.memPutFloat(ptr + 4L, 1.0f);
+				MemoryUtil.memPutFloat(ptr + 8L, 0.5f);
+				MemoryUtil.memPutFloat(ptr + 12L, 1.0f);
+				VK12.vkUnmapMemory(vk, probeBufferMemory);
+
+				var addrInfo = org.lwjgl.vulkan.VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(probeBuffer);
+				long address = VK12.vkGetBufferDeviceAddress(vk, addrInfo);
+				probeBufIndex = res.writeStorageBuffer(vk, address, 256L);
+
+				resourceHeap = res;
+				samplerHeap = samp;
+				probeImageCleared = false;
+				LOGGER.info("[rawvk] probe descriptor heaps ready: tex=" + probeTexIndex + " samp=" + probeSampIndex + " buf=" + probeBufIndex);
+			}
+			catch (Throwable t)
+			{
+				try { res.destroy(vk); } catch (Throwable ignored) { }
+				try { samp.destroy(vk); } catch (Throwable ignored) { }
+				destroyProbeHeapResources(vk);
+				throw t;
+			}
+		}
+	}
+
+	private static void ensureProbeImageInitialized(VkCommandBuffer commandBuffer)
+	{
+		if (probeImageCleared)
+		{
+			return;
+		}
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(1, stack);
+			barriers.get(0).sType$Default()
+					.srcAccessMask(0)
+					.dstAccessMask(VK12.VK_ACCESS_TRANSFER_WRITE_BIT)
+					.oldLayout(VK12.VK_IMAGE_LAYOUT_UNDEFINED)
+					.newLayout(VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+					.image(probeImage)
+					.srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+					.dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED);
+			barriers.get(0).subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
+					.baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
+			VK12.vkCmdPipelineBarrier(commandBuffer, VK12.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+					VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, barriers);
+
+			VkClearColorValue color = VkClearColorValue.calloc(stack);
+			color.float32(0, 1.0f);
+			color.float32(1, 0.5f);
+			color.float32(2, 0.0f);
+			color.float32(3, 1.0f);
+			VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
+					.aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1)
+					.baseArrayLayer(0).layerCount(1);
+			VK12.vkCmdClearColorImage(commandBuffer, probeImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, color, range);
+
+			barriers.get(0).srcAccessMask(VK12.VK_ACCESS_TRANSFER_WRITE_BIT)
+					.dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT)
+					.oldLayout(VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+					.newLayout(VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			VK12.vkCmdPipelineBarrier(commandBuffer, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, null, null, barriers);
+			probeImageCleared = true;
+		}
+	}
+
+	private static void destroyProbeHeapResources(VkDevice vk)
+	{
+		if (vk != null)
+		{
+			if (probeBuffer != 0L)
+			{
+				try { VK12.vkDestroyBuffer(vk, probeBuffer, null); } catch (Throwable ignored) { }
+				probeBuffer = 0L;
+			}
+			if (probeBufferMemory != 0L)
+			{
+				try { VK12.vkFreeMemory(vk, probeBufferMemory, null); } catch (Throwable ignored) { }
+				probeBufferMemory = 0L;
+			}
+			if (probeImage != 0L)
+			{
+				try { VK12.vkDestroyImage(vk, probeImage, null); } catch (Throwable ignored) { }
+				probeImage = 0L;
+			}
+			if (probeImageMemory != 0L)
+			{
+				try { VK12.vkFreeMemory(vk, probeImageMemory, null); } catch (Throwable ignored) { }
+				probeImageMemory = 0L;
+			}
+		}
+		probeTexIndex = -1;
+		probeSampIndex = -1;
+		probeBufIndex = -1;
+		probeImageCleared = false;
+	}
+
+	private static int findMemoryType(VkPhysicalDeviceMemoryProperties properties, int typeBits, int required)
+	{
+		for (int i = 0; i < properties.memoryTypeCount(); i++)
+		{
+			if ((typeBits & (1 << i)) != 0 && (properties.memoryTypes(i).propertyFlags() & required) == required)
+			{
+				return i;
+			}
+		}
+		throw new IllegalStateException("no memory type for flags 0x" + Integer.toHexString(required));
+	}
+
 	private static void createRenderPass(VkDevice vk, int colorFormat, int depthFormat)
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
@@ -262,10 +480,11 @@ public final class RawVkProbe
 		ByteBuffer spv = readSpv();
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
-			var layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default();
-			var layoutHandle = stack.callocLong(1);
-			check(VK12.vkCreatePipelineLayout(vk, layoutInfo, null, layoutHandle), "vkCreatePipelineLayout");
-			pipelineLayout = layoutHandle.get(0);
+			VkPipelineCreateFlags2CreateInfo flags2 = VkPipelineCreateFlags2CreateInfo.calloc(stack)
+					.sType$Default()
+					.flags(EXTDescriptorHeap.VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT);
+			// Descriptor-heap pipelines must have VK_NULL_HANDLE layout; per-draw data uses vkCmdPushDataEXT.
+			pipelineLayout = 0L;
 			
 			var moduleInfo = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spv);
 			var moduleHandle = stack.callocLong(1);
@@ -315,6 +534,7 @@ public final class RawVkProbe
 			VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack);
 			pipelineInfo.get(0)
 					.sType$Default()
+					.pNext(flags2.address())
 					.pStages(stages)
 					.pVertexInputState(vertexInput)
 					.pInputAssemblyState(inputAssembly)
@@ -342,6 +562,9 @@ public final class RawVkProbe
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
+			ensureProbeImageInitialized(commandBuffer);
+			resourceHeap.bindResource(commandBuffer, stack);
+			samplerHeap.bindSampler(commandBuffer, stack);
 			var begin = VkRenderPassBeginInfo.calloc(stack)
 					.sType$Default()
 					.renderPass(renderPass)
@@ -360,6 +583,15 @@ public final class RawVkProbe
 			VK12.vkCmdSetScissor(commandBuffer, 0, scissor);
 			
 			VK12.vkCmdBindPipeline(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+			ByteBuffer push = stack.malloc(24).order(ByteOrder.nativeOrder());
+			push.putInt(probeTexIndex).putInt(0);
+			push.putInt(probeSampIndex).putInt(0);
+			push.putInt(probeBufIndex).putInt(0);
+			push.flip();
+			VkPushDataInfoEXT pushInfo = VkPushDataInfoEXT.calloc(stack).sType$Default().offset(0);
+			pushInfo.data().address$(push);
+			VkHostAddressRangeConstEXT.nsize(pushInfo.data().address(), 24L);
+			EXTDescriptorHeap.vkCmdPushDataEXT(commandBuffer, pushInfo);
 			VK12.vkCmdDraw(commandBuffer, 3, 1, 0, 0);
 			VK12.vkCmdEndRenderPass(commandBuffer);
 		}
@@ -426,6 +658,18 @@ public final class RawVkProbe
 			catch (Throwable ignored)
 			{
 				// device may already be partially torn down
+			}
+			try
+			{
+				VkDevice vk = device.vkDevice();
+				if (resourceHeap != null) { resourceHeap.destroy(vk); resourceHeap = null; }
+				if (samplerHeap != null) { samplerHeap.destroy(vk); samplerHeap = null; }
+				destroyProbeHeapResources(vk);
+			}
+			catch (Throwable ignored)
+			{
+				resourceHeap = null;
+				samplerHeap = null;
 			}
 		}
 		failed = false;

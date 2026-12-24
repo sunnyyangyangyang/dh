@@ -90,6 +90,7 @@ tasks.register('compileRawVkSlang') {
             def result = providers.exec {
                 commandLine rawVkSlangc.absolutePath, src.absolutePath,
                         '-target', 'spirv', '-emit-spirv-directly', '-profile', 'spirv_1_5',
+                        '-capability', 'spvDescriptorHeapEXT',
                         '-O2', '-o', target.absolutePath
             }.result.get()
             if (result.exitValue != 0 || !target.exists()) {

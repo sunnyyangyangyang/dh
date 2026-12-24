@@ -1,3 +1,11 @@
+struct ProbePC
+{
+    uint2 tex;   // DescriptorHandle<Texture2D<float4>> in resource heap
+    uint2 samp;  // DescriptorHandle<SamplerState> in sampler heap
+    uint2 buf;   // DescriptorHandle<StructuredBuffer<float4>> in resource heap
+};
+[[vk::push_constant]] ProbePC pc;
+
 struct ProbeOut
 {
     float4 position : SV_Position;
@@ -21,8 +29,13 @@ ProbeOut vertMain(uint id : SV_VertexID)
 [shader("fragment")]
 float4 fragMain(ProbeOut input) : SV_Target
 {
-    // opaque magenta with black diagonal stripes so it's unmistakable
+    DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)pc.tex;
+    DescriptorHandle<SamplerState> samp = (DescriptorHandle<SamplerState>)pc.samp;
+    DescriptorHandle<StructuredBuffer<float4>> buf = (DescriptorHandle<StructuredBuffer<float4>>)pc.buf;
+    float4 sampled = (*tex).Sample((*samp), input.uv);
+    float4 tint = (*buf)[0];
+    // opaque stripes so it is unmistakable, tinted by sampled image * SSBO value
     float stripe = step(0.5, frac((input.uv.x + input.uv.y) * 8.0));
-    float3 col = input.color.rgb * (0.35 + 0.65 * stripe);
+    float3 col = sampled.rgb * tint.rgb * (0.35 + 0.65 * stripe);
     return float4(col, 1.0);
 }
