@@ -5,6 +5,7 @@ import com.seibel.distanthorizons.core.render.RenderParam;
 import com.seibel.distanthorizons.core.util.RenderUtil;
 import com.seibel.distanthorizons.core.util.math.DhMat4f;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Writes the shared terrain uniform bytes into descriptor-heap push-data buffers. */
 final class RawVkTerrainPush
@@ -46,7 +47,7 @@ final class RawVkTerrainPush
 		buffer.putFloat(base + 52, (float) (renderParams.exactCameraPosition.y - camFloorY));
 		buffer.putFloat(base + 56, (float) (renderParams.exactCameraPosition.z - camFloorZ));
 		buffer.putFloat(base + 60, 0.0f);
-		ByteBuffer slice = buffer.duplicate();
+		ByteBuffer slice = buffer.duplicate().order(ByteOrder.nativeOrder());
 		slice.position(base + 64);
 		slice.limit(base + 128);
 		DhMat4f.createJomlMatrix(renderParams.dhMvmProjMatrix).get(slice);
