@@ -1,0 +1,188 @@
+// GPU-driven variant of dh_terrain.slangh: record texels come from a bindless
+// Sampler2D array indexed by the per-draw record slot.
+#include "dh_gpu_types.slangh"
+
+[[vk::binding(4, 0)]] Buffer<uint4> uModelQuadTable;
+[[vk::binding(5, 0)]] Sampler2D uQuadRecords[MAX_RECORD_TEXTURES];
+
+// the same as LodQuadBuilder.RECORD_TEXTURE_WIDTH
+static const int DH_QUAD_RECORD_TEXTURE_WIDTH = 1024;
+static const uint DH_RECORD_DIRECTION_MASK = 7u;
+static const uint DH_RECORD_MODEL_FLAG = 8u;
+static const uint DH_RECORD_MODEL_UV_FLAG = 16u;
+static const uint DH_RECORD_FLAT_NEAR_SIDE_FLAG = 32u;
+static const uint DH_MODEL_UV_FLAG = 1u;
+static const uint DH_FLAT_NEAR_SIDE_FLAG = 2u;
+
+// each direction's corners, the same as LodQuadBuilder.DIRECTION_VERTEX_IBO_QUAD
+static const int2 DH_DIRECTION_CORNERS[24] =
+{
+    int2(1, 0), int2(1, 1), int2(0, 1), int2(0, 0), // down
+    int2(0, 0), int2(0, 1), int2(1, 1), int2(1, 0), // up
+    int2(0, 0), int2(0, 1), int2(1, 1), int2(1, 0), // north
+    int2(1, 0), int2(1, 1), int2(0, 1), int2(0, 0), // south
+    int2(0, 0), int2(1, 0), int2(1, 1), int2(0, 1), // west
+    int2(0, 1), int2(1, 1), int2(1, 0), int2(0, 0)  // east
+};
+
+struct DhVertex
+{
+    float3 position;
+    uint meta;
+    float4 color;
+    uint material;
+    uint normalIndex;
+    uint textureTileId;
+    uint flags;
+    float2 modelUv;
+    uint packedNormal;
+    uint blockId;
+};
+
+float4 dh_fetchRecordTexel(int recordSlot, int texelIndex)
+{
+    return uQuadRecords[NonUniformResourceIndex(recordSlot)].Load(int3(texelIndex % DH_QUAD_RECORD_TEXTURE_WIDTH, texelIndex / DH_QUAD_RECORD_TEXTURE_WIDTH, 0));
+}
+
+uint2 dh_unpackRgba16Words(float4 texel)
+{
+    uint4 halves = uint4(round(texel * 65535.0));
+    return uint2(halves.x | (halves.y << 16u), halves.z | (halves.w << 16u));
+}
+
+void dh_readRecord(int recordSlot, int recordIndex, out uint4 firstWords, out uint4 lastWords)
+{
+    int firstTexel = recordIndex * 4;
+    firstWords = uint4(
+        dh_unpackRgba16Words(dh_fetchRecordTexel(recordSlot, firstTexel)),
+        dh_unpackRgba16Words(dh_fetchRecordTexel(recordSlot, firstTexel + 1)));
+    lastWords = uint4(
+        dh_unpackRgba16Words(dh_fetchRecordTexel(recordSlot, firstTexel + 2)),
+        dh_unpackRgba16Words(dh_fetchRecordTexel(recordSlot, firstTexel + 3)));
+}
+
+uint4 dh_readModelCorner(int entryIndex, int corner)
+{
+    return uModelQuadTable[entryIndex * 4 + corner];
+}
+
+float4 dh_unpackColor(uint word)
+{
+    return float4(float(word & 0xFFu), float((word >> 8u) & 0xFFu), float((word >> 16u) & 0xFFu), float(word >> 24u)) / 255.0;
+}
+
+// explicit sign extension (matches GLSL's int(x << 16) >> 16 etc.)
+int dh_sx16(uint raw)
+{
+    uint v = raw & 0xFFFFu;
+    return (v & 0x8000u) != 0u ? int(v) - 65536 : int(v);
+}
+int dh_sx10(uint raw)
+{
+    uint v = raw & 0x3FFu;
+    return (v & 0x200u) != 0u ? int(v) - 1024 : int(v);
+}
+
+uint dh_microOffsetBits(int offset, uint shift)
+{
+    return (offset == 0) ? 0u : ((offset > 0 ? 1u : 3u) << shift);
+}
+
+// the same as FluidSurfaceUtil.getDropAt
+int dh_getWaterSurface256(uint cornerDrops, float2 xz)
+{
+    float northWest = float(cornerDrops & 0xFFu);
+    float northEast = float((cornerDrops >> 8u) & 0xFFu);
+    float southWest = float((cornerDrops >> 16u) & 0xFFu);
+    float southEast = float(cornerDrops >> 24u);
+    float north = northWest + ((northEast - northWest) * xz.x);
+    float south = southWest + ((southEast - southWest) * xz.x);
+    float drop = north + ((south - north) * xz.y);
+    return int(floor(256.0 - drop + 0.5));
+}
+
+DhVertex dh_decodeVertex(uint vertexIndex, int recordSlot)
+{
+    int corner = int(vertexIndex & 3u);
+    uint4 firstWords;
+    uint4 lastWords;
+    dh_readRecord(recordSlot, int(vertexIndex >> 2u), firstWords, lastWords);
+
+    uint directionAndFlags = (lastWords.w >> 8u) & 0xFFu;
+    uint direction = directionAndFlags & DH_RECORD_DIRECTION_MASK;
+    float3 blockPos = float3(float(firstWords.x & 0xFFFFu), float(firstWords.x >> 16u), float(firstWords.y & 0xFFFFu));
+
+    DhVertex vertex;
+    vertex.material = lastWords.z >> 24u;
+    vertex.normalIndex = direction;
+    vertex.textureTileId = firstWords.y >> 16u;
+    vertex.flags = 0u;
+    vertex.modelUv = float2(0.0, 0.0);
+    vertex.packedNormal = 0u;
+    vertex.blockId = lastWords.z & 0xFFFFFFu;
+
+    if ((directionAndFlags & DH_RECORD_MODEL_FLAG) != 0u)
+    {
+        uint4 cornerWords = dh_readModelCorner(int(firstWords.z), corner);
+        // corner plus plant offset, signed 256ths of a block
+        int3 corner256 = int3(dh_sx16(cornerWords.x), dh_sx16(cornerWords.x >> 16u), dh_sx16(cornerWords.y))
+            + int3(dh_sx10(lastWords.x), dh_sx10(lastWords.x >> 10u), dh_sx10(lastWords.x >> 20u));
+        if (lastWords.y != 0u)
+        {
+            corner256.y = min(corner256.y, dh_getWaterSurface256(lastWords.y, float2(corner256.xz) / 256.0));
+        }
+
+        vertex.position = blockPos + float3(corner256) / 256.0;
+        vertex.meta = lastWords.w & 0xFFu;
+        vertex.color = dh_unpackColor(firstWords.w);
+        vertex.flags = DH_MODEL_UV_FLAG | (((directionAndFlags & DH_RECORD_FLAT_NEAR_SIDE_FLAG) != 0u) ? DH_FLAT_NEAR_SIDE_FLAG : 0u);
+        vertex.modelUv = float2(float((cornerWords.y >> 16u) & 0xFFu), float(cornerWords.y >> 24u)) / 255.0;
+        vertex.packedNormal = cornerWords.z & 0xFFFFu;
+        return vertex;
+    }
+
+    // box face corner, the same as LodQuadBuilder.putQuad
+    int2 cornerBase = DH_DIRECTION_CORNERS[int(direction) * 4 + corner];
+    float widthEastWest = float(firstWords.z & 0xFFFFu);
+    float widthNorthSouthOrHeight = float(firstWords.z >> 16u);
+    float3 cornerOffset;
+    int3 microOffset;
+    if (direction >= 4u)
+    {
+        // west and east, ZY
+        cornerOffset = float3(0.0, float(cornerBase.y) * widthNorthSouthOrHeight, float(cornerBase.x) * widthEastWest);
+        microOffset = int3(0, cornerBase.y * 2 - 1, cornerBase.x * 2 - 1);
+    }
+    else if (direction <= 1u)
+    {
+        // up and down, XZ
+        cornerOffset = float3(float(cornerBase.x) * widthEastWest, 0.0, float(cornerBase.y) * widthNorthSouthOrHeight);
+        microOffset = int3(cornerBase.x * 2 - 1, 0, cornerBase.y * 2 - 1);
+    }
+    else
+    {
+        // north and south, XY
+        cornerOffset = float3(float(cornerBase.x) * widthEastWest, float(cornerBase.y) * widthNorthSouthOrHeight, 0.0);
+        microOffset = int3(cornerBase.x * 2 - 1, cornerBase.y * 2 - 1, 0);
+    }
+
+    // lowered fluid corners, in 256ths of a block
+    uint cornerDrop = (lastWords.y >> (8u * uint(corner))) & 0xFFu;
+    vertex.position = blockPos + cornerOffset - float3(0.0, float(cornerDrop) / 256.0, 0.0);
+
+    uint microBits = dh_microOffsetBits(microOffset.x, 0u) | dh_microOffsetBits(microOffset.y, 2u) | dh_microOffsetBits(microOffset.z, 4u);
+    vertex.meta = (lastWords.w & 0xFFu) | (microBits << 8u);
+
+    vertex.color = dh_unpackColor((cornerBase.y == 0) ? lastWords.x : firstWords.w);
+
+    if ((directionAndFlags & DH_RECORD_MODEL_UV_FLAG) != 0u)
+    {
+        // the same orientation as LodQuadBuilder's model uvs
+        bool flipU = (direction == 2u || direction == 5u);
+        bool isTop = (direction > 1u && cornerBase.y == 1);
+        vertex.flags = DH_MODEL_UV_FLAG;
+        vertex.modelUv = float2(((cornerBase.x == 1) != flipU) ? 1.0 : 0.0, isTop ? 0.0 : 1.0);
+    }
+
+    return vertex;
+}

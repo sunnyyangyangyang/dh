@@ -40,8 +40,10 @@ public abstract class MixinVulkanBackend
 			final long vma,
 			final CheckpointExtension checkpointExtension)
 	{
+		org.lwjgl.vulkan.VkPhysicalDevice vkPhysicalDevice = physicalDevice.vkPhysicalDevice();
 		VulkanDevice device = new VulkanDevice(instance, physicalDevice, enabledFeatureSet, vkDevice, vma, checkpointExtension);
 		RawVkRuntime.setDevice(device);
+		RawVkRuntime.setPhysicalDevice(vkPhysicalDevice);
 		return device;
 	}
 }

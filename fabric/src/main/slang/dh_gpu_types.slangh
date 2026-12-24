@@ -1,0 +1,37 @@
+// Shared GPU-driven terrain structs (raw Vulkan Stage 3).
+static const int MAX_RECORD_TEXTURES = 4096;
+
+struct VertSharedUniformBlock
+{
+    int uIsWhiteWorld;
+    float uWorldYOffset;
+    float uMircoOffset;
+    float uEarthRadius;
+    float uFrameMod8;
+    float uViewWidth;
+    float uViewHeight;
+    float _pad0;
+    int3 uCorseCameraPos;
+    float _pad1;
+    float3 uFineCameraPos;
+    float _pad2;
+    float4x4 uCombinedMatrix;
+};
+
+struct FragUniformBlock
+{
+    float uClipDistance;
+    float uNoiseIntensity;
+    int uNoiseSteps;
+    int uNoiseDropoff;
+    int uDitherDhRendering;
+    int uNoiseEnabled;
+};
+
+// 48 bytes, host-visible SSBO item built on the CPU each frame.
+struct DrawItem
+{
+    int4 modelOffsetSlot;   // xyz = uModelOffset (block coords), w = record texture slot
+    int4 minIndexCount;     // xyz = section AABB min, w = indexCount
+    int4 maxFlags;          // xyz = section AABB max, w = flags (unused)
+};

@@ -36,6 +36,8 @@ public final class RawVkDebugDump
 	private static final boolean LOCK_VIEW = Boolean.getBoolean("rawvk.lockView");
 	private static final float LOCK_YAW = Float.parseFloat(System.getProperty("rawvk.lockYaw", "0"));
 	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", "15"));
+	/** optional fixed camera position "x,y,z" for parity runs (-Drawvk.lockPos=...) */
+	private static final double[] LOCK_POS = parseLockPos(System.getProperty("rawvk.lockPos"));
 	private static int activeFrames = 0;
 	private static boolean dumpRequested = false;
 	private static int framesSinceDump = 0;
@@ -45,6 +47,20 @@ public final class RawVkDebugDump
 	private static double lockZ;
 
 	private RawVkDebugDump() { }
+
+	private static double[] parseLockPos(String value)
+	{
+		if (value == null || value.isEmpty())
+		{
+			return null;
+		}
+		String[] parts = value.split(",");
+		if (parts.length != 3)
+		{
+			throw new IllegalArgumentException("rawvk.lockPos must be x,y,z: " + value);
+		}
+		return new double[] { Double.parseDouble(parts[0]), Double.parseDouble(parts[1]), Double.parseDouble(parts[2]) };
+	}
 
 	/** Called at the end of Minecraft.tick(); only does work when -Drawvk.lockView is set. */
 	public static void lockBeforeRender()
@@ -59,15 +75,25 @@ public final class RawVkDebugDump
 			mc.gui.setScreen(null);
 		}
 		LocalPlayer player = mc.player;
-		if (player == null)
+		// wait until the client player has been positioned by the server (avoid locking the initial 0,0,0)
+		if (player == null || player.tickCount < 20)
 		{
 			return;
 		}
 		if (!lockHasPos)
 		{
-			lockX = player.getX();
-			lockY = player.getY();
-			lockZ = player.getZ();
+			if (LOCK_POS != null)
+			{
+				lockX = LOCK_POS[0];
+				lockY = LOCK_POS[1];
+				lockZ = LOCK_POS[2];
+			}
+			else
+			{
+				lockX = player.getX();
+				lockY = player.getY();
+				lockZ = player.getZ();
+			}
 			lockHasPos = true;
 			LOGGER.info("[rawvk] lock view pos=" + lockX + "," + lockY + "," + lockZ
 					+ " yaw=" + LOCK_YAW + " pitch=" + LOCK_PITCH);

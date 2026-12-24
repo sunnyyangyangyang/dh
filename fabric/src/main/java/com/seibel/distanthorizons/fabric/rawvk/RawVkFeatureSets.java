@@ -5,6 +5,7 @@ import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import java.util.Set;
 import org.lwjgl.vulkan.VkPhysicalDeviceDescriptorHeapFeaturesEXT;
+import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceShaderUntypedPointersFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
@@ -31,4 +32,15 @@ public final class RawVkFeatureSets
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceMeshShaderFeaturesEXT.class), "taskShader")));
 	
 	private RawVkFeatureSets() { }
+	
+	/** Stage 3 GPU-driven terrain: bindless record textures (descriptor indexing) + drawIndirectCount. */
+	public static final FeatureSet GPU_CULL = new FeatureSet(
+			"rawvk gpu-driven culling (descriptor indexing + drawIndirectCount)",
+			Set.of(),
+			Set.of(
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceFeatures2.class), "shaderSampledImageArrayDynamicIndexing"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class), "descriptorIndexing"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class), "shaderSampledImageArrayNonUniformIndexing"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class), "descriptorBindingPartiallyBound"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class), "drawIndirectCount")));
 }

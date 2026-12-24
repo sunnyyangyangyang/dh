@@ -20,6 +20,7 @@ public abstract class MixinVulkanFeatureSets
 		Set<FeatureSet> base = cir.getReturnValue();
 		Set<FeatureSet> merged = new HashSet<>(base);
 		merged.add(RawVkFeatureSets.REQUIRED);
+		merged.add(RawVkFeatureSets.GPU_CULL);
 		cir.setReturnValue(merged);
 	}
 }
