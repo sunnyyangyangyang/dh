@@ -4,6 +4,7 @@ import com.seibel.distanthorizons.api.enums.rendering.EDhApiTerrainVertexFormat;
 import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.LodBufferContainer;
 import com.seibel.distanthorizons.core.render.QuadTree.LodRenderSection;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkGpuTerrainRenderer;
+import com.seibel.distanthorizons.fabric.rawvk.RawVkGpuMesher;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -36,6 +37,8 @@ public class MixinLodRenderSection
 	@Inject(method = "close", at = @At("HEAD"))
 	private void rawvk$onClose(CallbackInfo ci)
 	{
+		LodRenderSection self = (LodRenderSection) (Object) this;
+		RawVkGpuMesher.onSectionClosed(self.pos);
 		RawVkGpuTerrainRenderer.markSceneDirty();
 	}
 }

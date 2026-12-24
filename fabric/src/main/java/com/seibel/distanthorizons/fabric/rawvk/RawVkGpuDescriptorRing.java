@@ -35,7 +35,10 @@ final class RawVkGpuDescriptorRing
 	static final int BINDING_VISIBLE_COUNT = 8;
 	static final int BINDING_SCENE_NODES = 9;
 	static final int BINDING_SCENE_WRAPPERS = 10;
-	static final int BINDING_COUNT = 11;
+	static final int BINDING_RECORD_ARENA = 11;
+	static final int BINDING_MESH_COUNTS = 12;
+	static final int BINDING_MESH_INPUT = 13;
+	static final int BINDING_COUNT = 14;
 	static final int MAX_RECORD_SLOTS = 4096;
 
 	private static final int FRAME_SLOTS = 4;
@@ -120,7 +123,7 @@ final class RawVkGpuDescriptorRing
 			sizes.get(0).type(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(2 * MAX_SETS_PER_FRAME);
 			sizes.get(1).type(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount((2 + MAX_RECORD_SLOTS) * MAX_SETS_PER_FRAME);
 			sizes.get(2).type(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER).descriptorCount(MAX_SETS_PER_FRAME);
-			sizes.get(3).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(5 * MAX_SETS_PER_FRAME);
+			sizes.get(3).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(8 * MAX_SETS_PER_FRAME);
 			VkDescriptorPoolCreateInfo info = VkDescriptorPoolCreateInfo.calloc(stack)
 					.sType$Default()
 					.maxSets(MAX_SETS_PER_FRAME)
@@ -168,11 +171,12 @@ final class RawVkGpuDescriptorRing
 			long atlasView, long atlasSampler,
 			long modelTableView,
 			long itemsBuffer, long indirectBuffer, long visibleCountBuffer,
-			long sceneNodesBuffer, long sceneWrappersBuffer)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
+			long sceneNodesBuffer, long sceneWrappersBuffer,
+			long recordArenaBuffer, long meshCountsBuffer, long meshInputBuffer)
 		{
-			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(10, stack);
+			try (MemoryStack stack = MemoryStack.stackPush())
+			{
+				VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(13, stack);
 			int w = 0;
 
 			long[] uboBuffers = { vertSharedBuffer, fragBuffer };
@@ -198,8 +202,9 @@ final class RawVkGpuDescriptorRing
 					.descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
 					.pTexelBufferView(stack.longs(modelTableView));
 
-			long[] ssbos = { itemsBuffer, indirectBuffer, visibleCountBuffer, sceneNodesBuffer, sceneWrappersBuffer };
-			for (int i = 0; i < 5; i++)
+			long[] ssbos = { itemsBuffer, indirectBuffer, visibleCountBuffer, sceneNodesBuffer, sceneWrappersBuffer,
+					recordArenaBuffer, meshCountsBuffer, meshInputBuffer };
+			for (int i = 0; i < 8; i++)
 			{
 				VkDescriptorBufferInfo.Buffer info = VkDescriptorBufferInfo.calloc(1, stack);
 				info.get(0).buffer(ssbos[i]).offset(0L).range(-1L);
@@ -215,10 +220,22 @@ final class RawVkGpuDescriptorRing
 
 	void writeRecordSlots(long set, int startSlot, long[] views, long[] samplers, int count)
 	{
+		// Entries with no view/sampler belong to Stage 4b GPU-mesh wrappers (their records live
+		// in the record arena) and are left unbound by the partially-bound binding.
 		int done = 0;
 		while (done < count)
 		{
-			int n = Math.min(256, count - done);
+			if (views[startSlot + done] == 0L || samplers[startSlot + done] == 0L)
+			{
+				done++;
+				continue;
+			}
+			int n = 1;
+			while (done + n < count && n < 256
+					&& views[startSlot + done + n] != 0L && samplers[startSlot + done + n] != 0L)
+			{
+				n++;
+			}
 			try (MemoryStack stack = MemoryStack.stackPush())
 			{
 				VkDescriptorImageInfo.Buffer infos = VkDescriptorImageInfo.calloc(n, stack);

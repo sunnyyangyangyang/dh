@@ -4,6 +4,7 @@
 
 [[vk::binding(4, 0)]] Buffer<uint4> uModelQuadTable;
 [[vk::binding(5, 0)]] Sampler2D uQuadRecords[MAX_RECORD_TEXTURES];
+[[vk::binding(11, 0)]] StructuredBuffer<uint4> uRecordArena;
 
 // the same as LodQuadBuilder.RECORD_TEXTURE_WIDTH
 static const int DH_QUAD_RECORD_TEXTURE_WIDTH = 1024;
@@ -61,6 +62,23 @@ void dh_readRecord(int recordSlot, int recordIndex, out uint4 firstWords, out ui
         dh_unpackRgba16Words(dh_fetchRecordTexel(recordSlot, firstTexel + 3)));
 }
 
+// Stage 4b: GPU-meshed records live in a flat structured-buffer arena instead of record
+// textures; bit 31 of the DrawItem record selector switches between the two sources.
+void dh_readRecordSelect(int recordSlot, int recordIndex, out uint4 firstWords, out uint4 lastWords)
+{
+    uint selector = uint(recordSlot);
+    if ((selector & 0x80000000u) != 0u)
+    {
+        int rec = int(selector & 0x7FFFFFFFu) + recordIndex;
+        firstWords = uRecordArena[rec * 2];
+        lastWords = uRecordArena[rec * 2 + 1];
+    }
+    else
+    {
+        dh_readRecord(recordSlot, recordIndex, firstWords, lastWords);
+    }
+}
+
 uint4 dh_readModelCorner(int entryIndex, int corner)
 {
     return uModelQuadTable[entryIndex * 4 + corner];
@@ -106,7 +124,7 @@ DhVertex dh_decodeVertex(uint vertexIndex, int recordSlot)
     int corner = int(vertexIndex & 3u);
     uint4 firstWords;
     uint4 lastWords;
-    dh_readRecord(recordSlot, int(vertexIndex >> 2u), firstWords, lastWords);
+    dh_readRecordSelect(recordSlot, int(vertexIndex >> 2u), firstWords, lastWords);
 
     uint directionAndFlags = (lastWords.w >> 8u) & 0xFFu;
     uint direction = directionAndFlags & DH_RECORD_DIRECTION_MASK;

@@ -4,6 +4,7 @@
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> uVisibleCount;
 [[vk::binding(9, 0)]] StructuredBuffer<SceneNode> uScene;
 [[vk::binding(10, 0)]] StructuredBuffer<WrapperInfo> uWrappers;
+[[vk::binding(12, 0)]] StructuredBuffer<uint> uMeshCounts;
 
 // 128-byte push constant block written by Java (matches RawVkGpuTerrainRenderer.SELECT_PUSH_CONSTANT_BYTES).
 struct SelectParams
@@ -149,13 +150,45 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 break;
             }
             int wrapperIndex = firstWrapper + w;
-            int indexCount = uWrappers[wrapperIndex].indexCountPad.x;
-            DrawItem item;
-            item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperIndex);
-            item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, indexCount);
-            item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
-            uItems[passBase + emitted] = item;
-            emitted++;
+            WrapperInfo wrapperInfo = uWrappers[wrapperIndex];
+            uint wrapperSelector = uint(wrapperInfo.indexCountPad.x);
+            if ((wrapperSelector & 0x80000000u) != 0u)
+            {
+                // Stage 4b GPU mesh wrapper: bit 31 = arena record, x low bits = slot id,
+                // y = record base index in the arena, quad count comes from the GPU mesh counter.
+                // The shared DH index buffer covers at most 32768 quads per draw, so split larger
+                // sections into multiple draws with consecutive arena record ranges.
+                int slot = int(wrapperSelector & 0x7FFFFFFFu);
+                uint count = uMeshCounts[uint(slot) * 4u + uint(passIndex)];
+                if (count == 0u) { continue; }
+                uint cap = (passIndex == 0) ? 65536u : ((passIndex == 1) ? 16384u : 8192u);
+                int remaining = int(min(count, cap));
+                int recordBase = wrapperInfo.indexCountPad.y;
+                int chunkOffset = 0;
+                while (remaining > 0 && emitted < GPU_MAX_ITEMS_PER_PASS)
+                {
+                    int chunkQuads = min(remaining, 32768);
+                    DrawItem item;
+                    item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
+                            int(uint(recordBase + chunkOffset) | 0x80000000u));
+                    item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
+                    item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
+                    uItems[passBase + emitted] = item;
+                    emitted++;
+                    remaining -= chunkQuads;
+                    chunkOffset += chunkQuads;
+                }
+            }
+            else
+            {
+                int indexCount = int(wrapperSelector);
+                DrawItem item;
+                item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperIndex);
+                item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, indexCount);
+                item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
+                uItems[passBase + emitted] = item;
+                emitted++;
+            }
         }
     }
     uVisibleCount[3u + select.params0.z] = uint(emitted);

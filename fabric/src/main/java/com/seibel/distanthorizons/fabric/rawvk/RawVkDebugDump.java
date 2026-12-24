@@ -38,6 +38,9 @@ public final class RawVkDebugDump
 	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", "15"));
 	/** optional fixed camera position "x,y,z" for parity runs (-Drawvk.lockPos=...) */
 	private static final double[] LOCK_POS = parseLockPos(System.getProperty("rawvk.lockPos"));
+	/** optional fixed time of day for parity runs (-Drawvk.lockTime=6000); disabled when unset */
+	private static final String LOCK_TIME_PROP = System.getProperty("rawvk.lockTime");
+	private static final long LOCK_TIME = LOCK_TIME_PROP != null ? Long.parseLong(LOCK_TIME_PROP) : Long.MIN_VALUE;
 	private static int activeFrames = 0;
 	private static boolean dumpRequested = false;
 	private static int framesSinceDump = 0;
@@ -79,6 +82,22 @@ public final class RawVkDebugDump
 		if (player == null || player.tickCount < 20)
 		{
 			return;
+		}
+		if (LOCK_TIME != Long.MIN_VALUE && mc.hasSingleplayerServer())
+		{
+			var server = mc.getSingleplayerServer();
+			if (server != null)
+			{
+				server.execute(() ->
+				{
+					try
+					{
+						server.getCommands().performPrefixedCommand(
+								server.createCommandSourceStack().withSuppressedOutput(), "time set " + LOCK_TIME);
+					}
+					catch (Throwable ignored) { }
+				});
+			}
 		}
 		if (!lockHasPos)
 		{

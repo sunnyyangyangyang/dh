@@ -36,6 +36,7 @@
     ,"client.MixinMinecraftRawVkDebug"
     ,"client.MixinRenderBufferHandler"
     ,"client.MixinLodRenderSection"
+    ,"client.MixinColumnRenderBufferBuilder"
   ],
   "server": [],
   "injectors": {
