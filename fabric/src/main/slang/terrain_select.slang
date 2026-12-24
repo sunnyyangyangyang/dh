@@ -195,7 +195,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             {
                 int indexCount = int(wrapperSelector);
                 DrawItem item;
-                item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperIndex);
+                item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperInfo.indexCountPad.y);
                 item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, indexCount);
                 item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
                 (*items)[passBase + emitted] = item;

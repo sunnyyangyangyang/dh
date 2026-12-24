@@ -256,7 +256,7 @@ public final class RawVkProbe
 						.format(VK12.VK_FORMAT_R8G8B8A8_UNORM);
 				viewInfo.subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
 						.baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
-				probeTexIndex = res.writeSampledImage(vk, viewInfo, VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+				probeTexIndex = res.createSampledImage(vk, viewInfo, VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 				VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.calloc(stack)
 						.sType$Default()
@@ -269,7 +269,7 @@ public final class RawVkProbe
 						.compareEnable(false).minLod(0.0f).maxLod(0.0f)
 						.borderColor(VK12.VK_BORDER_COLOR_INT_OPAQUE_BLACK)
 						.unnormalizedCoordinates(false);
-				probeSampIndex = samp.writeSampler(vk, samplerInfo);
+				probeSampIndex = samp.createSampler(vk, samplerInfo);
 
 				VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack).sType$Default()
 						.size(256L).usage(VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
@@ -299,7 +299,7 @@ public final class RawVkProbe
 
 				var addrInfo = org.lwjgl.vulkan.VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(probeBuffer);
 				long address = VK12.vkGetBufferDeviceAddress(vk, addrInfo);
-				probeBufIndex = res.writeStorageBuffer(vk, address, 256L);
+				probeBufIndex = res.createStorageBuffer(vk, address, 256L);
 
 				resourceHeap = res;
 				samplerHeap = samp;
@@ -563,6 +563,8 @@ public final class RawVkProbe
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
 			ensureProbeImageInitialized(commandBuffer);
+			resourceHeap.flushUploads(commandBuffer);
+			samplerHeap.flushUploads(commandBuffer);
 			resourceHeap.bindResource(commandBuffer, stack);
 			samplerHeap.bindSampler(commandBuffer, stack);
 			var begin = VkRenderPassBeginInfo.calloc(stack)

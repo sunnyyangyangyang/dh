@@ -4,7 +4,6 @@ import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK12;
-import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
 
 /** Rebuilds the exact VkSamplerCreateInfo RenderPearl used for a GpuSampler descriptor-heap entry. */
@@ -27,10 +26,5 @@ final class RawVkHeapSampler
 				.anisotropyEnable(sampler.getMaxAnisotropy() > 1)
 				.maxAnisotropy((float) sampler.getMaxAnisotropy());
 		return info;
-	}
-
-	static int write(DescriptorHeap heap, VkDevice vk, VulkanGpuSampler sampler, MemoryStack stack)
-	{
-		return heap.writeSampler(vk, createInfo(sampler, stack));
 	}
 }

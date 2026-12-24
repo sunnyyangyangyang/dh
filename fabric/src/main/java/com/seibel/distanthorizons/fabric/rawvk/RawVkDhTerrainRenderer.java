@@ -41,7 +41,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.IdentityHashMap;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTDescriptorHeap;
@@ -90,11 +89,10 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.terrain", "true"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
-	private static final int FRAME_SLOTS = 4;
 	private static final int MAX_RECORD_TEXTURES = 4096;
-	private static final int HEAP_STORAGE_BUFFERS_PER_FRAME = 8;
-	private static final int HEAP_SAMPLED_IMAGES_PER_FRAME = MAX_RECORD_TEXTURES + 16;
-	private static final int HEAP_SAMPLERS_PER_FRAME = 8;
+	private static final int HEAP_STORAGE_BUFFERS = 8;
+	private static final int HEAP_SAMPLED_IMAGES = MAX_RECORD_TEXTURES + 2048;
+	private static final int HEAP_SAMPLERS = 8;
 	private static final int TERRAIN_ROOT_BYTES = 224;
 
 	private static final DhVec3f MODEL_POS = new DhVec3f();
@@ -107,12 +105,16 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 	private boolean initialised = false;
 	private boolean failed = false;
 	private VulkanDevice deviceRef = null;
-	private final DescriptorHeap[] resourceHeaps = new DescriptorHeap[FRAME_SLOTS];
-	private final DescriptorHeap[] samplerHeaps = new DescriptorHeap[FRAME_SLOTS];
+	private DescriptorHeap resourceHeap = null;
+	private DescriptorHeap samplerHeap = null;
 	private final RawVkModelTableMirror modelTableMirror = new RawVkModelTableMirror();
-	private final IdentityHashMap<BlazeTextureWrapper, Integer> recordImageHandleByTexture = new IdentityHashMap<>();
+	private RawVkDescriptorCache.StorageSlot modelTableSlot = null;
+	private RawVkDescriptorCache.ImageSlot lightMapSlot = null;
+	private RawVkDescriptorCache.ImageSlot atlasSlot = null;
+	private RawVkDescriptorCache.SamplerSlot lightMapSamplerSlot = null;
+	private RawVkDescriptorCache.SamplerSlot atlasSamplerSlot = null;
+	private RawVkDescriptorCache.RecordTextureCache recordTextureCache = null;
 	private final ByteBuffer drawPush = ByteBuffer.allocateDirect(TERRAIN_ROOT_BYTES).order(ByteOrder.nativeOrder());
-	private int frameSlotIndex = 0;
 
 	private long renderPass = 0L;
 	private long opaquePipeline = 0L;
@@ -146,12 +148,15 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			throw new IllegalStateException("rawvk physical device not captured");
 		}
 		this.deviceRef = device;
-		for (int i = 0; i < FRAME_SLOTS; i++)
-		{
-			this.resourceHeaps[i] = DescriptorHeap.createResource(vk, physicalDevice, 0,
-					HEAP_STORAGE_BUFFERS_PER_FRAME, HEAP_SAMPLED_IMAGES_PER_FRAME);
-			this.samplerHeaps[i] = DescriptorHeap.createSampler(vk, physicalDevice, HEAP_SAMPLERS_PER_FRAME);
-		}
+		this.resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0,
+				HEAP_STORAGE_BUFFERS, HEAP_SAMPLED_IMAGES);
+		this.samplerHeap = DescriptorHeap.createSampler(vk, physicalDevice, HEAP_SAMPLERS);
+		this.modelTableSlot = new RawVkDescriptorCache.StorageSlot();
+		this.lightMapSlot = new RawVkDescriptorCache.ImageSlot(VK12.VK_IMAGE_LAYOUT_GENERAL);
+		this.atlasSlot = new RawVkDescriptorCache.ImageSlot(VK12.VK_IMAGE_LAYOUT_GENERAL);
+		this.lightMapSamplerSlot = new RawVkDescriptorCache.SamplerSlot();
+		this.atlasSamplerSlot = new RawVkDescriptorCache.SamplerSlot();
+		this.recordTextureCache = new RawVkDescriptorCache.RecordTextureCache();
 		this.initialised = true;
 		LOGGER.info("[rawvk] raw terrain renderer active (Slang + raw Vulkan)");
 	}
@@ -418,10 +423,12 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
 			{
 				this.frameCounter++;
-				this.frameSlotIndex = Math.floorMod(this.frameCounter, FRAME_SLOTS);
-				this.resourceHeaps[this.frameSlotIndex].reset();
-				this.samplerHeaps[this.frameSlotIndex].reset();
-				this.recordImageHandleByTexture.clear();
+				this.resourceHeap.reclaim(this.frameCounter);
+				this.samplerHeap.reclaim(this.frameCounter);
+				if (this.frameCounter % 120 == 0)
+				{
+					this.recordTextureCache.prune(this.resourceHeap, this.frameCounter);
+				}
 			}
 
 			IProfilerWrapper profiler = renderEventParam.profiler;
@@ -500,23 +507,23 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 					return;
 				}
 
-				DescriptorHeap heap = this.resourceHeaps[this.frameSlotIndex];
-				DescriptorHeap sampHeap = this.samplerHeaps[this.frameSlotIndex];
-				int hLightMapImage;
-				int hLightMapSampler;
-				int hAtlasImage;
-				int hAtlasSampler;
-				int hModelTable;
+				DescriptorHeap heap = this.resourceHeap;
+				DescriptorHeap sampHeap = this.samplerHeap;
+				long frame = this.frameCounter;
+				int hLightMapImage = this.lightMapSlot.handle(heap, vk, lightMapView, frame);
+				int hLightMapSampler = this.lightMapSamplerSlot.handle(sampHeap, vk, lightMapSampler, frame);
+				int hAtlasImage = this.atlasSlot.handle(heap, vk, atlasView, frame);
+				int hAtlasSampler = this.atlasSamplerSlot.handle(sampHeap, vk, atlasSampler, frame);
+				int hModelTable = this.modelTableSlot.handle(heap, vk,
+						modelTableBuffer.deviceAddress(), modelTableBuffer.size(), frame);
+				this.prewarmRecordTextures(vk, heap, bufferContainers, terrainPass, opaquePass, frame);
 				try (MemoryStack stack = MemoryStack.stackPush())
 				{
 					heap.bindResource(cmd, stack);
 					sampHeap.bindSampler(cmd, stack);
-					hLightMapImage = RawVkHeapImage.from(lightMapView).write(heap, vk, stack);
-					hLightMapSampler = RawVkHeapSampler.write(sampHeap, vk, lightMapSampler, stack);
-					hAtlasImage = RawVkHeapImage.from(atlasView).write(heap, vk, stack);
-					hAtlasSampler = RawVkHeapSampler.write(sampHeap, vk, atlasSampler, stack);
-					hModelTable = heap.writeStorageBuffer(vk, modelTableBuffer.deviceAddress(), modelTableBuffer.size());
 				}
+				heap.flushUploads(cmd);
+				sampHeap.flushUploads(cmd);
 				RawVkTerrainPush.putVertShared(this.drawPush, 0, renderEventParam, this.frameIndexMod8, width, height);
 				RawVkTerrainPush.putFragUniform(this.drawPush, 128, renderEventParam);
 
@@ -608,20 +615,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 								BEFORE_BUFFER_RENDER_EVENT_PARAM.clearLevelReferences();
 							}
 
-							Integer handleObj = this.recordImageHandleByTexture.get(recordTexture);
-							int hRecordImage;
-							if (handleObj == null)
-							{
-								try (MemoryStack stack = MemoryStack.stackPush())
-								{
-									hRecordImage = RawVkHeapImage.from(recordView).write(heap, vk, stack);
-								}
-								this.recordImageHandleByTexture.put(recordTexture, Integer.valueOf(hRecordImage));
-							}
-							else
-							{
-								hRecordImage = handleObj.intValue();
-							}
+							int hRecordImage = this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
 							this.drawPush.putInt(160, minCorner.x).putInt(164, minCorner.y).putInt(168, minCorner.z).putInt(172, 0);
 							RawVkPushData.putHandle(this.drawPush, 176, hLightMapImage);
 							RawVkPushData.putHandle(this.drawPush, 184, hLightMapSampler);
@@ -649,6 +643,54 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			this.failed = true;
 			LOGGER.error("[rawvk] raw terrain renderer failed, falling back to Blaze from next frame", t);
+		}
+	}
+
+	/** Ensures every quad-record descriptor used by this pass is allocated before the render pass starts. */
+	private void prewarmRecordTextures(VkDevice vk, DescriptorHeap heap,
+			IDhApiReadOnlyList<? extends IDhApiTerrainBufferContainer> bufferContainers,
+			EDhApiTerrainRenderPass terrainPass, boolean opaquePass, long frame)
+	{
+		for (int lodIndex = 0; lodIndex < bufferContainers.size(); lodIndex++)
+		{
+			int containerIndex = opaquePass ? lodIndex : (bufferContainers.size() - 1 - lodIndex);
+			IDhApiTerrainBufferContainer apiBufferContainer = bufferContainers.get(containerIndex);
+			IDhApiVertexBufferWrapper[] bufferWrapperList;
+			if (!opaquePass)
+			{
+				bufferWrapperList = apiBufferContainer.getVboTransparentWrappers();
+			}
+			else
+			{
+				bufferWrapperList = (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO)
+						? apiBufferContainer.getVboWithoutSsaoWrappers()
+						: apiBufferContainer.getVboOpaqueWrappers();
+			}
+			if (bufferWrapperList == null)
+			{
+				continue;
+			}
+			for (int i = 0; i < bufferWrapperList.length; i++)
+			{
+				if (!(bufferWrapperList[i] instanceof BlazeVertexBufferWrapper bufferWrapper))
+				{
+					continue;
+				}
+				if (!bufferWrapper.uploaded || bufferWrapper.vertexCount == 0 || bufferWrapper.indexCount <= 0)
+				{
+					continue;
+				}
+				BlazeTextureWrapper recordTexture = bufferWrapper.recordTexture;
+				if (recordTexture == null || recordTexture.getTexture() == null || recordTexture.getTexture().isClosed())
+				{
+					continue;
+				}
+				if (!(recordTexture.getTextureView() instanceof VulkanGpuTextureView recordView))
+				{
+					continue;
+				}
+				this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
+			}
 		}
 	}
 
@@ -689,11 +731,9 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				VkDevice vk = device.vkDevice();
 				this.destroyPipelinesAndPass(vk);
-				for (int i = 0; i < FRAME_SLOTS; i++)
-				{
-					if (this.resourceHeaps[i] != null) { this.resourceHeaps[i].destroy(vk); this.resourceHeaps[i] = null; }
-					if (this.samplerHeaps[i] != null) { this.samplerHeaps[i].destroy(vk); this.samplerHeaps[i] = null; }
-				}
+				if (this.resourceHeap != null) { this.resourceHeap.destroy(vk); this.resourceHeap = null; }
+				if (this.samplerHeap != null) { this.samplerHeap.destroy(vk); this.samplerHeap = null; }
+				if (this.recordTextureCache != null) { this.recordTextureCache.clear(); this.recordTextureCache = null; }
 				this.modelTableMirror.release();
 			}
 			catch (Throwable ignored)
@@ -706,6 +746,11 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		this.failed = false;
 		this.frameCounter = 0;
 		this.frameIndexMod8 = 0;
+		this.modelTableSlot = null;
+		this.lightMapSlot = null;
+		this.atlasSlot = null;
+		this.lightMapSamplerSlot = null;
+		this.atlasSamplerSlot = null;
 		this.colorFormat = 0;
 		this.depthFormat = 0;
 	}

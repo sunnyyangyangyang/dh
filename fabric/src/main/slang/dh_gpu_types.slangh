@@ -53,5 +53,6 @@ struct SceneNode
 // 16 bytes, one entry per BlazeVertexBufferWrapper in a pass's wrapper table.
 struct WrapperInfo
 {
-    int4 indexCountPad;     // x = indexCount
+    int4 indexCountPad;     // x = indexCount (or 0x80000000|slot for arena wrappers),
+                            // y = record texture descriptor handle (CPU) or arena record base (GPU mesh)
 };

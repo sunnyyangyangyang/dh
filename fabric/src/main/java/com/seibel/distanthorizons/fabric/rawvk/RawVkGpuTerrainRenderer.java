@@ -51,10 +51,8 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
-import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
@@ -141,7 +139,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int SELECT_PUSH_DATA_BYTES = 168;
 	private static final int CULL_PUSH_DATA_BYTES = 136;
 	private static final int MESH_PUSH_DATA_BYTES = 40;
-	private static final int TERRAIN_ROOT_BYTES = 216;
+	private static final int TERRAIN_ROOT_BYTES = 208;
 	private static final int MESH_THREADS_PER_JOB = 4096;
 	private static final int MESH_GROUPS_PER_JOB = MESH_THREADS_PER_JOB / 64;
 	private static final int MESH_SLOT_RECORDS = RawVkGpuMesher.SLOT_RECORDS;
@@ -156,9 +154,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
 	private static final int MAX_RECORD_SLOTS = 4096;
-	private static final int HEAP_STORAGE_BUFFERS_PER_FRAME = 64;
-	private static final int HEAP_SAMPLED_IMAGES_PER_FRAME = 3 * (MAX_RECORD_SLOTS + 8);
-	private static final int HEAP_SAMPLERS_PER_FRAME = 16;
+	private static final int HEAP_STORAGE_BUFFERS = 128;
+	private static final int HEAP_SAMPLED_IMAGES = 4 * MAX_RECORD_SLOTS + 64;
+	private static final int HEAP_SAMPLERS = 16;
 
 	private static final IMinecraftClientWrapper MC_CLIENT = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
 	private static final IMinecraftRenderWrapper MC_RENDER = SingletonInjector.INSTANCE.get(IMinecraftRenderWrapper.class);
@@ -229,8 +227,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private boolean initialised = false;
 	private boolean failed = false;
 	private VulkanDevice deviceRef = null;
-	private final DescriptorHeap[] resourceHeaps = new DescriptorHeap[FRAME_SLOTS];
-	private final DescriptorHeap[] samplerHeaps = new DescriptorHeap[FRAME_SLOTS];
+	private DescriptorHeap resourceHeap = null;
+	private DescriptorHeap samplerHeap = null;
 	private final RawVkHostBuffer[] itemBuffers = new RawVkHostBuffer[FRAME_SLOTS];
 	private final RawVkHostBuffer[] indirectBuffers = new RawVkHostBuffer[FRAME_SLOTS];
 	private final RawVkHostBuffer[] countBuffers = new RawVkHostBuffer[FRAME_SLOTS];
@@ -255,9 +253,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	// per-frame CPU build state
 	private int frameSlotIndex = 0;
 	private int frameItemCount = 0;
-	private int recordSlotCount = 0;
-	private int frameRecordTexBase = 0;
-	private final IdentityHashMap<BlazeTextureWrapper, Integer> recordSlotByTexture = new IdentityHashMap<>();
 	private long frameIndexBuffer = 0L;
 	private boolean frameIndexBufferValid = true;
 
@@ -271,10 +266,27 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int sceneNodeCount = 0;
 	private int sceneRootCount = 0;
 	private final int[] sceneRoots = new int[16];
-	private final RawVkHeapImage[][] scenePassViews = { new RawVkHeapImage[0], new RawVkHeapImage[0], new RawVkHeapImage[0] };
-	private final int[] scenePassWrapperCounts = new int[3];
 	private long sceneIndexBuffer = 0L;
 	private boolean useGpuLodThisFrame = false;
+
+	// persistent descriptor caches (device-local descriptor heap)
+	private RawVkDescriptorCache.StorageSlot modelTableSlot = null;
+	private RawVkDescriptorCache.StorageSlot arenaSlot = null;
+	private RawVkDescriptorCache.ImageSlot lightMapSlot = null;
+	private RawVkDescriptorCache.ImageSlot atlasSlot = null;
+	private RawVkDescriptorCache.SamplerSlot lightMapSamplerSlot = null;
+	private RawVkDescriptorCache.SamplerSlot atlasSamplerSlot = null;
+	private RawVkDescriptorCache.RecordTextureCache recordTextureCache = null;
+	private int[] itemHandles = null;
+	private int[] indirectHandles = null;
+	private int[] countHandles = null;
+	private int[] meshInputHandles = null;
+	private int[] sceneNodeHandles = null;
+	private int[][] sceneWrapperHandles = null;
+	private int meshCountsHandle = -1;
+	private RawVkGpuTimestamps timestamps = null;
+	private int timestampSlot = -1;
+	private boolean timestampSlotReset = false;
 
 	// Stage 4b GPU meshing state (render thread only)
 	private long meshPipeline = 0L;
@@ -386,12 +398,22 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			throw new IllegalStateException("rawvk physical device not captured");
 		}
 		this.deviceRef = device;
-		for (int i = 0; i < FRAME_SLOTS; i++)
-		{
-			this.resourceHeaps[i] = DescriptorHeap.createResource(vk, physicalDevice, 0,
-					HEAP_STORAGE_BUFFERS_PER_FRAME, HEAP_SAMPLED_IMAGES_PER_FRAME);
-			this.samplerHeaps[i] = DescriptorHeap.createSampler(vk, physicalDevice, HEAP_SAMPLERS_PER_FRAME);
-		}
+		this.resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0,
+				HEAP_STORAGE_BUFFERS, HEAP_SAMPLED_IMAGES);
+		this.samplerHeap = DescriptorHeap.createSampler(vk, physicalDevice, HEAP_SAMPLERS);
+		this.modelTableSlot = new RawVkDescriptorCache.StorageSlot();
+		this.arenaSlot = new RawVkDescriptorCache.StorageSlot();
+		this.lightMapSlot = new RawVkDescriptorCache.ImageSlot(VK12.VK_IMAGE_LAYOUT_GENERAL);
+		this.atlasSlot = new RawVkDescriptorCache.ImageSlot(VK12.VK_IMAGE_LAYOUT_GENERAL);
+		this.lightMapSamplerSlot = new RawVkDescriptorCache.SamplerSlot();
+		this.atlasSamplerSlot = new RawVkDescriptorCache.SamplerSlot();
+		this.recordTextureCache = new RawVkDescriptorCache.RecordTextureCache();
+		this.itemHandles = new int[FRAME_SLOTS];
+		this.indirectHandles = new int[FRAME_SLOTS];
+		this.countHandles = new int[FRAME_SLOTS];
+		this.meshInputHandles = new int[FRAME_SLOTS];
+		this.sceneNodeHandles = new int[SCENE_SLOTS];
+		this.sceneWrapperHandles = new int[SCENE_SLOTS][3];
 		for (int i = 0; i < FRAME_SLOTS; i++)
 		{
 			this.itemBuffers[i] = RawVkHostBuffer.create(vk, physicalDevice,
@@ -426,6 +448,31 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.meshArenaSlots = 16;
 		this.meshArena = RawVkDeviceBuffer.create(vk, physicalDevice,
 				(long) this.meshArenaSlots * MESH_SLOT_RECORDS * MESH_RECORD_BYTES, MESH_ARENA_USAGE);
+		for (int i = 0; i < FRAME_SLOTS; i++)
+		{
+			this.itemHandles[i] = this.resourceHeap.createStorageBuffer(vk,
+					this.itemBuffers[i].deviceAddress(), this.itemBuffers[i].size());
+			this.indirectHandles[i] = this.resourceHeap.createStorageBuffer(vk,
+					this.indirectBuffers[i].deviceAddress(), this.indirectBuffers[i].size());
+			this.countHandles[i] = this.resourceHeap.createStorageBuffer(vk,
+					this.countBuffers[i].deviceAddress(), this.countBuffers[i].size());
+			this.meshInputHandles[i] = this.resourceHeap.createStorageBuffer(vk,
+					this.meshInputBuffers[i].deviceAddress(), this.meshInputBuffers[i].size());
+		}
+		for (int i = 0; i < SCENE_SLOTS; i++)
+		{
+			this.sceneNodeHandles[i] = this.resourceHeap.createStorageBuffer(vk,
+					this.sceneNodeBuffers[i].deviceAddress(), this.sceneNodeBuffers[i].size());
+			for (int pass = 0; pass < 3; pass++)
+			{
+				this.sceneWrapperHandles[i][pass] = this.resourceHeap.createStorageBuffer(vk,
+						this.sceneWrapperBuffers[i][pass].deviceAddress(), this.sceneWrapperBuffers[i][pass].size());
+			}
+		}
+		this.meshCountsHandle = this.resourceHeap.createStorageBuffer(vk,
+				this.meshCountsBuffer.deviceAddress(), this.meshCountsBuffer.size());
+		this.timestamps = new RawVkGpuTimestamps(vk, device.getDeviceInfo().timestampPeriod());
+		this.timestampSlot = -1;
 		this.meshNextSlot = 0;
 		this.meshFreeSlotCount = 0;
 		this.frameJobCount = 0;
@@ -753,11 +800,17 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				this.frameCounter++;
 				this.frameSlotIndex = Math.floorMod(this.frameCounter, FRAME_SLOTS);
-				this.resourceHeaps[this.frameSlotIndex].reset();
-				this.samplerHeaps[this.frameSlotIndex].reset();
+				this.resourceHeap.reclaim(this.frameCounter);
+				this.samplerHeap.reclaim(this.frameCounter);
+				if (this.frameCounter % 120L == 0L)
+				{
+					this.recordTextureCache.prune(this.resourceHeap, this.frameCounter);
+				}
 				this.frameItemCount = 0;
 				this.frameIndexBuffer = 0L;
 				this.frameIndexBufferValid = true;
+				this.timestampSlot = this.timestamps != null ? this.timestamps.beginFrame(this.frameCounter) : -1;
+				this.timestampSlotReset = false;
 				this.prepareGpuLodSelection(renderEventParam);
 			}
 
@@ -843,52 +896,50 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						: (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO ? 1 : 2);
 				int countIndex = passIndex;
 				boolean compact = (passIndex < 2);
-				DescriptorHeap heap = this.resourceHeaps[this.frameSlotIndex];
-				DescriptorHeap sampHeap = this.samplerHeaps[this.frameSlotIndex];
-				int hLightMapImage;
-				int hLightMapSampler;
-				int hAtlasImage;
-				int hAtlasSampler;
-				int hModelTable;
-				int hItems;
-				int hIndirect;
-				int hVisibleCount;
-				int hSceneNodes;
-				int hSceneWrappers;
-				int hArena;
-				int hMeshCounts;
-				int hMeshInput;
+				DescriptorHeap heap = this.resourceHeap;
+				DescriptorHeap sampHeap = this.samplerHeap;
+				long frame = this.frameCounter;
+				int hLightMapImage = this.lightMapSlot.handle(heap, vk, lightMapView, frame);
+				int hLightMapSampler = this.lightMapSamplerSlot.handle(sampHeap, vk, lightMapSampler, frame);
+				int hAtlasImage = this.atlasSlot.handle(heap, vk, atlasView, frame);
+				int hAtlasSampler = this.atlasSamplerSlot.handle(sampHeap, vk, atlasSampler, frame);
+				int hModelTable = this.modelTableSlot.handle(heap, vk,
+						modelTableBuffer.deviceAddress(), modelTableBuffer.size(), frame);
+				int hItems = this.itemHandles[this.frameSlotIndex];
+				int hIndirect = this.indirectHandles[this.frameSlotIndex];
+				int hVisibleCount = this.countHandles[this.frameSlotIndex];
+				int hSceneNodes = this.sceneNodeHandles[this.currentSceneSlot];
+				int hSceneWrappers = this.sceneWrapperHandles[this.currentSceneSlot][passIndex];
+				int hArena = this.arenaSlot.handle(heap, vk, this.meshArena.deviceAddress(), this.meshArena.size(), frame);
+				int hMeshCounts = this.meshCountsHandle;
+				int hMeshInput = this.meshInputHandles[this.frameSlotIndex];
 				try (MemoryStack stack = MemoryStack.stackPush())
 				{
 					heap.bindResource(cmd, stack);
 					sampHeap.bindSampler(cmd, stack);
-					hLightMapImage = RawVkHeapImage.from(lightMapView).write(heap, vk, stack);
-					hLightMapSampler = RawVkHeapSampler.write(sampHeap, vk, lightMapSampler, stack);
-					hAtlasImage = RawVkHeapImage.from(atlasView).write(heap, vk, stack);
-					hAtlasSampler = RawVkHeapSampler.write(sampHeap, vk, atlasSampler, stack);
-					hModelTable = heap.writeStorageBuffer(vk, modelTableBuffer.deviceAddress(), modelTableBuffer.size());
-					hItems = heap.writeStorageBuffer(vk, itemBuf.deviceAddress(), itemBuf.size());
-					hIndirect = heap.writeStorageBuffer(vk, indirectBuf.deviceAddress(), indirectBuf.size());
-					hVisibleCount = heap.writeStorageBuffer(vk, countBuf.deviceAddress(), countBuf.size());
-					hSceneNodes = heap.writeStorageBuffer(vk, this.sceneNodeBuffers[this.currentSceneSlot].deviceAddress(), this.sceneNodeBuffers[this.currentSceneSlot].size());
-					hSceneWrappers = heap.writeStorageBuffer(vk, this.sceneWrapperBuffers[this.currentSceneSlot][passIndex].deviceAddress(), this.sceneWrapperBuffers[this.currentSceneSlot][passIndex].size());
-					hArena = heap.writeStorageBuffer(vk, this.meshArena.deviceAddress(), this.meshArena.size());
-					hMeshCounts = heap.writeStorageBuffer(vk, this.meshCountsBuffer.deviceAddress(), this.meshCountsBuffer.size());
-					hMeshInput = heap.writeStorageBuffer(vk, this.meshInputBuffers[this.frameSlotIndex].deviceAddress(), this.meshInputBuffers[this.frameSlotIndex].size());
 				}
 
 				computeFrustumPlanes(renderEventParam);
+				heap.flushUploads(cmd);
+				sampHeap.flushUploads(cmd);
+				if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
+				{
+					this.timestampMark(cmd, RawVkGpuTimestamps.MARK_START, RawVkGpuTimestamps.STAGE_START);
+				}
 
 				// Stage 4b: arena growth copies, then this frame's mesh compute jobs
 				this.applyPendingArenaCopies(cmd);
 				this.dispatchMeshJobs(cmd, hArena, hMeshCounts, hMeshInput);
+				if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
+				{
+					this.timestampMark(cmd, RawVkGpuTimestamps.MARK_MESH, RawVkGpuTimestamps.STAGE_COMPUTE);
+				}
 
 				int worldMinY = renderEventParam.clientLevelWrapper.getMinHeight();
 				int worldMaxY = renderEventParam.clientLevelWrapper.getMaxHeight();
 				int passBase;
 				int passCount;
 				long drawIndexBuffer;
-				int hQuadTextures = 0;
 
 				if (gpuLod)
 				{
@@ -899,29 +950,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					if (drawIndexBuffer == 0L)
 					{
 						return;
-					}
-
-					// One sampled-image descriptor per wrapper slot, starting at handle index 0 for
-					// this pass. GPU-mesh (arena) wrappers reuse a placeholder so the contiguous
-					// descriptor index still equals the wrapper index used by terrain_select.
-					RawVkHeapImage[] sceneViews = this.scenePassViews[passIndex];
-					int wrapperCount = Math.min(this.scenePassWrapperCounts[passIndex], sceneViews.length);
-					RawVkHeapImage placeholder = null;
-					for (int i = 0; i < wrapperCount; i++)
-					{
-						if (sceneViews[i] != null) { placeholder = sceneViews[i]; break; }
-					}
-					if (placeholder != null)
-					{
-						try (MemoryStack stack = MemoryStack.stackPush())
-						{
-							for (int i = 0; i < wrapperCount; i++)
-							{
-								RawVkHeapImage image = sceneViews[i] != null ? sceneViews[i] : placeholder;
-								int handle = image.write(heap, vk, stack);
-								if (i == 0) { hQuadTextures = handle; }
-							}
-						}
 					}
 
 					// CPU zeroes the header item count and the compacted visible counter (slot is not in flight)
@@ -964,6 +992,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.push(cmd, push, stack);
 					}
 					VK12.vkCmdDispatch(cmd, 1, 1, 1);
+					if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
+					{
+						this.timestampMark(cmd, RawVkGpuTimestamps.MARK_SELECT, RawVkGpuTimestamps.STAGE_COMPUTE);
+					}
 					computeToComputeBarrier(cmd);
 
 					profiler.popPush("gpu cull dispatch");
@@ -973,6 +1005,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						this.pushCullData(cmd, passBase, passCount, countIndex, compact, hItems, hIndirect, hVisibleCount, stack);
 					}
 					VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
+					if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
+					{
+						this.timestampMark(cmd, RawVkGpuTimestamps.MARK_CULL, RawVkGpuTimestamps.STAGE_COMPUTE);
+					}
 					computeToDrawBarrier(cmd);
 				}
 				else
@@ -980,11 +1016,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					// Stage 3 CPU path: build candidate draw items for this pass
 					passBase = this.frameItemCount;
 					profiler.popPush("gpu cull items");
-					// each pass gets its own descriptor set + bindless slot table (descriptor sets
-					// must not be updated after being bound in this command buffer)
-					this.recordSlotCount = 0;
-					this.recordSlotByTexture.clear();
-					this.frameRecordTexBase = 0;
 					for (int lodIndex = 0; lodIndex < bufferContainers.size(); lodIndex++)
 					{
 						int containerIndex = opaquePass ? lodIndex : (bufferContainers.size() - 1 - lodIndex);
@@ -1049,33 +1080,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							{
 								throw new IllegalStateException("too many terrain draw items (" + MAX_ITEMS + ")");
 							}
-							Integer slotObj = this.recordSlotByTexture.get(recordTexture);
-							int slot;
-							if (slotObj == null)
-							{
-								slot = this.recordSlotCount++;
-								if (slot >= MAX_RECORD_SLOTS)
-								{
-									throw new IllegalStateException("too many record textures in one frame (" + MAX_RECORD_SLOTS + ")");
-								}
-								this.recordSlotByTexture.put(recordTexture, slot);
-								try (MemoryStack stack = MemoryStack.stackPush())
-								{
-									int handle = RawVkHeapImage.from(recordView).write(heap, vk, stack);
-									if (slot == 0)
-									{
-										this.frameRecordTexBase = handle;
-									}
-									else if (handle != this.frameRecordTexBase + slot)
-									{
-										throw new IllegalStateException("non-contiguous record texture descriptors");
-									}
-								}
-							}
-							else
-							{
-								slot = slotObj;
-							}
+							int recordHandle = this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
 
 							// fire the same per-buffer API event as the Blaze/raw per-draw path
 							{
@@ -1094,7 +1099,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							MemoryUtil.memPutInt(itemAddr + 0L, minCorner.x);
 							MemoryUtil.memPutInt(itemAddr + 4L, minCorner.y);
 							MemoryUtil.memPutInt(itemAddr + 8L, minCorner.z);
-							MemoryUtil.memPutInt(itemAddr + 12L, slot);
+							MemoryUtil.memPutInt(itemAddr + 12L, recordHandle);
 							MemoryUtil.memPutInt(itemAddr + 16L, blockMinX);
 							MemoryUtil.memPutInt(itemAddr + 20L, worldMinY);
 							MemoryUtil.memPutInt(itemAddr + 24L, blockMinZ);
@@ -1117,11 +1122,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					}
 					drawIndexBuffer = this.frameIndexBuffer;
 
-					hQuadTextures = this.frameRecordTexBase;
-
 					// CPU zeroes the visible counter for compacted passes (slot is not in flight)
 					MemoryUtil.memPutInt(countBuf.mappedPointer() + (long)countIndex * 4L, 0);
 
+					heap.flushUploads(cmd);
+					sampHeap.flushUploads(cmd);
 					fullMemoryBarrier(cmd);
 
 					profiler.popPush("gpu cull dispatch");
@@ -1131,6 +1136,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						this.pushCullData(cmd, passBase, passCount, countIndex, compact, hItems, hIndirect, hVisibleCount, stack);
 					}
 					VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
+					if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
+					{
+						this.timestampMark(cmd, RawVkGpuTimestamps.MARK_CULL, RawVkGpuTimestamps.STAGE_COMPUTE);
+					}
 					computeToDrawBarrier(cmd);
 				}
 
@@ -1172,7 +1181,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.putHandle(root, 184, hModelTable);
 						RawVkPushData.putHandle(root, 192, hItems);
 						RawVkPushData.putHandle(root, 200, hArena);
-						RawVkPushData.putHandle(root, 208, hQuadTextures);
 						root.position(TERRAIN_ROOT_BYTES);
 						root.flip();
 						RawVkPushData.push(cmd, root, stack);
@@ -1194,6 +1202,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				{
 					VK12.vkCmdEndRenderPass(cmd);
 				}
+				int drawMark = passIndex == 0 ? RawVkGpuTimestamps.MARK_DRAW_OPAQUE
+						: (passIndex == 1 ? RawVkGpuTimestamps.MARK_DRAW_NOSSAO
+						: RawVkGpuTimestamps.MARK_DRAW_TRANSPARENT);
+				this.timestampMark(cmd, drawMark, RawVkGpuTimestamps.STAGE_DRAW);
 				fullMemoryBarrier(cmd);
 			}
 		}
@@ -1545,13 +1557,23 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 		this.sceneVersion++;
 		int slot = Math.floorMod(this.sceneVersion, SCENE_SLOTS);
+		VkDevice vk = this.deviceRef.vkDevice();
 		writeInts(this.sceneNodeBuffers[slot], collector.nodeInts, collector.nodeCount * 24);
 		for (int pass = 0; pass < 3; pass++)
 		{
 			int count = collector.wrapperCount[pass];
+			for (int i = 0; i < count; i++)
+			{
+				int selector = collector.wrapperInts[pass][i * 4];
+				if ((selector & 0x80000000) == 0)
+				{
+					BlazeTextureWrapper recordTexture = collector.recordTextures[pass][i];
+					VulkanGpuTextureView recordView = (VulkanGpuTextureView) recordTexture.getTextureView();
+					int handle = this.recordTextureCache.handle(this.resourceHeap, vk, recordTexture, recordView, this.frameCounter);
+					collector.wrapperInts[pass][i * 4 + 1] = handle;
+				}
+			}
 			writeInts(this.sceneWrapperBuffers[slot][pass], collector.wrapperInts[pass], count * 4);
-			this.scenePassViews[pass] = Arrays.copyOf(collector.views[pass], count);
-			this.scenePassWrapperCounts[pass] = count;
 		}
 		this.currentSceneSlot = slot;
 		this.sceneNodeCount = collector.nodeCount;
@@ -1602,7 +1624,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		final int[][] wrapperInts = {
 				new int[MAX_RECORD_SLOTS * 4], new int[MAX_RECORD_SLOTS * 4], new int[MAX_RECORD_SLOTS * 4] };
 		final int[] wrapperCount = new int[3];
-		final RawVkHeapImage[][] views = { new RawVkHeapImage[MAX_RECORD_SLOTS], new RawVkHeapImage[MAX_RECORD_SLOTS], new RawVkHeapImage[MAX_RECORD_SLOTS] };
+		final BlazeTextureWrapper[][] recordTextures = {
+				new BlazeTextureWrapper[MAX_RECORD_SLOTS], new BlazeTextureWrapper[MAX_RECORD_SLOTS], new BlazeTextureWrapper[MAX_RECORD_SLOTS] };
 		final boolean[] coverable = new boolean[MAX_SCENE_NODES];
 		long indexBuffer = 0L;
 		boolean overflow = false;
@@ -1764,7 +1787,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							}
 							int slot = first + count;
 							this.wrapperInts[pass][slot * 4] = wrapper.indexCount;
-							this.views[pass][slot] = RawVkHeapImage.from(recordView);
+							this.wrapperInts[pass][slot * 4 + 1] = 0;
+							this.wrapperInts[pass][slot * 4 + 2] = 0;
+							this.wrapperInts[pass][slot * 4 + 3] = 0;
+							this.recordTextures[pass][slot] = recordTexture;
 							count++;
 						}
 					}
@@ -1798,6 +1824,19 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		push.position(CULL_PUSH_DATA_BYTES);
 		push.flip();
 		RawVkPushData.push(cmd, push, stack);
+	}
+
+	private void timestampMark(VkCommandBuffer cmd, int mark, long stage)
+	{
+		if (this.timestamps != null && this.timestampSlot >= 0)
+		{
+			if (!this.timestampSlotReset)
+			{
+				this.timestamps.resetSlot(cmd, this.timestampSlot);
+				this.timestampSlotReset = true;
+			}
+			this.timestamps.mark(cmd, this.timestampSlot, mark, stage);
+		}
 	}
 
 	private static void computeToComputeBarrier(VkCommandBuffer commandBuffer)
@@ -1900,11 +1939,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				VkDevice vk = device.vkDevice();
 				this.destroyPipelinesAndPass(vk);
-				for (int i = 0; i < FRAME_SLOTS; i++)
-				{
-					if (this.resourceHeaps[i] != null) { this.resourceHeaps[i].destroy(vk); this.resourceHeaps[i] = null; }
-					if (this.samplerHeaps[i] != null) { this.samplerHeaps[i].destroy(vk); this.samplerHeaps[i] = null; }
-				}
+				if (this.timestamps != null) { this.timestamps.destroy(); this.timestamps = null; }
+				if (this.resourceHeap != null) { this.resourceHeap.destroy(vk); this.resourceHeap = null; }
+				if (this.samplerHeap != null) { this.samplerHeap.destroy(vk); this.samplerHeap = null; }
+				if (this.recordTextureCache != null) { this.recordTextureCache.clear(); this.recordTextureCache = null; }
 				this.modelTableMirror.release();
 				for (int i = 0; i < FRAME_SLOTS; i++)
 				{
@@ -1964,11 +2002,21 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		RawVkGpuMesher.clearAll();
 		this.sceneVersion = 0;
 		this.currentSceneSlot = 0;
-		for (int pass = 0; pass < 3; pass++)
-		{
-			this.scenePassViews[pass] = new RawVkHeapImage[0];
-			this.scenePassWrapperCounts[pass] = 0;
-		}
+		this.modelTableSlot = null;
+		this.arenaSlot = null;
+		this.lightMapSlot = null;
+		this.atlasSlot = null;
+		this.lightMapSamplerSlot = null;
+		this.atlasSamplerSlot = null;
+		this.itemHandles = null;
+		this.indirectHandles = null;
+		this.countHandles = null;
+		this.meshInputHandles = null;
+		this.sceneNodeHandles = null;
+		this.sceneWrapperHandles = null;
+		this.meshCountsHandle = -1;
+		this.timestampSlot = -1;
+		this.timestampSlotReset = false;
 		SCENE_DIRTY = true;
 		this.frameCounter = 0;
 		this.frameIndexMod8 = 0;
