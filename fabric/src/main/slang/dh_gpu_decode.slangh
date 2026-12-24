@@ -2,9 +2,22 @@
 // Sampler2D array indexed by the per-draw record slot.
 #include "dh_gpu_types.slangh"
 
-[[vk::binding(4, 0)]] Buffer<uint4> uModelQuadTable;
-[[vk::binding(5, 0)]] Sampler2D uQuadRecords[MAX_RECORD_TEXTURES];
-[[vk::binding(11, 0)]] StructuredBuffer<uint4> uRecordArena;
+// Per-draw data travels through descriptor-heap push data (vkCmdPushDataEXT).
+// uint2.x is the descriptor index in the bound resource/sampler heap; .y is 0.
+struct TerrainRoot
+{
+    VertSharedUniformBlock vertShared;
+    FragUniformBlock fragUniform;
+    uint2 lightMapImage;
+    uint2 lightMapSampler;
+    uint2 atlasImage;
+    uint2 atlasSampler;
+    uint2 modelTable;
+    uint2 items;
+    uint2 recordArena;
+    uint2 quadTextures;
+};
+[[vk::push_constant]] TerrainRoot root;
 
 // the same as LodQuadBuilder.RECORD_TEXTURE_WIDTH
 static const int DH_QUAD_RECORD_TEXTURE_WIDTH = 1024;
@@ -42,7 +55,8 @@ struct DhVertex
 
 float4 dh_fetchRecordTexel(int recordSlot, int texelIndex)
 {
-    return uQuadRecords[NonUniformResourceIndex(recordSlot)].Load(int3(texelIndex % DH_QUAD_RECORD_TEXTURE_WIDTH, texelIndex / DH_QUAD_RECORD_TEXTURE_WIDTH, 0));
+    DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)uint2(root.quadTextures.x + uint(recordSlot), 0u);
+    return (*tex).Load(int3(texelIndex % DH_QUAD_RECORD_TEXTURE_WIDTH, texelIndex / DH_QUAD_RECORD_TEXTURE_WIDTH, 0));
 }
 
 uint2 dh_unpackRgba16Words(float4 texel)
@@ -69,19 +83,28 @@ void dh_readRecordSelect(int recordSlot, int recordIndex, out uint4 firstWords, 
     uint selector = uint(recordSlot);
     if ((selector & 0x80000000u) != 0u)
     {
+        DescriptorHandle<StructuredBuffer<uint4>> arena = (DescriptorHandle<StructuredBuffer<uint4>>)root.recordArena;
         int rec = int(selector & 0x7FFFFFFFu) + recordIndex;
-        firstWords = uRecordArena[rec * 2];
-        lastWords = uRecordArena[rec * 2 + 1];
+        firstWords = (*arena)[rec * 2];
+        lastWords = (*arena)[rec * 2 + 1];
     }
     else
     {
-        dh_readRecord(recordSlot, recordIndex, firstWords, lastWords);
+        DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)uint2(root.quadTextures.x + uint(recordSlot), 0u);
+        int firstTexel = recordIndex * 4;
+        firstWords = uint4(
+            dh_unpackRgba16Words((*tex).Load(int3(firstTexel % DH_QUAD_RECORD_TEXTURE_WIDTH, firstTexel / DH_QUAD_RECORD_TEXTURE_WIDTH, 0))),
+            dh_unpackRgba16Words((*tex).Load(int3((firstTexel + 1) % DH_QUAD_RECORD_TEXTURE_WIDTH, (firstTexel + 1) / DH_QUAD_RECORD_TEXTURE_WIDTH, 0))));
+        lastWords = uint4(
+            dh_unpackRgba16Words((*tex).Load(int3((firstTexel + 2) % DH_QUAD_RECORD_TEXTURE_WIDTH, (firstTexel + 2) / DH_QUAD_RECORD_TEXTURE_WIDTH, 0))),
+            dh_unpackRgba16Words((*tex).Load(int3((firstTexel + 3) % DH_QUAD_RECORD_TEXTURE_WIDTH, (firstTexel + 3) / DH_QUAD_RECORD_TEXTURE_WIDTH, 0))));
     }
 }
 
 uint4 dh_readModelCorner(int entryIndex, int corner)
 {
-    return uModelQuadTable[entryIndex * 4 + corner];
+    DescriptorHandle<StructuredBuffer<uint4>> table = (DescriptorHandle<StructuredBuffer<uint4>>)root.modelTable;
+    return (*table)[entryIndex * 4 + corner];
 }
 
 float4 dh_unpackColor(uint word)

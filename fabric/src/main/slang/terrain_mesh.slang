@@ -1,16 +1,17 @@
 // Stage 4b: GPU meshing. One thread per interior column of a render section; ports
 // ColumnRenderBufferBuilder + ColumnBox + ColumnModel + FluidSurfaceUtil into compute.
 // Emits DH quad records (32 bytes each) directly into the GPU record arena.
-[[vk::binding(11, 0)]] RWStructuredBuffer<uint4> gRecordArena;
-[[vk::binding(12, 0)]] RWStructuredBuffer<uint> gMeshCounts;
-[[vk::binding(13, 0)]] StructuredBuffer<uint> gMeshInput;
+// Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
 
 struct MeshParams
 {
-    uint baseWord;  // word offset of this job's header in gMeshInput
+    uint baseWord;  // word offset of this job's header in the mesh input buffer
     uint slot;      // record arena slot id
     uint pad0;
     uint pad1;
+    uint2 recordArena;
+    uint2 meshCounts;
+    uint2 meshInput;
 };
 [[vk::push_constant]] MeshParams mp;
 
@@ -70,7 +71,12 @@ static const int2 DH_DIRECTION_CORNERS[24] =
 };
 
 // ---------------- header / tables ----------------
-uint hdrU(int i) { return gMeshInput[mp.baseWord + uint(i)]; }
+uint meshInputWord(uint idx)
+{
+    DescriptorHandle<StructuredBuffer<uint>> buf = (DescriptorHandle<StructuredBuffer<uint>>)mp.meshInput;
+    return (*buf)[idx];
+}
+uint hdrU(int i) { return meshInputWord(mp.baseWord + uint(i)); }
 int hdrI(int i) { return int(hdrU(i)); }
 float hdrF(int i) { return asfloat(hdrU(i)); }
 bool flagOn(int bitMask) { return (hdrU(H_FLAGS) & uint(bitMask)) != 0; }
@@ -86,7 +92,7 @@ int colBase() { return int(mp.baseWord) + hdrI(H_COL_OFFSET); }
 int pointBase() { return int(mp.baseWord) + hdrI(H_POINT_OFFSET); }
 
 uint colIndex(int rx, int rz) { return uint((rx + 1) + (rz + 1) * GRID); }
-uint colWord(int rx, int rz, int w) { return gMeshInput[uint(colBase()) + colIndex(rx, rz) * uint(COL_WORDS) + uint(w)]; }
+uint colWord(int rx, int rz, int w) { return meshInputWord(uint(colBase()) + colIndex(rx, rz) * uint(COL_WORDS) + uint(w)); }
 bool colPresent(int rx, int rz)
 {
     if (rx < -1 || rx > 64 || rz < -1 || rz > 64) { return false; }
@@ -115,14 +121,14 @@ uint pointWordOffset(int rx, int rz, int slice)
 DPoint pointData(int rx, int rz, int slice)
 {
     uint p = pointWordOffset(rx, rz, slice);
-    return makePoint(gMeshInput[p], gMeshInput[p + 1u]);
+    return makePoint(meshInputWord(p), meshInputWord(p + 1u));
 }
-int pointBlockId(int rx, int rz, int slice) { return int(gMeshInput[pointWordOffset(rx, rz, slice) + 2u]); }
-int pointSetIndex(int rx, int rz, int slice) { return int(gMeshInput[pointWordOffset(rx, rz, slice) + 3u] & 0xFFFFu); }
-int pointFluid(int rx, int rz, int slice) { return int((gMeshInput[pointWordOffset(rx, rz, slice) + 3u] >> 16u) & 0xFu); }
-bool pointWaterlogged(int rx, int rz, int slice) { return (gMeshInput[pointWordOffset(rx, rz, slice) + 3u] & (1u << 20u)) != 0u; }
+int pointBlockId(int rx, int rz, int slice) { return int(meshInputWord(pointWordOffset(rx, rz, slice) + 2u)); }
+int pointSetIndex(int rx, int rz, int slice) { return int(meshInputWord(pointWordOffset(rx, rz, slice) + 3u) & 0xFFFFu); }
+int pointFluid(int rx, int rz, int slice) { return int((meshInputWord(pointWordOffset(rx, rz, slice) + 3u) >> 16u) & 0xFu); }
+bool pointWaterlogged(int rx, int rz, int slice) { return (meshInputWord(pointWordOffset(rx, rz, slice) + 3u) & (1u << 20u)) != 0u; }
 
-uint setWord(int si, int w) { return gMeshInput[uint(setBase()) + uint(si) * uint(SET_WORDS) + uint(w)]; }
+uint setWord(int si, int w) { return meshInputWord(uint(setBase()) + uint(si) * uint(SET_WORDS) + uint(w)); }
 int setFlags(int si) { return int(setWord(si, 0)); }
 bool setWaterlogged(int si) { return (setFlags(si) & 1) != 0; }
 bool setFlatNearSide(int si) { return (setFlags(si) & 2) != 0; }
@@ -141,7 +147,7 @@ float setMaxH(int si) { return asfloat(setWord(si, 3)); }
 float setMaxV(int si) { return asfloat(setWord(si, 4)); }
 int setSidePieceCode(int si, int face) { return int(setWord(si, 16 + face)); }
 
-uint mqWord(int mi, int w) { return gMeshInput[uint(modelBase()) + uint(mi) * uint(MODEL_WORDS) + uint(w)]; }
+uint mqWord(int mi, int w) { return meshInputWord(uint(modelBase()) + uint(mi) * uint(MODEL_WORDS) + uint(w)); }
 int3 mqCorner(int mi, int corner)
 {
     uint v = mqWord(mi, corner);
@@ -264,15 +270,17 @@ int packLight(int sky, int block) { return (sky & 15) | ((block & 15) << 4); }
 void emitRecord(int pass, uint4 firstWords, uint4 lastWords)
 {
     uint idx = 0;
-    InterlockedAdd(gMeshCounts[mp.slot * 4u + uint(pass)], 1u, idx);
+    DescriptorHandle<RWStructuredBuffer<uint>> counts = (DescriptorHandle<RWStructuredBuffer<uint>>)mp.meshCounts;
+    InterlockedAdd((*counts)[mp.slot * 4u + uint(pass)], 1u, idx);
     int cap; int off;
     if (pass == PASS_OPAQUE) { cap = CAP_OPAQUE; off = OFF_OPAQUE; }
     else if (pass == PASS_NOSSAO) { cap = CAP_NOSSAO; off = OFF_NOSSAO; }
     else { cap = CAP_TRANSPARENT; off = OFF_TRANSPARENT; }
     if (idx >= uint(cap)) { return; }
     uint rec = mp.slot * uint(SLOT_RECORDS) + uint(off) + idx;
-    gRecordArena[rec * 2u] = firstWords;
-    gRecordArena[rec * 2u + 1u] = lastWords;
+    DescriptorHandle<RWStructuredBuffer<uint4>> arena = (DescriptorHandle<RWStructuredBuffer<uint4>>)mp.recordArena;
+    (*arena)[rec * 2u] = firstWords;
+    (*arena)[rec * 2u + 1u] = lastWords;
 }
 int getCornerDrop(int topDrops, bool isMaxX, bool isMaxZ)
 {
