@@ -33,7 +33,9 @@ final class RawVkGpuDescriptorRing
 	static final int BINDING_ITEMS = 6;
 	static final int BINDING_INDIRECT = 7;
 	static final int BINDING_VISIBLE_COUNT = 8;
-	static final int BINDING_COUNT = 9;
+	static final int BINDING_SCENE_NODES = 9;
+	static final int BINDING_SCENE_WRAPPERS = 10;
+	static final int BINDING_COUNT = 11;
 	static final int MAX_RECORD_SLOTS = 4096;
 
 	private static final int FRAME_SLOTS = 4;
@@ -118,7 +120,7 @@ final class RawVkGpuDescriptorRing
 			sizes.get(0).type(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(2 * MAX_SETS_PER_FRAME);
 			sizes.get(1).type(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount((2 + MAX_RECORD_SLOTS) * MAX_SETS_PER_FRAME);
 			sizes.get(2).type(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER).descriptorCount(MAX_SETS_PER_FRAME);
-			sizes.get(3).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(3 * MAX_SETS_PER_FRAME);
+			sizes.get(3).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(5 * MAX_SETS_PER_FRAME);
 			VkDescriptorPoolCreateInfo info = VkDescriptorPoolCreateInfo.calloc(stack)
 					.sType$Default()
 					.maxSets(MAX_SETS_PER_FRAME)
@@ -165,11 +167,12 @@ final class RawVkGpuDescriptorRing
 			long lightMapView, long lightMapSampler,
 			long atlasView, long atlasSampler,
 			long modelTableView,
-			long itemsBuffer, long indirectBuffer, long visibleCountBuffer)
+			long itemsBuffer, long indirectBuffer, long visibleCountBuffer,
+			long sceneNodesBuffer, long sceneWrappersBuffer)
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
-			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(8, stack);
+			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(10, stack);
 			int w = 0;
 
 			long[] uboBuffers = { vertSharedBuffer, fragBuffer };
@@ -195,8 +198,8 @@ final class RawVkGpuDescriptorRing
 					.descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
 					.pTexelBufferView(stack.longs(modelTableView));
 
-			long[] ssbos = { itemsBuffer, indirectBuffer, visibleCountBuffer };
-			for (int i = 0; i < 3; i++)
+			long[] ssbos = { itemsBuffer, indirectBuffer, visibleCountBuffer, sceneNodesBuffer, sceneWrappersBuffer };
+			for (int i = 0; i < 5; i++)
 			{
 				VkDescriptorBufferInfo.Buffer info = VkDescriptorBufferInfo.calloc(1, stack);
 				info.get(0).buffer(ssbos[i]).offset(0L).range(-1L);

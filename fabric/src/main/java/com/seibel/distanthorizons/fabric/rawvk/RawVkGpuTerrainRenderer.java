@@ -26,14 +26,22 @@ import com.seibel.distanthorizons.common.render.blaze.wrappers.uniform.BlazeUnif
 import com.seibel.distanthorizons.common.wrappers.misc.LightMapWrapper;
 import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.LodBufferContainer;
+import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
+import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPos2D;
+import com.seibel.distanthorizons.core.render.CameraZoom;
 import com.seibel.distanthorizons.core.render.DhApiRenderProxy;
+import com.seibel.distanthorizons.core.render.QuadTree.LodQuadTree;
+import com.seibel.distanthorizons.core.render.QuadTree.LodRenderSection;
 import com.seibel.distanthorizons.core.render.RenderParam;
 import com.seibel.distanthorizons.core.util.RenderUtil;
 import com.seibel.distanthorizons.core.util.math.DhVec3d;
 import com.seibel.distanthorizons.core.util.math.DhVec3f;
+import com.seibel.distanthorizons.core.util.objects.quadTree.QuadNode;
+import com.seibel.distanthorizons.core.wrapperInterfaces.minecraft.IMinecraftClientWrapper;
+import com.seibel.distanthorizons.core.wrapperInterfaces.minecraft.IMinecraftRenderWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.minecraft.IProfilerWrapper;
 import com.seibel.distanthorizons.coreapi.DependencyInjection.ApiEventInjector;
 import com.seibel.distanthorizons.fabric.mixins.client.MixinVulkanCommandEncoderAccessor;
@@ -42,6 +50,8 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
@@ -81,13 +91,22 @@ import org.lwjgl.vulkan.VkSubpassDescription;
 import org.lwjgl.vulkan.VkViewport;
 
 /**
- * Stage 3 GPU-driven terrain renderer (raw Vulkan + Slang).
- * CPU only builds a flat list of candidate draw items (one per LOD buffer wrapper) with
- * section AABBs and bindless record-texture slots. A compute shader frustum-culls them
+ * Stage 3/4 GPU-driven terrain renderer (raw Vulkan + Slang).
+ * <p>
+ * Stage 3: the CPU builds a flat list of draw items (one per LOD buffer wrapper) with
+ * section AABBs and bindless record-texture slots; a compute shader frustum-culls them
  * and emits indirect draw commands/visible counts; one indirect draw per terrain pass
  * renders everything. Vertex data is decoded in the shader from the per-item record slot;
  * per-item model offsets come from the item SSBO addressed via firstInstance/BaseInstance.
- * Falls back to RawVkDhTerrainRenderer / Blaze on failure.
+ * <p>
+ * Stage 4: GPU LOD selection. The CPU only maintains a GPU scene (the uploaded render-section
+ * tree with per-pass wrapper ranges) when render sections appear/disappear; a single-thread
+ * compute shader walks that tree each frame, picks the expected detail level by distance
+ * (same formula as LodQuadTree.calcExpectedDetailLevel, non-zoomed), and emits the per-pass
+ * draw items itself. The cull compute then reads the GPU-produced item count. The CPU render
+ * list / per-frame item building is bypassed while this path is active.
+ * Falls back to RawVkDhTerrainRenderer / Blaze on failure, and to the Stage 3 per-frame CPU
+ * item list when GPU LOD selection is disabled or not usable.
  */
 public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 {
@@ -96,17 +115,31 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private static final String GPU_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_gpu.spv";
 	private static final String CULL_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_cull.spv";
+	private static final String SELECT_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_select.spv";
+	private static final String CULL_GPU_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_cull_gpu.spv";
 	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.terrain", "true"));
 	/** GPU-driven culling is enabled by default on capable hardware; -Drawvk.gpuCull=false disables it. */
 	private static final boolean GPU_CULL_ENABLED = !"false".equals(System.getProperty("rawvk.gpuCull", "true"));
+	/** GPU LOD selection (compute quad-tree traversal) is on by default; -Drawvk.gpuLodSelect=false falls back to the CPU render list. */
+	private static final boolean LOD_SELECTION_ENABLED = !"false".equals(System.getProperty("rawvk.gpuLodSelect", "true"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
 	private static final int MAX_ITEMS = 65536;
+	private static final int GPU_MAX_ITEMS_PER_PASS = 16384;
+	private static final int MAX_SCENE_NODES = 16384;
+	private static final int SCENE_SLOTS = 4;
+	private static final int SCENE_NODE_BYTES = 96;
+	private static final int SCENE_WRAPPER_BYTES = 16;
+	private static final int SELECT_PUSH_CONSTANT_BYTES = 128;
 	private static final int DRAW_ITEM_BYTES = 48;
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
-	private static final int PUSH_CONSTANT_BYTES = 112;
+	/** pipeline layout push constant range (cull pushes 112 bytes, LOD select pushes 128) */
+	private static final int PUSH_CONSTANT_BYTES = 128;
 	private static final int MAX_RECORD_SLOTS = RawVkGpuDescriptorRing.MAX_RECORD_SLOTS;
+
+	private static final IMinecraftClientWrapper MC_CLIENT = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
+	private static final IMinecraftRenderWrapper MC_RENDER = SingletonInjector.INSTANCE.get(IMinecraftRenderWrapper.class);
 
 	private static final DhVec3f MODEL_POS = new DhVec3f();
 	private static final DhApiBeforeBufferRenderEvent.EventParam BEFORE_BUFFER_RENDER_EVENT_PARAM = new DhApiBeforeBufferRenderEvent.EventParam();
@@ -117,6 +150,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final FrustumIntersection FRUSTUM = new FrustumIntersection();
 	private static final float[] FRUSTUM_PLANES = new float[24];
 	private static final Field FRUSTUM_PLANES_FIELD;
+	private static final Field DETAIL_DROP_OFF_UNIT_FIELD;
+	private static final Field DETAIL_DROP_OFF_LOG_BASE_FIELD;
+	private static final Field MAX_LEAF_RENDER_DETAIL_FIELD;
+	private static final Field MIN_ROOT_RENDER_DETAIL_FIELD;
 	static
 	{
 		Field field = null;
@@ -130,11 +167,38 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			LOGGER.warn("[rawvk] JOML FrustumIntersection.planes field unavailable, GPU culling will fall back to CPU culling");
 		}
 		FRUSTUM_PLANES_FIELD = field;
+
+		DETAIL_DROP_OFF_UNIT_FIELD = findTreeField("detailDropOffDistanceUnit");
+		DETAIL_DROP_OFF_LOG_BASE_FIELD = findTreeField("detailDropOffLogBase");
+		MAX_LEAF_RENDER_DETAIL_FIELD = findTreeField("maxLeafRenderDetailLevel");
+		MIN_ROOT_RENDER_DETAIL_FIELD = findTreeField("minRootRenderDetailLevel");
+	}
+
+	private static Field findTreeField(String name)
+	{
+		try
+		{
+			Field field = LodQuadTree.class.getDeclaredField(name);
+			field.setAccessible(true);
+			return field;
+		}
+		catch (Throwable t)
+		{
+			return null;
+		}
 	}
 
 	/** true while the GPU-driven renderer is the active terrain renderer (used by the CPU culling bypass mixin). */
 	private static volatile boolean GPU_CULL_ACTIVE = false;
 	public static boolean gpuCullActive() { return GPU_CULL_ACTIVE; }
+
+	/** true while the GPU LOD selection path rendered the last OPAQUE pass (used by the CPU render-list bypass mixin). */
+	private static volatile boolean GPU_LOD_ACTIVE = false;
+	public static boolean gpuLodSelectionActive() { return GPU_LOD_ACTIVE; }
+
+	/** set by LodRenderSection mixins whenever a section's uploaded buffers appear, change, or are closed. */
+	private static volatile boolean SCENE_DIRTY = true;
+	public static void markSceneDirty() { SCENE_DIRTY = true; }
 
 	private BlazeUniformBufferWrapper fragUniformBufferWrapper;
 	private BlazeUniformBufferWrapper vertSharedUniformBufferWrapper;
@@ -156,6 +220,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private long opaquePipeline = 0L;
 	private long transparentPipeline = 0L;
 	private long computePipeline = 0L;
+	private long selectPipeline = 0L;
+	private long cullGpuPipeline = 0L;
 	private int colorFormat = 0;
 	private int depthFormat = 0;
 
@@ -178,6 +244,28 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private final IdentityHashMap<BlazeTextureWrapper, Integer> recordSlotByTexture = new IdentityHashMap<>();
 	private long frameIndexBuffer = 0L;
 	private boolean frameIndexBufferValid = true;
+
+	// Stage 4 GPU LOD selection scene (built on the render thread when uploads change)
+	private final RawVkHostBuffer[] sceneNodeBuffers = new RawVkHostBuffer[SCENE_SLOTS];
+	private final RawVkHostBuffer[][] sceneWrapperBuffers = new RawVkHostBuffer[SCENE_SLOTS][3];
+	private int sceneVersion = 0;
+	private int currentSceneSlot = 0;
+	private boolean sceneUsable = false;
+	private boolean sceneRebuiltOnce = false;
+	private int sceneNodeCount = 0;
+	private int sceneRootCount = 0;
+	private final int[] sceneRoots = new int[16];
+	private final long[][] scenePassViews = { new long[0], new long[0], new long[0] };
+	private final long[][] scenePassSamplers = { new long[0], new long[0], new long[0] };
+	private final int[] scenePassWrapperCounts = new int[3];
+	private long sceneIndexBuffer = 0L;
+	private boolean useGpuLodThisFrame = false;
+	private int selectionPosX = 0;
+	private int selectionPosZ = 0;
+	private double sceneDropOffUnit = 128.0;
+	private double sceneDropOffLogBase = 1.0;
+	private int sceneMaxLeafDetail = 0;
+	private int sceneMinRootDetail = 0;
 
 	private RawVkGpuTerrainRenderer() { }
 
@@ -239,6 +327,21 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			this.countBuffers[i] = RawVkHostBuffer.create(vk, physicalDevice,
 					64L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
 		}
+		for (int i = 0; i < SCENE_SLOTS; i++)
+		{
+			this.sceneNodeBuffers[i] = RawVkHostBuffer.create(vk, physicalDevice,
+					(long)MAX_SCENE_NODES * SCENE_NODE_BYTES, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			for (int pass = 0; pass < 3; pass++)
+			{
+				this.sceneWrapperBuffers[i][pass] = RawVkHostBuffer.create(vk, physicalDevice,
+						(long)GPU_MAX_ITEMS_PER_PASS * SCENE_WRAPPER_BYTES, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			}
+		}
+		SCENE_DIRTY = true;
+		this.sceneUsable = false;
+		this.sceneRebuiltOnce = false;
+		this.useGpuLodThisFrame = false;
+		GPU_LOD_ACTIVE = false;
 		this.createPipelineLayout(vk);
 		this.initialised = true;
 		LOGGER.info("[rawvk] GPU-driven terrain renderer active (compute culling + indirect draws)");
@@ -376,12 +479,19 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			MemoryUtil.memFree(gpuSpv);
 		}
 
-		ByteBuffer cullSpv = readSpv(CULL_SPV);
+		this.computePipeline = this.createComputePipeline(vk, CULL_SPV);
+		this.selectPipeline = this.createComputePipeline(vk, SELECT_SPV);
+		this.cullGpuPipeline = this.createComputePipeline(vk, CULL_GPU_SPV);
+	}
+
+	private long createComputePipeline(VkDevice vk, String resource)
+	{
+		ByteBuffer spv = readSpv(resource);
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
-			VkShaderModuleCreateInfo moduleInfo = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(cullSpv);
+			VkShaderModuleCreateInfo moduleInfo = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spv);
 			var moduleHandle = stack.callocLong(1);
-			check(VK12.vkCreateShaderModule(vk, moduleInfo, null, moduleHandle), "vkCreateShaderModule(cull)");
+			check(VK12.vkCreateShaderModule(vk, moduleInfo, null, moduleHandle), "vkCreateShaderModule(" + resource + ")");
 			long module = moduleHandle.get(0);
 			try
 			{
@@ -395,8 +505,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						.basePipelineHandle(VK12.VK_NULL_HANDLE)
 						.basePipelineIndex(-1);
 				var handle = stack.callocLong(1);
-				check(VK12.vkCreateComputePipelines(vk, VK12.VK_NULL_HANDLE, info, null, handle), "vkCreateComputePipelines");
-				this.computePipeline = handle.get(0);
+				check(VK12.vkCreateComputePipelines(vk, VK12.VK_NULL_HANDLE, info, null, handle), "vkCreateComputePipelines(" + resource + ")");
+				return handle.get(0);
 			}
 			finally
 			{
@@ -405,7 +515,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		finally
 		{
-			MemoryUtil.memFree(cullSpv);
+			MemoryUtil.memFree(spv);
 		}
 	}
 
@@ -585,6 +695,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.frameItemCount = 0;
 				this.frameIndexBuffer = 0L;
 				this.frameIndexBufferValid = true;
+				this.prepareGpuLodSelection(renderEventParam);
 			}
 
 			IProfilerWrapper profiler = renderEventParam.profiler;
@@ -729,189 +840,249 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 				computeFrustumPlanes(renderEventParam);
 
-				// build candidate draw items for this pass
-				int passBase = this.frameItemCount;
+				boolean gpuLod = this.useGpuLodThisFrame;
+				int passIndex = (terrainPass == EDhApiTerrainRenderPass.OPAQUE) ? 0
+						: (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO ? 1 : 2);
+				int countIndex = passIndex;
+				boolean compact = (passIndex < 2);
 				int worldMinY = renderEventParam.clientLevelWrapper.getMinHeight();
 				int worldMaxY = renderEventParam.clientLevelWrapper.getMaxHeight();
-				profiler.popPush("gpu cull items");
-				// each pass gets its own descriptor set + bindless slot table (descriptor sets
-				// must not be updated after being bound in this command buffer)
-				this.recordSlotCount = 0;
-				this.recordSlotByTexture.clear();
-				for (int lodIndex = 0; lodIndex < bufferContainers.size(); lodIndex++)
-				{
-					int containerIndex = opaquePass ? lodIndex : (bufferContainers.size() - 1 - lodIndex);
-					IDhApiTerrainBufferContainer apiBufferContainer = bufferContainers.get(containerIndex);
-					if (!(apiBufferContainer instanceof LodBufferContainer bufferContainer))
-					{
-						continue;
-					}
-					IDhApiVertexBufferWrapper[] bufferWrapperList;
-					if (!opaquePass)
-					{
-						bufferWrapperList = apiBufferContainer.getVboTransparentWrappers();
-					}
-					else
-					{
-						bufferWrapperList = (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO)
-								? apiBufferContainer.getVboWithoutSsaoWrappers()
-								: apiBufferContainer.getVboOpaqueWrappers();
-					}
-					if (bufferWrapperList == null || bufferWrapperList.length == 0)
-					{
-						continue;
-					}
-					int blockMinX = DhSectionPos.getMinCornerBlockX(bufferContainer.pos);
-					int blockMinZ = DhSectionPos.getMinCornerBlockZ(bufferContainer.pos);
-					int blockWidth = DhSectionPos.getBlockWidth(bufferContainer.pos);
-					DhApiVec3i minCorner = apiBufferContainer.getMinCornerBlockPos();
+				int passBase;
+				int passCount;
+				long drawIndexBuffer;
 
-					for (int i = 0; i < bufferWrapperList.length; i++)
+				if (gpuLod)
+				{
+					profiler.popPush("gpu lod select");
+					passBase = passIndex * GPU_MAX_ITEMS_PER_PASS;
+					passCount = GPU_MAX_ITEMS_PER_PASS;
+					drawIndexBuffer = this.sceneIndexBuffer;
+					if (drawIndexBuffer == 0L)
 					{
-						if (!(bufferWrapperList[i] instanceof BlazeVertexBufferWrapper bufferWrapper))
-						{
-							continue;
-						}
-						if (!bufferWrapper.uploaded || bufferWrapper.vertexCount == 0 || bufferWrapper.indexCount <= 0)
-						{
-							continue;
-						}
-						BlazeTextureWrapper recordTexture = bufferWrapper.recordTexture;
-						if (recordTexture == null || recordTexture.getTexture() == null || recordTexture.getTexture().isClosed())
-						{
-							continue;
-						}
-						if (!(recordTexture.getTextureView() instanceof VulkanGpuTextureView recordView)
-								|| !(recordTexture.getTextureSampler() instanceof VulkanGpuSampler recordSampler))
-						{
-							continue;
-						}
-						GpuBuffer indexObject = bufferWrapper.getIndexGpuBuffer();
-						if (!(indexObject instanceof VulkanGpuBuffer indexBuffer) || indexObject.isClosed())
-						{
-							continue;
-						}
-						if (this.frameIndexBuffer == 0L)
-						{
-							this.frameIndexBuffer = indexBuffer.vkBuffer();
-						}
-						else if (this.frameIndexBuffer != indexBuffer.vkBuffer())
-						{
-							this.frameIndexBufferValid = false;
-						}
-						if (this.frameItemCount >= MAX_ITEMS)
-						{
-							throw new IllegalStateException("too many terrain draw items (" + MAX_ITEMS + ")");
-						}
-						Integer slotObj = this.recordSlotByTexture.get(recordTexture);
-						int slot;
-						if (slotObj == null)
-						{
-							slot = this.recordSlotCount++;
-							if (slot >= MAX_RECORD_SLOTS)
-							{
-								throw new IllegalStateException("too many record textures in one frame (" + MAX_RECORD_SLOTS + ")");
-							}
-							this.recordSlotByTexture.put(recordTexture, slot);
-							this.recordSlotViews[slot] = recordView.vkImageView();
-							this.recordSlotSamplers[slot] = recordSampler.vkSampler();
-						}
-						else
-						{
-							slot = slotObj;
-						}
-
-						// fire the same per-buffer API event as the Blaze/raw per-draw path
-						{
-							DhVec3d camPos = renderEventParam.exactCameraPosition;
-							MODEL_POS.set(
-									(float) (minCorner.x - camPos.x),
-									(float) (minCorner.y - camPos.y),
-									(float) (minCorner.z - camPos.z));
-							BEFORE_BUFFER_RENDER_EVENT_PARAM.update(renderEventParam, MODEL_POS);
-							ApiEventInjector.INSTANCE.fireAllEvents(DhApiBeforeBufferRenderEvent.class, BEFORE_BUFFER_RENDER_EVENT_PARAM);
-							BEFORE_BUFFER_RENDER_EVENT_PARAM.clearLevelReferences();
-						}
-
-						int itemIndex = this.frameItemCount++;
-						long itemAddr = itemBuf.mappedPointer() + (long)itemIndex * DRAW_ITEM_BYTES;
-						MemoryUtil.memPutInt(itemAddr + 0L, minCorner.x);
-						MemoryUtil.memPutInt(itemAddr + 4L, minCorner.y);
-						MemoryUtil.memPutInt(itemAddr + 8L, minCorner.z);
-						MemoryUtil.memPutInt(itemAddr + 12L, slot);
-						MemoryUtil.memPutInt(itemAddr + 16L, blockMinX);
-						MemoryUtil.memPutInt(itemAddr + 20L, worldMinY);
-						MemoryUtil.memPutInt(itemAddr + 24L, blockMinZ);
-						MemoryUtil.memPutInt(itemAddr + 28L, bufferWrapper.indexCount);
-						MemoryUtil.memPutInt(itemAddr + 32L, blockMinX + blockWidth);
-						MemoryUtil.memPutInt(itemAddr + 36L, worldMaxY);
-						MemoryUtil.memPutInt(itemAddr + 40L, blockMinZ + blockWidth);
-						MemoryUtil.memPutInt(itemAddr + 44L, 0);
+						return;
 					}
-				}
 
-				if (!this.frameIndexBufferValid)
-				{
-					throw new IllegalStateException("terrain buffers use different index buffers (single IBO expected)");
-				}
-				int passCount = this.frameItemCount - passBase;
-				int countIndex;
-				boolean compact;
-				if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
-				{
-					countIndex = 0;
-					compact = true;
-				}
-				else if (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO)
-				{
-					countIndex = 1;
-					compact = true;
+					this.frameDescriptorSet = this.descriptorRing.allocateSet();
+					this.descriptorRing.writeRecordSlots(this.frameDescriptorSet, 0,
+							this.scenePassViews[passIndex], this.scenePassSamplers[passIndex], this.scenePassWrapperCounts[passIndex]);
+					this.descriptorRing.writeFrameBindings(this.frameDescriptorSet,
+							vertSharedBuffer.vkBuffer(), fragBuffer.vkBuffer(),
+							lightMapView.vkImageView(), lightMapSampler.vkSampler(),
+							atlasView.vkImageView(), atlasSampler.vkSampler(),
+							modelTableView,
+							itemBuf.vkBuffer(), indirectBuf.vkBuffer(), countBuf.vkBuffer(),
+							this.sceneNodeBuffers[this.currentSceneSlot].vkBuffer(),
+							this.sceneWrapperBuffers[this.currentSceneSlot][passIndex].vkBuffer());
+
+					// CPU zeroes the header item count and the compacted visible counter (slot is not in flight)
+					MemoryUtil.memPutInt(countBuf.mappedPointer() + (long)countIndex * 4L, 0);
+					MemoryUtil.memPutInt(countBuf.mappedPointer() + (long)(3 + passIndex) * 4L, 0);
+
+					fullMemoryBarrier(cmd);
+
+					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.selectPipeline);
+					try (MemoryStack stack = MemoryStack.stackPush())
+					{
+						VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+								this.pipelineLayout, 0, stack.longs(this.frameDescriptorSet), null);
+						ByteBuffer pushConstants = stack.malloc(SELECT_PUSH_CONSTANT_BYTES).order(ByteOrder.nativeOrder());
+						pushConstants.putInt(this.selectionPosX);
+						pushConstants.putInt(this.selectionPosZ);
+						pushConstants.putInt(worldMinY);
+						pushConstants.putInt(worldMaxY);
+						pushConstants.putInt(this.sceneNodeCount);
+						pushConstants.putInt(passBase);
+						pushConstants.putInt(countIndex);
+						pushConstants.putInt(passIndex);
+						pushConstants.putInt(this.sceneMaxLeafDetail);
+						pushConstants.putInt(this.sceneMinRootDetail);
+						pushConstants.putInt(DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL);
+						pushConstants.putInt(this.sceneRootCount);
+						pushConstants.putFloat((float) this.sceneDropOffUnit);
+						pushConstants.putFloat((float) this.sceneDropOffLogBase);
+						pushConstants.putInt(0);
+						pushConstants.putInt(0);
+						for (int i = 0; i < 16; i++)
+						{
+							pushConstants.putInt(i < this.sceneRootCount ? this.sceneRoots[i] : 0);
+						}
+						pushConstants.flip();
+						VK12.vkCmdPushConstants(cmd, this.pipelineLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushConstants);
+					}
+					VK12.vkCmdDispatch(cmd, 1, 1, 1);
+					computeToComputeBarrier(cmd);
+
+					profiler.popPush("gpu cull dispatch");
+					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.cullGpuPipeline);
+					try (MemoryStack stack = MemoryStack.stackPush())
+					{
+						VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+								this.pipelineLayout, 0, stack.longs(this.frameDescriptorSet), null);
+						this.pushCullConstants(cmd, passBase, passCount, countIndex, compact, stack);
+					}
+					VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
+					computeToDrawBarrier(cmd);
 				}
 				else
 				{
-					countIndex = 2;
-					compact = false;
-				}
-				if (passCount <= 0 || this.frameIndexBuffer == 0L)
-				{
-					return;
-				}
-
-				this.frameDescriptorSet = this.descriptorRing.allocateSet();
-				this.descriptorRing.writeRecordSlots(this.frameDescriptorSet, 0,
-						this.recordSlotViews, this.recordSlotSamplers, this.recordSlotCount);
-				this.descriptorRing.writeFrameBindings(this.frameDescriptorSet,
-						vertSharedBuffer.vkBuffer(), fragBuffer.vkBuffer(),
-						lightMapView.vkImageView(), lightMapSampler.vkSampler(),
-						atlasView.vkImageView(), atlasSampler.vkSampler(),
-						modelTableView,
-						itemBuf.vkBuffer(), indirectBuf.vkBuffer(), countBuf.vkBuffer());
-
-				// CPU zeroes the visible counter for compacted passes (slot is not in flight)
-				MemoryUtil.memPutInt(countBuf.mappedPointer() + (long)countIndex * 4L, 0);
-
-				fullMemoryBarrier(cmd);
-
-				profiler.popPush("gpu cull dispatch");
-				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.computePipeline);
-				try (MemoryStack stack = MemoryStack.stackPush())
-				{
-					VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
-							this.pipelineLayout, 0, stack.longs(this.frameDescriptorSet), null);
-					ByteBuffer pushConstants = stack.malloc(PUSH_CONSTANT_BYTES).order(ByteOrder.nativeOrder());
-					for (int i = 0; i < 24; i++)
+					// Stage 3 CPU path: build candidate draw items for this pass
+					passBase = this.frameItemCount;
+					profiler.popPush("gpu cull items");
+					// each pass gets its own descriptor set + bindless slot table (descriptor sets
+					// must not be updated after being bound in this command buffer)
+					this.recordSlotCount = 0;
+					this.recordSlotByTexture.clear();
+					for (int lodIndex = 0; lodIndex < bufferContainers.size(); lodIndex++)
 					{
-						pushConstants.putFloat(FRUSTUM_PLANES[i]);
+						int containerIndex = opaquePass ? lodIndex : (bufferContainers.size() - 1 - lodIndex);
+						IDhApiTerrainBufferContainer apiBufferContainer = bufferContainers.get(containerIndex);
+						if (!(apiBufferContainer instanceof LodBufferContainer bufferContainer))
+						{
+							continue;
+						}
+						IDhApiVertexBufferWrapper[] bufferWrapperList;
+						if (!opaquePass)
+						{
+							bufferWrapperList = apiBufferContainer.getVboTransparentWrappers();
+						}
+						else
+						{
+							bufferWrapperList = (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO)
+									? apiBufferContainer.getVboWithoutSsaoWrappers()
+									: apiBufferContainer.getVboOpaqueWrappers();
+						}
+						if (bufferWrapperList == null || bufferWrapperList.length == 0)
+						{
+							continue;
+						}
+						int blockMinX = DhSectionPos.getMinCornerBlockX(bufferContainer.pos);
+						int blockMinZ = DhSectionPos.getMinCornerBlockZ(bufferContainer.pos);
+						int blockWidth = DhSectionPos.getBlockWidth(bufferContainer.pos);
+						DhApiVec3i minCorner = apiBufferContainer.getMinCornerBlockPos();
+
+						for (int i = 0; i < bufferWrapperList.length; i++)
+						{
+							if (!(bufferWrapperList[i] instanceof BlazeVertexBufferWrapper bufferWrapper))
+							{
+								continue;
+							}
+							if (!bufferWrapper.uploaded || bufferWrapper.vertexCount == 0 || bufferWrapper.indexCount <= 0)
+							{
+								continue;
+							}
+							BlazeTextureWrapper recordTexture = bufferWrapper.recordTexture;
+							if (recordTexture == null || recordTexture.getTexture() == null || recordTexture.getTexture().isClosed())
+							{
+								continue;
+							}
+							if (!(recordTexture.getTextureView() instanceof VulkanGpuTextureView recordView)
+									|| !(recordTexture.getTextureSampler() instanceof VulkanGpuSampler recordSampler))
+							{
+								continue;
+							}
+							GpuBuffer indexObject = bufferWrapper.getIndexGpuBuffer();
+							if (!(indexObject instanceof VulkanGpuBuffer indexBuffer) || indexObject.isClosed())
+							{
+								continue;
+							}
+							if (this.frameIndexBuffer == 0L)
+							{
+								this.frameIndexBuffer = indexBuffer.vkBuffer();
+							}
+							else if (this.frameIndexBuffer != indexBuffer.vkBuffer())
+							{
+								this.frameIndexBufferValid = false;
+							}
+							if (this.frameItemCount >= MAX_ITEMS)
+							{
+								throw new IllegalStateException("too many terrain draw items (" + MAX_ITEMS + ")");
+							}
+							Integer slotObj = this.recordSlotByTexture.get(recordTexture);
+							int slot;
+							if (slotObj == null)
+							{
+								slot = this.recordSlotCount++;
+								if (slot >= MAX_RECORD_SLOTS)
+								{
+									throw new IllegalStateException("too many record textures in one frame (" + MAX_RECORD_SLOTS + ")");
+								}
+								this.recordSlotByTexture.put(recordTexture, slot);
+								this.recordSlotViews[slot] = recordView.vkImageView();
+								this.recordSlotSamplers[slot] = recordSampler.vkSampler();
+							}
+							else
+							{
+								slot = slotObj;
+							}
+
+							// fire the same per-buffer API event as the Blaze/raw per-draw path
+							{
+								DhVec3d camPos = renderEventParam.exactCameraPosition;
+								MODEL_POS.set(
+										(float) (minCorner.x - camPos.x),
+										(float) (minCorner.y - camPos.y),
+										(float) (minCorner.z - camPos.z));
+								BEFORE_BUFFER_RENDER_EVENT_PARAM.update(renderEventParam, MODEL_POS);
+								ApiEventInjector.INSTANCE.fireAllEvents(DhApiBeforeBufferRenderEvent.class, BEFORE_BUFFER_RENDER_EVENT_PARAM);
+								BEFORE_BUFFER_RENDER_EVENT_PARAM.clearLevelReferences();
+							}
+
+							int itemIndex = this.frameItemCount++;
+							long itemAddr = itemBuf.mappedPointer() + (long)itemIndex * DRAW_ITEM_BYTES;
+							MemoryUtil.memPutInt(itemAddr + 0L, minCorner.x);
+							MemoryUtil.memPutInt(itemAddr + 4L, minCorner.y);
+							MemoryUtil.memPutInt(itemAddr + 8L, minCorner.z);
+							MemoryUtil.memPutInt(itemAddr + 12L, slot);
+							MemoryUtil.memPutInt(itemAddr + 16L, blockMinX);
+							MemoryUtil.memPutInt(itemAddr + 20L, worldMinY);
+							MemoryUtil.memPutInt(itemAddr + 24L, blockMinZ);
+							MemoryUtil.memPutInt(itemAddr + 28L, bufferWrapper.indexCount);
+							MemoryUtil.memPutInt(itemAddr + 32L, blockMinX + blockWidth);
+							MemoryUtil.memPutInt(itemAddr + 36L, worldMaxY);
+							MemoryUtil.memPutInt(itemAddr + 40L, blockMinZ + blockWidth);
+							MemoryUtil.memPutInt(itemAddr + 44L, 0);
+						}
 					}
-					pushConstants.putInt(passBase);
-					pushConstants.putInt(passCount);
-					pushConstants.putInt(countIndex);
-					pushConstants.putInt(compact ? 1 : 0);
-					pushConstants.flip();
-					VK12.vkCmdPushConstants(cmd, this.pipelineLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushConstants);
+
+					if (!this.frameIndexBufferValid)
+					{
+						throw new IllegalStateException("terrain buffers use different index buffers (single IBO expected)");
+					}
+					passCount = this.frameItemCount - passBase;
+					if (passCount <= 0 || this.frameIndexBuffer == 0L)
+					{
+						return;
+					}
+					drawIndexBuffer = this.frameIndexBuffer;
+
+					this.frameDescriptorSet = this.descriptorRing.allocateSet();
+					this.descriptorRing.writeRecordSlots(this.frameDescriptorSet, 0,
+							this.recordSlotViews, this.recordSlotSamplers, this.recordSlotCount);
+					this.descriptorRing.writeFrameBindings(this.frameDescriptorSet,
+							vertSharedBuffer.vkBuffer(), fragBuffer.vkBuffer(),
+							lightMapView.vkImageView(), lightMapSampler.vkSampler(),
+							atlasView.vkImageView(), atlasSampler.vkSampler(),
+							modelTableView,
+							itemBuf.vkBuffer(), indirectBuf.vkBuffer(), countBuf.vkBuffer(),
+							this.sceneNodeBuffers[this.currentSceneSlot].vkBuffer(),
+							this.sceneWrapperBuffers[this.currentSceneSlot][0].vkBuffer());
+
+					// CPU zeroes the visible counter for compacted passes (slot is not in flight)
+					MemoryUtil.memPutInt(countBuf.mappedPointer() + (long)countIndex * 4L, 0);
+
+					fullMemoryBarrier(cmd);
+
+					profiler.popPush("gpu cull dispatch");
+					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.computePipeline);
+					try (MemoryStack stack = MemoryStack.stackPush())
+					{
+						VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+								this.pipelineLayout, 0, stack.longs(this.frameDescriptorSet), null);
+						this.pushCullConstants(cmd, passBase, passCount, countIndex, compact, stack);
+					}
+					VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
+					computeToDrawBarrier(cmd);
 				}
-				VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
-				computeToDrawBarrier(cmd);
 
 				profiler.popPush("indirect draw");
 				try (MemoryStack stack = MemoryStack.stackPush())
@@ -944,7 +1115,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
 								this.pipelineLayout, 0, stack.longs(this.frameDescriptorSet), null);
 					}
-					VK12.vkCmdBindIndexBuffer(cmd, this.frameIndexBuffer, 0L, VK12.VK_INDEX_TYPE_UINT32);
+					VK12.vkCmdBindIndexBuffer(cmd, drawIndexBuffer, 0L, VK12.VK_INDEX_TYPE_UINT32);
 					long indirectOffset = (long)passBase * INDIRECT_STRIDE;
 					if (compact)
 					{
@@ -968,7 +1139,340 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			this.failed = true;
 			GPU_CULL_ACTIVE = false;
+			GPU_LOD_ACTIVE = false;
 			LOGGER.error("[rawvk] GPU-driven terrain renderer failed, falling back to per-draw raw path", t);
+		}
+	}
+
+	private void prepareGpuLodSelection(RenderParam renderParams)
+	{
+		this.useGpuLodThisFrame = false;
+		GPU_LOD_ACTIVE = false;
+		if (!LOD_SELECTION_ENABLED || this.failed || !this.initialised)
+		{
+			return;
+		}
+		if (CameraZoom.INSTANCE.magnification > CameraZoom.NOT_ZOOMED_MAGNIFICATION)
+		{
+			// zoomed cameras use a directional detail cone in the CPU quad tree; keep using that path
+			return;
+		}
+		if (renderParams.renderBufferHandler == null)
+		{
+			return;
+		}
+		LodQuadTree tree = renderParams.renderBufferHandler.lodQuadTree;
+		if (tree == null)
+		{
+			return;
+		}
+		if (SCENE_DIRTY)
+		{
+			SCENE_DIRTY = false;
+			this.sceneUsable = false;
+			try
+			{
+				this.rebuildGpuScene(renderParams, tree);
+			}
+			catch (Throwable t)
+			{
+				this.sceneUsable = false;
+				LOGGER.warn("[rawvk] GPU LOD scene rebuild failed, falling back to CPU render list: " + t.getMessage());
+			}
+		}
+		if (!this.sceneUsable)
+		{
+			return;
+		}
+		if (DETAIL_DROP_OFF_UNIT_FIELD == null || DETAIL_DROP_OFF_LOG_BASE_FIELD == null
+				|| MAX_LEAF_RENDER_DETAIL_FIELD == null || MIN_ROOT_RENDER_DETAIL_FIELD == null)
+		{
+			this.sceneUsable = false;
+			return;
+		}
+		try
+		{
+			this.sceneDropOffUnit = DETAIL_DROP_OFF_UNIT_FIELD.getDouble(tree);
+			this.sceneDropOffLogBase = DETAIL_DROP_OFF_LOG_BASE_FIELD.getDouble(tree);
+			this.sceneMaxLeafDetail = MAX_LEAF_RENDER_DETAIL_FIELD.getByte(tree);
+			this.sceneMinRootDetail = MIN_ROOT_RENDER_DETAIL_FIELD.getByte(tree);
+		}
+		catch (Throwable t)
+		{
+			this.sceneUsable = false;
+			return;
+		}
+		if (Config.Client.Advanced.Graphics.Quality.useCameraPositionForQualityDropOff.get())
+		{
+			DhVec3d cameraPos = MC_RENDER.getCameraExactPosition();
+			this.selectionPosX = (int) cameraPos.x;
+			this.selectionPosZ = (int) cameraPos.z;
+		}
+		else
+		{
+			DhBlockPos2D playerBlockPos = new DhBlockPos2D(MC_CLIENT.getPlayerBlockPos());
+			this.selectionPosX = playerBlockPos.x;
+			this.selectionPosZ = playerBlockPos.z;
+		}
+		this.useGpuLodThisFrame = true;
+		GPU_LOD_ACTIVE = true;
+	}
+
+	private void rebuildGpuScene(RenderParam renderParams, LodQuadTree tree)
+	{
+		SceneCollector collector = new SceneCollector(tree);
+		int rootCount = 0;
+		var rootPositions = tree.rootNodePosIterator();
+		while (rootPositions.hasNext())
+		{
+			long rootPos = rootPositions.nextLong();
+			QuadNode<LodRenderSection> root = tree.tryGetNode(rootPos);
+			if (root == null)
+			{
+				continue;
+			}
+			int rootIndex = collector.collect(root);
+			if (collector.overflow)
+			{
+				throw new IllegalStateException(collector.overflowReason);
+			}
+			if (rootIndex >= 0)
+			{
+				if (rootCount >= 16)
+				{
+					throw new IllegalStateException("too many GPU LOD scene roots (>16)");
+				}
+				this.sceneRoots[rootCount++] = rootIndex;
+			}
+		}
+		if (collector.overflow)
+		{
+			throw new IllegalStateException(collector.overflowReason);
+		}
+
+		this.sceneVersion++;
+		int slot = Math.floorMod(this.sceneVersion, SCENE_SLOTS);
+		writeInts(this.sceneNodeBuffers[slot], collector.nodeInts, collector.nodeCount * 24);
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int count = collector.wrapperCount[pass];
+			writeInts(this.sceneWrapperBuffers[slot][pass], collector.wrapperInts[pass], count * 4);
+			this.scenePassViews[pass] = Arrays.copyOf(collector.views[pass], count);
+			this.scenePassSamplers[pass] = Arrays.copyOf(collector.samplers[pass], count);
+			this.scenePassWrapperCounts[pass] = count;
+		}
+		this.currentSceneSlot = slot;
+		this.sceneNodeCount = collector.nodeCount;
+		this.sceneRootCount = rootCount;
+		this.sceneIndexBuffer = collector.indexBuffer;
+		this.sceneUsable = true;
+		if (!this.sceneRebuiltOnce && collector.nodeCount > 0)
+		{
+			this.sceneRebuiltOnce = true;
+			LOGGER.info("[rawvk] GPU LOD selection active (scene nodes=" + collector.nodeCount + ", roots=" + rootCount
+					+ ", wrappers=" + collector.wrapperCount[0] + "/" + collector.wrapperCount[1] + "/" + collector.wrapperCount[2] + ")");
+		}
+	}
+
+	private static void writeInts(RawVkHostBuffer buffer, int[] values, int count)
+	{
+		if (count <= 0)
+		{
+			return;
+		}
+		IntBuffer view = MemoryUtil.memByteBuffer(buffer.mappedPointer(), (int) buffer.size()).order(ByteOrder.nativeOrder()).asIntBuffer();
+		view.put(values, 0, count);
+	}
+
+	private static final class SceneCollector
+	{
+		final LodQuadTree tree;
+		final int[] nodeInts = new int[MAX_SCENE_NODES * 24];
+		int nodeCount = 0;
+		final int[][] wrapperInts = {
+				new int[MAX_RECORD_SLOTS * 4], new int[MAX_RECORD_SLOTS * 4], new int[MAX_RECORD_SLOTS * 4] };
+		final int[] wrapperCount = new int[3];
+		final long[][] views = { new long[MAX_RECORD_SLOTS], new long[MAX_RECORD_SLOTS], new long[MAX_RECORD_SLOTS] };
+		final long[][] samplers = { new long[MAX_RECORD_SLOTS], new long[MAX_RECORD_SLOTS], new long[MAX_RECORD_SLOTS] };
+		final boolean[] coverable = new boolean[MAX_SCENE_NODES];
+		long indexBuffer = 0L;
+		boolean overflow = false;
+		String overflowReason = "";
+
+		SceneCollector(LodQuadTree tree)
+		{
+			this.tree = tree;
+		}
+
+		/**
+		 * Collects this node (if it has uploaded buffers or a renderable descendant) and its
+		 * children. The returned index is -1 for nodes without any renderable content.
+		 * Node flags (stored in minCorner.w): bit0 = has uploaded container, bit1 = all 4 children
+		 * exist and are coverable (same "all children can render" rule LodQuadTree uses).
+		 */
+		int collect(QuadNode<LodRenderSection> quadNode)
+		{
+			LodRenderSection section = quadNode.value;
+			if (section == null)
+			{
+				return -1;
+			}
+			LodBufferContainer container = section.renderBufferContainer;
+			boolean hasContainer = container != null && container.buffersUploaded;
+
+			int[] childIndices = { -1, -1, -1, -1 };
+			for (int i = 0; i < 4; i++)
+			{
+				QuadNode<LodRenderSection> child = quadNode.getChildByIndex(i);
+				if (child != null)
+				{
+					childIndices[i] = this.collect(child);
+					if (this.overflow)
+					{
+						return -1;
+					}
+				}
+			}
+			boolean childrenCover = true;
+			for (int i = 0; i < 4; i++)
+			{
+				int ci = childIndices[i];
+				if (ci >= 0)
+				{
+					if (!this.coverable[ci]) { childrenCover = false; }
+				}
+				else
+				{
+					// LodQuadTree returns true (coverable) for out-of-bounds children
+					long childPos = DhSectionPos.getChildByIndex(quadNode.sectionPos, i);
+					if (!this.tree.isSectionPosInBounds(childPos)) { continue; }
+					childrenCover = false;
+				}
+			}
+			boolean hasAnyChild = childIndices[0] >= 0 || childIndices[1] >= 0 || childIndices[2] >= 0 || childIndices[3] >= 0;
+			if (!hasContainer && !hasAnyChild)
+			{
+				return -1;
+			}
+			if (this.nodeCount >= MAX_SCENE_NODES)
+			{
+				this.overflow = true;
+				this.overflowReason = "too many GPU LOD scene nodes (>" + MAX_SCENE_NODES + ")";
+				return -1;
+			}
+			int nodeIndex = this.nodeCount++;
+			long pos = quadNode.sectionPos;
+			int out = nodeIndex * 24;
+			this.nodeInts[out] = DhSectionPos.getCenterBlockPosX(pos);
+			this.nodeInts[out + 1] = DhSectionPos.getCenterBlockPosZ(pos);
+			this.nodeInts[out + 2] = DhSectionPos.getBlockWidth(pos);
+			this.nodeInts[out + 3] = DhSectionPos.getDetailLevel(pos);
+			this.nodeInts[out + 4] = DhSectionPos.getMinCornerBlockX(pos);
+			this.nodeInts[out + 5] = DhSectionPos.getMinCornerBlockZ(pos);
+			this.nodeInts[out + 6] = 0;
+			this.nodeInts[out + 7] = (hasContainer ? 1 : 0) | (childrenCover ? 2 : 0);
+			this.nodeInts[out + 8] = childIndices[0];
+			this.nodeInts[out + 9] = childIndices[1];
+			this.nodeInts[out + 10] = childIndices[2];
+			this.nodeInts[out + 11] = childIndices[3];
+			this.coverable[nodeIndex] = hasContainer || childrenCover;
+
+			for (int pass = 0; pass < 3; pass++)
+			{
+				int first = this.wrapperCount[pass];
+				int count = 0;
+				if (hasContainer)
+				{
+					IDhApiVertexBufferWrapper[] wrapperList = pass == 0
+							? container.getVboOpaqueWrappers()
+							: (pass == 1 ? container.getVboWithoutSsaoWrappers() : container.getVboTransparentWrappers());
+					if (wrapperList != null)
+					{
+						for (int i = 0; i < wrapperList.length; i++)
+						{
+							if (!(wrapperList[i] instanceof BlazeVertexBufferWrapper wrapper))
+							{
+								continue;
+							}
+							if (!wrapper.uploaded || wrapper.vertexCount == 0 || wrapper.indexCount <= 0)
+							{
+								continue;
+							}
+							BlazeTextureWrapper recordTexture = wrapper.recordTexture;
+							if (recordTexture == null || recordTexture.getTexture() == null || recordTexture.getTexture().isClosed())
+							{
+								continue;
+							}
+							if (!(recordTexture.getTextureView() instanceof VulkanGpuTextureView recordView)
+									|| !(recordTexture.getTextureSampler() instanceof VulkanGpuSampler recordSampler))
+							{
+								continue;
+							}
+							GpuBuffer indexObject = wrapper.getIndexGpuBuffer();
+							if (!(indexObject instanceof VulkanGpuBuffer indexBuffer) || indexObject.isClosed())
+							{
+								continue;
+							}
+							if (this.indexBuffer == 0L)
+							{
+								this.indexBuffer = indexBuffer.vkBuffer();
+							}
+							else if (this.indexBuffer != indexBuffer.vkBuffer())
+							{
+								this.overflow = true;
+								this.overflowReason = "terrain buffers use different index buffers (single IBO expected)";
+								return -1;
+							}
+							if (first + count >= MAX_RECORD_SLOTS || first + count >= GPU_MAX_ITEMS_PER_PASS)
+							{
+								this.overflow = true;
+								this.overflowReason = "too many terrain wrappers for one pass (>" + MAX_RECORD_SLOTS + ")";
+								return -1;
+							}
+							int slot = first + count;
+							this.wrapperInts[pass][slot * 4] = wrapper.indexCount;
+							this.views[pass][slot] = recordView.vkImageView();
+							this.samplers[pass][slot] = recordSampler.vkSampler();
+							count++;
+						}
+					}
+				}
+				this.wrapperCount[pass] += count;
+				this.nodeInts[out + 12 + pass * 4] = first;
+				this.nodeInts[out + 13 + pass * 4] = count;
+				this.nodeInts[out + 14 + pass * 4] = 0;
+				this.nodeInts[out + 15 + pass * 4] = 0;
+			}
+			return nodeIndex;
+		}
+	}
+
+	private void pushCullConstants(VkCommandBuffer cmd, int passBase, int passCount, int countIndex, boolean compact, MemoryStack stack)
+	{
+		ByteBuffer pushConstants = stack.malloc(112).order(ByteOrder.nativeOrder());
+		for (int i = 0; i < 24; i++)
+		{
+			pushConstants.putFloat(FRUSTUM_PLANES[i]);
+		}
+		pushConstants.putInt(passBase);
+		pushConstants.putInt(passCount);
+		pushConstants.putInt(countIndex);
+		pushConstants.putInt(compact ? 1 : 0);
+		pushConstants.flip();
+		VK12.vkCmdPushConstants(cmd, this.pipelineLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushConstants);
+	}
+
+	private static void computeToComputeBarrier(VkCommandBuffer commandBuffer)
+	{
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
+			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			barrier.srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT);
+			barrier.dstStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			barrier.dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT);
+			VkDependencyInfo dependency = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(barrier);
+			KHRSynchronization2.vkCmdPipelineBarrier2KHR(commandBuffer, dependency);
 		}
 	}
 
@@ -1025,6 +1529,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (this.opaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.opaquePipeline, null); this.opaquePipeline = 0L; }
 		if (this.transparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transparentPipeline, null); this.transparentPipeline = 0L; }
 		if (this.computePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.computePipeline, null); this.computePipeline = 0L; }
+		if (this.selectPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.selectPipeline, null); this.selectPipeline = 0L; }
+		if (this.cullGpuPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.cullGpuPipeline, null); this.cullGpuPipeline = 0L; }
 		if (this.renderPass != 0L) { VK12.vkDestroyRenderPass(vk, this.renderPass, null); this.renderPass = 0L; }
 		this.currentColorView = 0L;
 		this.currentDepthView = 0L;
@@ -1051,6 +1557,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					if (this.indirectBuffers[i] != null) { this.indirectBuffers[i].destroy(); this.indirectBuffers[i] = null; }
 					if (this.countBuffers[i] != null) { this.countBuffers[i].destroy(); this.countBuffers[i] = null; }
 				}
+				for (int i = 0; i < SCENE_SLOTS; i++)
+				{
+					if (this.sceneNodeBuffers[i] != null) { this.sceneNodeBuffers[i].destroy(); this.sceneNodeBuffers[i] = null; }
+					for (int pass = 0; pass < 3; pass++)
+					{
+						if (this.sceneWrapperBuffers[i][pass] != null) { this.sceneWrapperBuffers[i][pass].destroy(); this.sceneWrapperBuffers[i][pass] = null; }
+					}
+				}
 			}
 			catch (Throwable ignored)
 			{
@@ -1071,6 +1585,22 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.initialised = false;
 		this.failed = false;
 		GPU_CULL_ACTIVE = false;
+		GPU_LOD_ACTIVE = false;
+		this.useGpuLodThisFrame = false;
+		this.sceneUsable = false;
+		this.sceneRebuiltOnce = false;
+		this.sceneNodeCount = 0;
+		this.sceneRootCount = 0;
+		this.sceneIndexBuffer = 0L;
+		this.sceneVersion = 0;
+		this.currentSceneSlot = 0;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			this.scenePassViews[pass] = new long[0];
+			this.scenePassSamplers[pass] = new long[0];
+			this.scenePassWrapperCounts[pass] = 0;
+		}
+		SCENE_DIRTY = true;
 		this.frameCounter = 0;
 		this.frameIndexMod8 = 0;
 		this.colorFormat = 0;

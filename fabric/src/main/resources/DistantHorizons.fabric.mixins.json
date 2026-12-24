@@ -35,6 +35,7 @@
     "client.MixinBlazeDhRenderApiDefinition"
     ,"client.MixinMinecraftRawVkDebug"
     ,"client.MixinRenderBufferHandler"
+    ,"client.MixinLodRenderSection"
   ],
   "server": [],
   "injectors": {
