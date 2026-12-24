@@ -4,9 +4,9 @@ import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import java.util.Objects;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK12;
-import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 
 /** Snapshot of RenderPearl texture-view fields needed to build a descriptor-heap image descriptor. */
@@ -66,9 +66,25 @@ final class RawVkHeapImage
 		return info;
 	}
 
-	int write(DescriptorHeap heap, VkDevice vk, MemoryStack stack)
+	@Override
+	public boolean equals(Object other)
 	{
-		VkImageViewCreateInfo info = this.createInfo(stack);
-		return heap.writeSampledImage(vk, info, VK12.VK_IMAGE_LAYOUT_GENERAL);
+		if (this == other) return true;
+		if (!(other instanceof RawVkHeapImage that)) return false;
+		return this.image == that.image
+				&& this.format == that.format
+				&& this.aspectMask == that.aspectMask
+				&& this.viewType == that.viewType
+				&& this.baseMipLevel == that.baseMipLevel
+				&& this.levelCount == that.levelCount
+				&& this.baseArrayLayer == that.baseArrayLayer
+				&& this.layerCount == that.layerCount;
+	}
+
+	@Override
+	public int hashCode()
+	{
+		return Objects.hash(this.image, this.format, this.aspectMask, this.viewType,
+				this.baseMipLevel, this.levelCount, this.baseArrayLayer, this.layerCount);
 	}
 }

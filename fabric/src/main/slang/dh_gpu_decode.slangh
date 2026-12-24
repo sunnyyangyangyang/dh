@@ -15,7 +15,6 @@ struct TerrainRoot
     uint2 modelTable;
     uint2 items;
     uint2 recordArena;
-    uint2 quadTextures;
 };
 [[vk::push_constant]] TerrainRoot root;
 
@@ -55,7 +54,7 @@ struct DhVertex
 
 float4 dh_fetchRecordTexel(int recordSlot, int texelIndex)
 {
-    DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)uint2(root.quadTextures.x + uint(recordSlot), 0u);
+    DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)uint2(uint(recordSlot), 0u);
     return (*tex).Load(int3(texelIndex % DH_QUAD_RECORD_TEXTURE_WIDTH, texelIndex / DH_QUAD_RECORD_TEXTURE_WIDTH, 0));
 }
 
@@ -90,7 +89,7 @@ void dh_readRecordSelect(int recordSlot, int recordIndex, out uint4 firstWords, 
     }
     else
     {
-        DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)uint2(root.quadTextures.x + uint(recordSlot), 0u);
+        DescriptorHandle<Texture2D<float4>> tex = (DescriptorHandle<Texture2D<float4>>)uint2(uint(recordSlot), 0u);
         int firstTexel = recordIndex * 4;
         firstWords = uint4(
             dh_unpackRgba16Words((*tex).Load(int3(firstTexel % DH_QUAD_RECORD_TEXTURE_WIDTH, firstTexel / DH_QUAD_RECORD_TEXTURE_WIDTH, 0))),

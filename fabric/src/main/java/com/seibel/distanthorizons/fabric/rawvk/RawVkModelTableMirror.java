@@ -38,20 +38,23 @@ final class RawVkModelTableMirror
 
 	RawVkHostBuffer sync(VkDevice vk, VkPhysicalDevice physicalDevice)
 	{
-		int[] words;
+		int[] words = null;
 		try
 		{
 			synchronized (DhModelQuadTable.INSTANCE)
 			{
 				IntArrayList list = (IntArrayList) ENTRY_WORDS_FIELD.get(DhModelQuadTable.INSTANCE);
-				words = list.toIntArray();
+				if (list.size() != this.wordCount)
+				{
+					words = list.toIntArray();
+				}
 			}
 		}
 		catch (Throwable t)
 		{
 			throw new IllegalStateException("failed to read model quad table", t);
 		}
-		if (words.length != this.wordCount)
+		if (words != null)
 		{
 			long bytes = Math.max(4096L, (long) words.length * 4L);
 			bytes = (bytes + 4095L) & ~4095L;
