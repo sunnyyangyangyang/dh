@@ -30,7 +30,8 @@ public class MixinLodRenderSection
 		CompletableFuture<LodBufferContainer> future = cir.getReturnValue();
 		if (future != null)
 		{
-			future.whenComplete((container, error) -> RawVkGpuTerrainRenderer.markSceneDirty());
+			long pos = ((LodRenderSection) (Object) this).pos;
+			future.whenComplete((container, error) -> RawVkGpuTerrainRenderer.markSectionChanged(pos));
 		}
 	}
 
@@ -39,6 +40,6 @@ public class MixinLodRenderSection
 	{
 		LodRenderSection self = (LodRenderSection) (Object) this;
 		RawVkGpuMesher.onSectionClosed(self.pos);
-		RawVkGpuTerrainRenderer.markSceneDirty();
+		RawVkGpuTerrainRenderer.markSectionChanged(self.pos);
 	}
 }
