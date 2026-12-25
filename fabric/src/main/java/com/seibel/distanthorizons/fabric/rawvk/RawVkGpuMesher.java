@@ -65,8 +65,10 @@ public final class RawVkGpuMesher
 	public static final int SLAB_RECORDS = SLAB_SLOTS * SLOT_RECORDS;
 	public static final int MAX_SLOTS = 2048;
 	public static final int MAX_SLABS = (MAX_SLOTS + SLAB_SLOTS - 1) / SLAB_SLOTS;
-	/** Per-slot counts layout: 3 counts + 3 overflow bases + 2 spare words. */
-	public static final int SLOT_COUNTER_WORDS = 8;
+	/** Per-slot layout: 3 pass counts, 3 overflow bases, 3 pass minY, 3 pass maxY, 4 spare words. */
+	public static final int SLOT_COUNTER_WORDS = 16;
+	public static final int SLOT_MIN_Y_WORD = 6;
+	public static final int SLOT_MAX_Y_WORD = 9;
 	/** Global control words after the slot table: 3 overflow cursors + 1 lost counter + spare. */
 	public static final int CONTROL_BASE_WORD = MAX_SLOTS * SLOT_COUNTER_WORDS;
 	public static final int OVERFLOW_CURSOR_WORD = CONTROL_BASE_WORD;

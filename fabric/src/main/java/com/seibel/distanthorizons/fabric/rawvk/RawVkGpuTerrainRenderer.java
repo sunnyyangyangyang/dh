@@ -1377,16 +1377,18 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 							int itemIndex = this.frameItemCount++;
 							long itemAddr = itemBuf.mappedPointer() + (long)itemIndex * DRAW_ITEM_BYTES;
+							int aabbMinY = bufferWrapper.hasBlockYBounds() ? minCorner.y + bufferWrapper.minBlockY : worldMinY;
+							int aabbMaxY = bufferWrapper.hasBlockYBounds() ? minCorner.y + bufferWrapper.maxBlockY : worldMaxY;
 							MemoryUtil.memPutInt(itemAddr + 0L, minCorner.x);
 							MemoryUtil.memPutInt(itemAddr + 4L, minCorner.y);
 							MemoryUtil.memPutInt(itemAddr + 8L, minCorner.z);
 							MemoryUtil.memPutInt(itemAddr + 12L, recordHandle);
 							MemoryUtil.memPutInt(itemAddr + 16L, blockMinX);
-							MemoryUtil.memPutInt(itemAddr + 20L, worldMinY);
+							MemoryUtil.memPutInt(itemAddr + 20L, aabbMinY);
 							MemoryUtil.memPutInt(itemAddr + 24L, blockMinZ);
 							MemoryUtil.memPutInt(itemAddr + 28L, bufferWrapper.indexCount);
 							MemoryUtil.memPutInt(itemAddr + 32L, blockMinX + blockWidth);
-							MemoryUtil.memPutInt(itemAddr + 36L, worldMaxY);
+							MemoryUtil.memPutInt(itemAddr + 36L, aabbMaxY);
 							MemoryUtil.memPutInt(itemAddr + 40L, blockMinZ + blockWidth);
 							MemoryUtil.memPutInt(itemAddr + 44L, 0);
 						}
@@ -1626,8 +1628,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					+ (long) slot * RawVkGpuMesher.SLOT_COUNTER_WORDS * 4L;
 			for (int k = 0; k < RawVkGpuMesher.SLOT_COUNTER_WORDS; k++)
 			{
-				// counts[0..2] = 0, overflowBases[3..5] = EMPTY (0xFFFFFFFF), spare[6..7] = 0
-				MemoryUtil.memPutInt(countPtr + k * 4L, (k >= 3 && k <= 5) ? -1 : 0);
+				// counts=0, overflowBases=EMPTY (0xFFFFFFFF), minY=INT_MAX, maxY=INT_MIN, spare=0
+				int value = 0;
+				if (k >= 3 && k <= 5) { value = -1; }
+				else if (k >= RawVkGpuMesher.SLOT_MIN_Y_WORD && k < RawVkGpuMesher.SLOT_MIN_Y_WORD + 3) { value = Integer.MAX_VALUE; }
+				else if (k >= RawVkGpuMesher.SLOT_MAX_Y_WORD && k < RawVkGpuMesher.SLOT_MAX_Y_WORD + 3) { value = Integer.MIN_VALUE; }
+				MemoryUtil.memPutInt(countPtr + k * 4L, value);
 			}
 			SectionMeshEntry old = this.meshSections.put(job.pos, new SectionMeshEntry(job.pos, slot, job.hasNoSsao, job.sequence));
 			if (old != null)
@@ -2339,8 +2345,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							int ws = (first + cursor) * SCENE_WRAPPER_WORDS;
 							this.sceneWrapperWords[pass][ws] = wrapper.indexCount;
 							this.sceneWrapperWords[pass][ws + 1] = handle;
-							this.sceneWrapperWords[pass][ws + 2] = 0;
-							this.sceneWrapperWords[pass][ws + 3] = 0;
+							this.sceneWrapperWords[pass][ws + 2] = wrapper.minBlockY;
+							this.sceneWrapperWords[pass][ws + 3] = wrapper.maxBlockY;
 							cursor++;
 						}
 						if (cursor != count)
@@ -2664,7 +2670,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						int aw = this.sceneWrapperWords[pass][(actualFirst + k) * SCENE_WRAPPER_WORDS];
 						int ew1 = collector.wrapperInts[pass][(expectedFirst + k) * SCENE_WRAPPER_WORDS + 1];
 						int aw1 = this.sceneWrapperWords[pass][(actualFirst + k) * SCENE_WRAPPER_WORDS + 1];
-						if (ew != aw || ((ew & 0x80000000) != 0 && ew1 != aw1))
+						int ew2 = collector.wrapperInts[pass][(expectedFirst + k) * SCENE_WRAPPER_WORDS + 2];
+						int aw2 = this.sceneWrapperWords[pass][(actualFirst + k) * SCENE_WRAPPER_WORDS + 2];
+						int ew3 = collector.wrapperInts[pass][(expectedFirst + k) * SCENE_WRAPPER_WORDS + 3];
+						int aw3 = this.sceneWrapperWords[pass][(actualFirst + k) * SCENE_WRAPPER_WORDS + 3];
+						boolean wordsDiffer = ((ew & 0x80000000) != 0)
+								? (ew1 != aw1)
+								: (ew2 != aw2 || ew3 != aw3);
+						if (ew != aw || wordsDiffer)
 						{
 							wrapperMismatches++;
 							if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: wrapper mismatch pos=" + DhSectionPos.toString(pos) + " pass=" + pass + " expected=" + ew + " actual=" + aw);
@@ -2986,8 +2999,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							int slot = first + count;
 							this.wrapperInts[pass][slot * 4] = wrapper.indexCount;
 							this.wrapperInts[pass][slot * 4 + 1] = 0;
-							this.wrapperInts[pass][slot * 4 + 2] = 0;
-							this.wrapperInts[pass][slot * 4 + 3] = 0;
+							this.wrapperInts[pass][slot * 4 + 2] = wrapper.minBlockY;
+							this.wrapperInts[pass][slot * 4 + 3] = wrapper.maxBlockY;
 							this.recordTextures[pass][slot] = recordTexture;
 							count++;
 						}

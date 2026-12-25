@@ -1,5 +1,9 @@
 #include "dh_gpu_types.slangh"
 
+static const int MESH_SLOT_COUNTER_WORDS = 16;
+static const int MESH_SLOT_MIN_Y_WORD = 6;
+static const int MESH_SLOT_MAX_Y_WORD = 9;
+
 // Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
 
 // 128-byte push constant block written by Java (matches RawVkGpuTerrainRenderer.SELECT_PUSH_CONSTANT_BYTES).
@@ -218,10 +222,34 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             int wrapperIndex = firstWrapper + w;
             WrapperInfo wrapperInfo = (*wrappers)[wrapperIndex];
             uint wrapperSelector = uint(wrapperInfo.indexCountPad.x);
+            int aabbMinY = select.player.z;
+            int aabbMaxY = select.player.w;
+            if ((wrapperSelector & 0x80000000u) != 0u)
+            {
+                int boundSlot = int(wrapperSelector & 0x7FFFFFFFu);
+                uint slotBase = uint(boundSlot) * uint(MESH_SLOT_COUNTER_WORDS);
+                int bMin = int((*meshCounts)[slotBase + uint(MESH_SLOT_MIN_Y_WORD + passIndex)]);
+                int bMax = int((*meshCounts)[slotBase + uint(MESH_SLOT_MAX_Y_WORD + passIndex)]);
+                if (bMin != 0x7FFFFFFF && bMin <= bMax)
+                {
+                    aabbMinY = select.player.z + bMin;
+                    aabbMaxY = select.player.z + bMax;
+                }
+            }
+            else
+            {
+                int bMin = wrapperInfo.indexCountPad.z;
+                int bMax = wrapperInfo.indexCountPad.w;
+                if (bMin != 0x7FFFFFFF && bMin <= bMax)
+                {
+                    aabbMinY = select.player.z + bMin;
+                    aabbMaxY = select.player.z + bMax;
+                }
+            }
             if ((wrapperSelector & 0x80000000u) != 0u)
             {
                 int slot = int(wrapperSelector & 0x7FFFFFFFu);
-                uint count = (*meshCounts)[uint(slot) * 8u + uint(passIndex)];
+                uint count = (*meshCounts)[uint(slot) * uint(MESH_SLOT_COUNTER_WORDS) + uint(passIndex)];
                 if (count == 0u) { continue; }
                 uint cap = (passIndex == 0) ? uint(OPAQUE_CAP)
                         : ((passIndex == 1) ? uint(NOSSAO_CAP) : uint(TRANSPARENT_CAP));
@@ -234,8 +262,8 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                     DrawItem item;
                     item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
                             int(uint(recordBase + chunkOffset) | 0x80000000u));
-                    item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
-                    item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
+                    item.minIndexCount = int4(node.minCorner.x, aabbMinY, node.minCorner.y, chunkQuads * 6);
+                    item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, aabbMaxY, node.minCorner.y + node.centerDetail.z, 0);
                     selectEmit(items, visibleCount, countSlot, passBase, item, emitted, parallel);
                     remaining -= chunkQuads;
                     chunkOffset += chunkQuads;
@@ -243,7 +271,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 int overflowRemaining = int(count) - int(min(count, cap));
                 if (overflowRemaining > 0 && (parallel || emitted < GPU_MAX_ITEMS_PER_PASS))
                 {
-                    uint overflowBase = (*meshCounts)[uint(slot) * 8u + 3u + uint(passIndex)];
+                    uint overflowBase = (*meshCounts)[uint(slot) * uint(MESH_SLOT_COUNTER_WORDS) + 3u + uint(passIndex)];
                     if (overflowBase != 0xFFFFFFFFu)
                     {
                         int overflowOffset = 0;
@@ -256,8 +284,8 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                             DrawItem item;
                             item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
                                     int(selector));
-                            item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
-                            item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w,
+                            item.minIndexCount = int4(node.minCorner.x, aabbMinY, node.minCorner.y, chunkQuads * 6);
+                            item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, aabbMaxY,
                                     node.minCorner.y + node.centerDetail.z, 0);
                             selectEmit(items, visibleCount, countSlot, passBase, item, emitted, parallel);
                             overflowRemaining -= chunkQuads;
@@ -271,8 +299,8 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 int indexCount = int(wrapperSelector);
                 DrawItem item;
                 item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperInfo.indexCountPad.y);
-                item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, indexCount);
-                item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
+                item.minIndexCount = int4(node.minCorner.x, aabbMinY, node.minCorner.y, indexCount);
+                item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, aabbMaxY, node.minCorner.y + node.centerDetail.z, 0);
                 selectEmit(items, visibleCount, countSlot, passBase, item, emitted, parallel);
             }
         }
