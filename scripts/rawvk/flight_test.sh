@@ -29,9 +29,9 @@ cp -r run/client/rawvk-dump "$OUT/dump" 2>/dev/null || true
 failed=0
 if ! python3 scripts/rawvk/check_vvl_log.py "$LOG" --allowlist scripts/rawvk/vvl-allowlist.txt --allow-fallback; then failed=1; fi
 if ! grep -q 'lock flight tick=' "$LOG"; then echo 'flight did not advance' >&2; failed=1; fi
-if grep -Eq 'scene validate:.*(missing=[1-9]|extra=[1-9]|wordMismatches=[1-9]|countMismatches=[1-9]|wrapperMismatches=[1-9]|rootMismatches=[1-9])' "$LOG; then echo 'scene validation mismatch during flight' >&2; failed=1; fi
-if grep -Eq 'gpuNodeMismatches=[1-9]|gpuWrapperMismatches=[1-9]' "$LOG; then echo 'GPU scene validation mismatch during flight' >&2; failed=1; fi
-if grep -Eq 'overflow arena capacity exceeded|lost=[1-9]|capHits=[1-9]' "$LOG; then echo 'mesh record loss/cap-hit during flight' >&2; failed=1; fi
+if grep -Eq 'scene validate:.*(missing=[1-9]|extra=[1-9]|wordMismatches=[1-9]|countMismatches=[1-9]|wrapperMismatches=[1-9]|rootMismatches=[1-9])' "$LOG"; then echo 'scene validation mismatch during flight' >&2; failed=1; fi
+if grep -Eq 'gpuNodeMismatches=[1-9]|gpuWrapperMismatches=[1-9]' "$LOG"; then echo 'GPU scene validation mismatch during flight' >&2; failed=1; fi
+if grep -Eq 'overflow arena capacity exceeded|lost=[1-9]|capHits=[1-9]' "$LOG"; then echo 'mesh record loss/cap-hit during flight' >&2; failed=1; fi
 echo '--- flight summary ---'
 grep -E 'lock flight tick=|scene validate: collector|mesh record stats|GPU timings' "$LOG" | tail -12 || true
 if [[ "$failed" != "0" ]]; then echo "RAWVK FLIGHT TEST FAILED (artifacts: $OUT)" >&2; exit 1; fi
