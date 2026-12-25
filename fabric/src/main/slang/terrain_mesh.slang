@@ -3,17 +3,28 @@
 // Emits DH quad records (32 bytes each) directly into the GPU record arena.
 // Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
 
-struct MeshParams
+struct MeshPush
 {
-    uint baseWord;  // word offset of this job's header in the mesh input buffer
-    uint slot;      // record arena slot id
+    uint jobCount;
+    uint jobTableWord;
     uint pad0;
     uint pad1;
     uint2 arenaSlabs;
     uint2 meshCounts;
     uint2 meshInput;
 };
-[[vk::push_constant]] MeshParams mp;
+[[vk::push_constant]] MeshPush mpPush;
+
+// Per-invocation job parameters, filled in meshMain from the frame's batch job table.
+struct MeshParams
+{
+    uint baseWord;  // word offset of this job's header in the mesh input buffer
+    uint slot;      // record arena slot id
+    uint2 arenaSlabs;
+    uint2 meshCounts;
+    uint2 meshInput;
+};
+static MeshParams mp;
 
 static const int PASS_OPAQUE = 0;
 static const int PASS_NOSSAO = 1;
@@ -1005,8 +1016,21 @@ void buildBox(int rx, int rz, int localX, int minY, int localZ, int blockWidth, 
 [numthreads(64, 1, 1)]
 void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    int tid = int(dispatchThreadId.x);
+    uint globalTid = dispatchThreadId.x;
+    uint jobIndex = globalTid / 4096u;
+    if (jobIndex >= mpPush.jobCount) { return; }
+    int tid = int(globalTid & 4095u);
     int lane = int(groupThreadId.x);
+    {
+        DescriptorHandle<StructuredBuffer<uint>> jobCounts =
+            (DescriptorHandle<StructuredBuffer<uint>>)mpPush.meshCounts;
+        uint jobBase = mpPush.jobTableWord + jobIndex * 2u;
+        mp.baseWord = (*jobCounts)[jobBase];
+        mp.slot = (*jobCounts)[jobBase + 1u];
+        mp.arenaSlabs = mpPush.arenaSlabs;
+        mp.meshCounts = mpPush.meshCounts;
+        mp.meshInput = mpPush.meshInput;
+    }
     int relX = tid & 63;
     int relZ = tid >> 6;
     for (int p = 0; p < 3; p++)
