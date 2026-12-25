@@ -75,7 +75,13 @@ public final class RawVkGpuMesher
 	public static final int LOST_WORD = CONTROL_BASE_WORD;
 	public static final int PAGE_TABLE_BASE_WORD = CONTROL_BASE_WORD + 8;
 	public static final int PAGE_TABLE_WORDS = MAX_SLOTS * SLOT_PAGES;
-	public static final int MESH_COUNTS_WORDS = PAGE_TABLE_BASE_WORD + PAGE_TABLE_WORDS;
+	/** Per-frame batch job table: (baseWord, slot) pairs in the mesh counts buffer. */
+	public static final int JOB_TABLE_BASE_WORD = PAGE_TABLE_BASE_WORD + PAGE_TABLE_WORDS;
+	public static final int JOB_TABLE_FRAME_SLOTS = 4;
+	public static final int JOB_TABLE_JOBS_PER_FRAME = 16;
+	public static final int JOB_TABLE_ENTRY_WORDS = 2;
+	public static final int MESH_COUNTS_WORDS = JOB_TABLE_BASE_WORD
+			+ JOB_TABLE_FRAME_SLOTS * JOB_TABLE_JOBS_PER_FRAME * JOB_TABLE_ENTRY_WORDS;
 
 	// header indices
 	public static final int H_MIN_X = 0;

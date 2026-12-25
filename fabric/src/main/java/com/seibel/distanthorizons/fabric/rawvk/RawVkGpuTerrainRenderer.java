@@ -179,6 +179,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int MESH_SLOT_PAGES = RawVkGpuMesher.SLOT_PAGES;
 	private static final int MESH_SLAB_PAGES = RawVkGpuMesher.SLAB_PAGES;
 	private static final int MESH_PAGE_TABLE_BASE_WORD = RawVkGpuMesher.PAGE_TABLE_BASE_WORD;
+	private static final int MESH_JOB_TABLE_BASE_WORD = RawVkGpuMesher.JOB_TABLE_BASE_WORD;
 	private static final int[] MESH_PASS_PAGES = {
 			RawVkGpuMesher.OPAQUE_PAGES, RawVkGpuMesher.NOSSAO_PAGES, RawVkGpuMesher.TRANSPARENT_PAGES };
 	private static final int[] MESH_PASS_PAGE_OFFSET = {
@@ -2001,31 +2002,33 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshPipeline);
 		int dispatchedJobs = this.frameJobCount;
+		int jobTableWord = MESH_JOB_TABLE_BASE_WORD
+				+ this.frameSlotIndex * RawVkGpuMesher.JOB_TABLE_JOBS_PER_FRAME * RawVkGpuMesher.JOB_TABLE_ENTRY_WORDS;
+		long jobTablePtr = this.meshCountsBuffer.mappedPointer() + (long) jobTableWord * 4L;
+		for (int i = 0; i < this.frameJobCount; i++)
+		{
+			this.slotDispatchFrame[this.frameJobSlots[i]] = this.frameCounter;
+			this.slotStatsRead[this.frameJobSlots[i]] = false;
+			MemoryUtil.memPutInt(jobTablePtr + (long) i * 8L, this.frameJobBaseWords[i]);
+			MemoryUtil.memPutInt(jobTablePtr + (long) i * 8L + 4L, this.frameJobSlots[i]);
+		}
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
-			for (int i = 0; i < this.frameJobCount; i++)
-			{
-				this.slotDispatchFrame[this.frameJobSlots[i]] = this.frameCounter;
-				this.slotStatsRead[this.frameJobSlots[i]] = false;
-				ByteBuffer push = stack.malloc(MESH_PUSH_DATA_BYTES).order(ByteOrder.nativeOrder());
-				push.putInt(this.frameJobBaseWords[i]);
-				push.putInt(this.frameJobSlots[i]);
-				push.putInt(0);
-				push.putInt(0);
-				RawVkPushData.putHandle(push, 16, hSlabTable);
-				RawVkPushData.putHandle(push, 24, hMeshCounts);
-				RawVkPushData.putHandle(push, 32, hMeshInput);
-				push.position(MESH_PUSH_DATA_BYTES);
-				push.flip();
-				RawVkPushData.push(cmd, push, stack);
-				VK12.vkCmdDispatch(cmd, MESH_GROUPS_PER_JOB, 1, 1);
-				if (i + 1 < this.frameJobCount)
-				{
-					// serialize jobs: each job's page table/counts writes are independent, but
-					// serializing keeps atomics and timing deterministic
-					computeToComputeWriteBarrier(cmd);
-				}
-			}
+			ByteBuffer push = stack.malloc(MESH_PUSH_DATA_BYTES).order(ByteOrder.nativeOrder());
+			push.putInt(this.frameJobCount);
+			push.putInt(jobTableWord);
+			push.putInt(0);
+			push.putInt(0);
+			RawVkPushData.putHandle(push, 16, hSlabTable);
+			RawVkPushData.putHandle(push, 24, hMeshCounts);
+			RawVkPushData.putHandle(push, 32, hMeshInput);
+			push.position(MESH_PUSH_DATA_BYTES);
+			push.flip();
+			RawVkPushData.push(cmd, push, stack);
+			// All jobs in the frame share one dispatch; each thread resolves its job from
+			// the job table, and jobs write disjoint slots/pages so no inter-job barriers
+			// are needed.
+			VK12.vkCmdDispatch(cmd, MESH_GROUPS_PER_JOB * this.frameJobCount, 1, 1);
 		}
 		for (int i = 0; i < dispatchedJobs; i++)
 		{
