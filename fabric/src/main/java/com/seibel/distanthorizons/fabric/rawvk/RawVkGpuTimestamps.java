@@ -29,10 +29,11 @@ final class RawVkGpuTimestamps
 	static final int MARK_DRAW_OPAQUE = 4;
 	static final int MARK_DRAW_NOSSAO = 5;
 	static final int MARK_DRAW_TRANSPARENT = 6;
+	static final int MARK_HZB = 7;
 	private static final int MARK_COUNT = 8;
 	private static final int SLOT_COUNT = 8;
 	private static final int REPORT_FRAMES = Math.max(1, Integer.getInteger("rawvk.gpuTimestampFrames", 240));
-	private static final int METRIC_COUNT = 5;
+	private static final int METRIC_COUNT = 6;
 
 	static final long STAGE_START = KHRSynchronization2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
 	static final long STAGE_COMPUTE = KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
@@ -146,6 +147,8 @@ final class RawVkGpuTimestamps
 			this.addMetric(2, ok[MARK_CULL] ? (ts[MARK_CULL] - ts[cullStart]) * nsToMs : -1.0);
 			this.addMetric(3, ok[MARK_CULL] ? (ts[last] - ts[MARK_CULL]) * nsToMs : -1.0);
 			this.addMetric(4, (ts[last] - ts[MARK_START]) * nsToMs);
+			this.addMetric(5, ok[MARK_HZB] && ok[MARK_DRAW_OPAQUE]
+					? (ts[MARK_HZB] - ts[MARK_DRAW_OPAQUE]) * nsToMs : -1.0);
 			this.reportedFrames++;
 			if (this.reportedFrames >= REPORT_FRAMES)
 			{
@@ -172,6 +175,7 @@ final class RawVkGpuTimestamps
 		appendMetric(line, "cull", 2);
 		appendMetric(line, "draw", 3);
 		appendMetric(line, "total", 4);
+		appendMetric(line, "hzb", 5);
 		LOGGER.info(line.toString());
 		Arrays.fill(this.metricSums, 0.0);
 		Arrays.fill(this.metricCounts, 0);

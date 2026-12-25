@@ -1,0 +1,92 @@
+#include "dh_gpu_types.slangh"
+
+// Shared cull push data layout (must match Java CULL_PUSH_DATA_BYTES = 232).
+struct CullParams
+{
+    float4 frustum[6];   // 0..95
+    uint itemBase;       // 96
+    uint itemCount;      // 100
+    uint countIndex;     // 104
+    uint compact;        // 108
+    uint2 items;         // 112
+    uint2 indirect;      // 120
+    uint2 visibleCount;  // 128
+    uint2 pad;           // 136
+    float4x4 viewProj;   // 144
+    uint2 hzb;           // 208
+    uint hzbWidth;       // 216
+    uint hzbHeight;      // 220
+    uint hzbLevels;      // 224
+    uint hzbEnabled;     // 228
+};
+[[vk::push_constant]] CullParams cull;
+
+// Hierarchical-Z occlusion test against the previous frame's depth pyramid.
+// HZB stores the minimum reverse-Z depth (farthest scene depth) per block, so a box is
+// occluded only when its nearest point is still farther than that value across the whole
+// projected rect. Any corner crossing the near/far plane or the camera plane stays visible.
+bool hzbOccluded(float3 boundsMin, float3 boundsMax)
+{
+    if (cull.hzbEnabled == 0u) return false;
+    float nearDepth = 0.0;
+    float2 ndcMin = float2(1e30, 1e30);
+    float2 ndcMax = float2(-1e30, -1e30);
+    [unroll]
+    for (int i = 0; i < 8; i++)
+    {
+        float3 p = float3(
+            (i & 1) != 0 ? boundsMax.x : boundsMin.x,
+            (i & 2) != 0 ? boundsMax.y : boundsMin.y,
+            (i & 4) != 0 ? boundsMax.z : boundsMin.z);
+        float4 clip = mul(cull.viewProj, float4(p, 1.0));
+        if (clip.w <= 1e-5) return false;
+        float3 ndc = clip.xyz / clip.w;
+        if (ndc.z < 0.0 || ndc.z > 1.0) return false;
+        nearDepth = max(nearDepth, ndc.z);
+        ndcMin = min(ndcMin, ndc.xy);
+        ndcMax = max(ndcMax, ndc.xy);
+    }
+    float2 viewSize = float2(float(cull.hzbWidth), float(cull.hzbHeight));
+    float2 pxMin = (ndcMin * 0.5 + 0.5) * viewSize;
+    float2 pxMax = (ndcMax * 0.5 + 0.5) * viewSize;
+    if (pxMax.x < 0.0 || pxMax.y < 0.0 || pxMin.x > viewSize.x || pxMin.y > viewSize.y) return false;
+    // expand by 2 pixels for TAA jitter / projection rounding
+    float2 pminF = min(max(floor(pxMin - 2.0), float2(0.0)), viewSize - 1.0);
+    float2 pmaxF = min(max(ceil(pxMax + 2.0), float2(0.0)), viewSize - 1.0);
+    int2 pmin = int2(pminF);
+    int2 pmax = int2(pmaxF);
+    if (pmin.x > pmax.x || pmin.y > pmax.y) return false;
+    int rectW = pmax.x - pmin.x + 1;
+    int rectH = pmax.y - pmin.y + 1;
+    int maxDim = max(rectW, rectH);
+    int maxLevel = int(cull.hzbLevels) - 1;
+    int level = 0;
+    while (level < maxLevel && (2 << level) < maxDim) level++;
+    int w0 = (int(cull.hzbWidth) + 1) / 2;
+    int h0 = (int(cull.hzbHeight) + 1) / 2;
+    uint offset = 0u;
+    int lw = w0;
+    int lh = h0;
+    for (int l = 0; l < level; l++)
+    {
+        offset += uint(lw) * uint(lh);
+        lw = (lw + 1) / 2;
+        lh = (lh + 1) / 2;
+    }
+    int footprint = 2 << level;
+    int tx0 = clamp(pmin.x / footprint, 0, lw - 1);
+    int ty0 = clamp(pmin.y / footprint, 0, lh - 1);
+    int tx1 = clamp(pmax.x / footprint, 0, lw - 1);
+    int ty1 = clamp(pmax.y / footprint, 0, lh - 1);
+    DescriptorHandle<StructuredBuffer<float>> hzb = (DescriptorHandle<StructuredBuffer<float>>)cull.hzb;
+    float minSceneDepth = 1.0;
+    for (int y = ty0; y <= ty1; y++)
+    {
+        for (int x = tx0; x <= tx1; x++)
+        {
+            minSceneDepth = min(minSceneDepth, (*hzb)[offset + uint(y * lw + x)]);
+        }
+    }
+    // reverse-Z: larger depth is nearer; occluded when even the box's nearest point is farther
+    return nearDepth + 0.0005 < minSceneDepth;
+}
