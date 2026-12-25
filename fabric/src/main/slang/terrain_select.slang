@@ -27,66 +27,117 @@ SceneNode getSceneNode(int nodeIndex)
     return (*scene)[nodeIndex];
 }
 
-float nodeDistance(int nodeIndex)
+float sceneNodeDistance(int nodeIndex)
 {
     SceneNode node = getSceneNode(nodeIndex);
     float dx = float(node.centerDetail.x - select.player.x);
-    float dz = float(node.centerDetail.y - select.player.y);
+    float dz = float(node.centerDetail.y - select.player.z);
     return sqrt(dx * dx + dz * dz);
 }
 
-// Single-thread hierarchical LOD selection on the uploaded render-section tree.
+// Opaque passes compact visible items in the cull pass, so root subtrees can append in any
+// order through an atomic counter. Transparent must stay far-to-near, so it keeps the single
+// threaded traversal that emits roots near->far with a LIFO stack (far popped first).
+void selectEmit(DescriptorHandle<RWStructuredBuffer<DrawItem>> items,
+    DescriptorHandle<RWStructuredBuffer<uint>> visibleCount,
+    uint countSlot, int passBase, DrawItem item, inout int emitted, bool parallel)
+{
+    if (parallel)
+    {
+        uint slot;
+        InterlockedAdd((*visibleCount)[countSlot], 1u, slot);
+        if (slot < uint(GPU_MAX_ITEMS_PER_PASS))
+        {
+            (*items)[passBase + int(slot)] = item;
+        }
+    }
+    else
+    {
+        if (emitted >= GPU_MAX_ITEMS_PER_PASS) return;
+        (*items)[passBase + emitted] = item;
+        emitted++;
+    }
+}
+
+// Hierarchical LOD selection on the uploaded render-section tree.
 // Same rules as LodQuadTree's recursion (non-zoomed):
 //   - detail <= expected: render this node if it has uploaded buffers; otherwise descend.
 //   - detail > expected: descend when all 4 children exist and are coverable; otherwise render
 //     this node if it has buffers (fallback while finer sections are still loading), else descend.
-// Selected nodes emit this pass's DrawItems in far-to-near order (required by the ordered
-// transparent pass). Node flags live in minCorner.w: bit0 = has container, bit1 = childrenCover.
+// Selected nodes emit this pass's DrawItems. Node flags live in minCorner.w: bit0 = has container,
+// bit1 = childrenCover.
 [shader("compute")]
-[numthreads(1, 1, 1)]
+[numthreads(64, 1, 1)]
 void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
     DescriptorHandle<RWStructuredBuffer<DrawItem>> items = (DescriptorHandle<RWStructuredBuffer<DrawItem>>)select.items;
     DescriptorHandle<RWStructuredBuffer<uint>> visibleCount = (DescriptorHandle<RWStructuredBuffer<uint>>)select.visibleCount;
-    DescriptorHandle<StructuredBuffer<SceneNode>> scene = (DescriptorHandle<StructuredBuffer<SceneNode>>)select.scene;
     DescriptorHandle<StructuredBuffer<WrapperInfo>> wrappers = (DescriptorHandle<StructuredBuffer<WrapperInfo>>)select.wrappers;
     DescriptorHandle<StructuredBuffer<uint>> meshCounts = (DescriptorHandle<StructuredBuffer<uint>>)select.meshCounts;
-    int roots[16];
-    roots[0] = select.rootsA.x; roots[1] = select.rootsA.y; roots[2] = select.rootsA.z; roots[3] = select.rootsA.w;
-    roots[4] = select.rootsB.x; roots[5] = select.rootsB.y; roots[6] = select.rootsB.z; roots[7] = select.rootsB.w;
-    roots[8] = select.rootsC.x; roots[9] = select.rootsC.y; roots[10] = select.rootsC.z; roots[11] = select.rootsC.w;
-    roots[12] = select.rootsD.x; roots[13] = select.rootsD.y; roots[14] = select.rootsD.z; roots[15] = select.rootsD.w;
-
+    int passIndex = select.params0.w;
+    bool parallel = passIndex != 2;
+    int tid = int(dispatchThreadId.x);
     int rootCount = select.params1.w;
-    // sort roots near -> far so the far ones are popped first from the LIFO stack
-    for (int i = 1; i < rootCount; i++)
+    int localRoots[16];
+    int localRootCount = 0;
+    if (parallel)
     {
-        int key = roots[i];
-        float keyDist = nodeDistance(key);
-        int j = i - 1;
-        while (j >= 0 && nodeDistance(roots[j]) > keyDist)
+        if (tid >= rootCount) return;
+        int rootIndex;
+        if (tid < 4) rootIndex = (tid == 0) ? select.rootsA.x : (tid == 1) ? select.rootsA.y : (tid == 2) ? select.rootsA.z : select.rootsA.w;
+        else if (tid < 8) rootIndex = (tid == 4) ? select.rootsB.x : (tid == 5) ? select.rootsB.y : (tid == 6) ? select.rootsB.z : select.rootsB.w;
+        else if (tid < 12) rootIndex = (tid == 8) ? select.rootsC.x : (tid == 9) ? select.rootsC.y : (tid == 10) ? select.rootsC.z : select.rootsC.w;
+        else rootIndex = (tid == 12) ? select.rootsD.x : (tid == 13) ? select.rootsD.y : (tid == 14) ? select.rootsD.z : select.rootsD.w;
+        localRoots[0] = rootIndex;
+        localRootCount = 1;
+    }
+    else
+    {
+        if (tid != 0) return;
+        localRoots[0] = select.rootsA.x; localRoots[1] = select.rootsA.y; localRoots[2] = select.rootsA.z; localRoots[3] = select.rootsA.w;
+        localRoots[4] = select.rootsB.x; localRoots[5] = select.rootsB.y; localRoots[6] = select.rootsB.z; localRoots[7] = select.rootsB.w;
+        localRoots[8] = select.rootsC.x; localRoots[9] = select.rootsC.y; localRoots[10] = select.rootsC.z; localRoots[11] = select.rootsC.w;
+        localRoots[12] = select.rootsD.x; localRoots[13] = select.rootsD.y; localRoots[14] = select.rootsD.z; localRoots[15] = select.rootsD.w;
+        localRootCount = rootCount;
+        // sort roots near -> far so the far ones are popped first from the LIFO stack
+        float rootDist[16];
+        for (int i = 0; i < localRootCount; i++)
         {
-            roots[j + 1] = roots[j];
-            j--;
+            rootDist[i] = sceneNodeDistance(localRoots[i]);
         }
-        roots[j + 1] = key;
+        for (int i = 1; i < localRootCount; i++)
+        {
+            int key = localRoots[i];
+            float keyDist = rootDist[i];
+            int j = i - 1;
+            while (j >= 0 && rootDist[j] > keyDist)
+            {
+                localRoots[j + 1] = localRoots[j];
+                rootDist[j + 1] = rootDist[j];
+                j--;
+            }
+            localRoots[j + 1] = key;
+            rootDist[j + 1] = keyDist;
+        }
     }
 
     int stack[256];
     int sp = 0;
-    for (int i = 0; i < rootCount; i++)
+    for (int i = 0; i < localRootCount; i++)
     {
-        stack[sp++] = roots[i];
+        stack[sp++] = localRoots[i];
     }
 
-    int passIndex = select.params0.w;
     int passBase = select.params0.y;
+    uint countSlot = 3u + uint(select.params0.z);
     int emitted = 0;
     while (sp > 0)
     {
         int nodeIndex = stack[--sp];
         SceneNode node = getSceneNode(nodeIndex);
-        float dist = max(nodeDistance(nodeIndex), 0.0001);
+        float dx = float(node.centerDetail.x - select.player.x);
+        float dz = float(node.centerDetail.y - select.player.z);
+        float dist = max(sqrt(dx * dx + dz * dz), 0.0001);
         int rawDetail = int(log(dist / select.drop.x) / select.drop.y);
         int expectedDetail = min(max(rawDetail, select.params1.x), select.params1.y) + select.params1.z;
         int flags = node.minCorner.w;
@@ -109,22 +160,25 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (descend)
         {
             int ch[4];
+            float chDist[4];
             int chCount = 0;
-            if (node.children.x >= 0) { ch[chCount++] = node.children.x; }
-            if (node.children.y >= 0) { ch[chCount++] = node.children.y; }
-            if (node.children.z >= 0) { ch[chCount++] = node.children.z; }
-            if (node.children.w >= 0) { ch[chCount++] = node.children.w; }
+            if (node.children.x >= 0) { int c = node.children.x; ch[chCount] = c; chDist[chCount] = sceneNodeDistance(c); chCount++; }
+            if (node.children.y >= 0) { int c = node.children.y; ch[chCount] = c; chDist[chCount] = sceneNodeDistance(c); chCount++; }
+            if (node.children.z >= 0) { int c = node.children.z; ch[chCount] = c; chDist[chCount] = sceneNodeDistance(c); chCount++; }
+            if (node.children.w >= 0) { int c = node.children.w; ch[chCount] = c; chDist[chCount] = sceneNodeDistance(c); chCount++; }
             for (int i = 1; i < chCount; i++)
             {
                 int key = ch[i];
-                float keyDist = nodeDistance(key);
+                float keyDist = chDist[i];
                 int j = i - 1;
-                while (j >= 0 && nodeDistance(ch[j]) > keyDist)
+                while (j >= 0 && chDist[j] > keyDist)
                 {
                     ch[j + 1] = ch[j];
+                    chDist[j + 1] = chDist[j];
                     j--;
                 }
                 ch[j + 1] = key;
+                chDist[j + 1] = keyDist;
             }
             for (int i = 0; i < chCount; i++)
             {
@@ -157,7 +211,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         for (int w = 0; w < wrapperCount; w++)
         {
-            if (emitted >= GPU_MAX_ITEMS_PER_PASS)
+            if (!parallel && emitted >= GPU_MAX_ITEMS_PER_PASS)
             {
                 break;
             }
@@ -166,12 +220,6 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             uint wrapperSelector = uint(wrapperInfo.indexCountPad.x);
             if ((wrapperSelector & 0x80000000u) != 0u)
             {
-                // Stage 4b GPU mesh wrapper: bit 31 = arena record, x low bits = slot id,
-                // y = record base index in the arena, quad count comes from the GPU mesh counter.
-                // The shared DH index buffer covers at most 32768 quads per draw, so split larger
-                // sections into multiple draws with consecutive arena record ranges. Records
-                // beyond the compact primary cap live in the per-pass overflow arena and are
-                // emitted as extra draws after the primary range (bit30 selector).
                 int slot = int(wrapperSelector & 0x7FFFFFFFu);
                 uint count = (*meshCounts)[uint(slot) * 8u + uint(passIndex)];
                 if (count == 0u) { continue; }
@@ -180,7 +228,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 int remaining = int(min(count, cap));
                 int recordBase = wrapperInfo.indexCountPad.y;
                 int chunkOffset = 0;
-                while (remaining > 0 && emitted < GPU_MAX_ITEMS_PER_PASS)
+                while (remaining > 0 && (parallel || emitted < GPU_MAX_ITEMS_PER_PASS))
                 {
                     int chunkQuads = min(remaining, 32768);
                     DrawItem item;
@@ -188,19 +236,18 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                             int(uint(recordBase + chunkOffset) | 0x80000000u));
                     item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
                     item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
-                    (*items)[passBase + emitted] = item;
-                    emitted++;
+                    selectEmit(items, visibleCount, countSlot, passBase, item, emitted, parallel);
                     remaining -= chunkQuads;
                     chunkOffset += chunkQuads;
                 }
                 int overflowRemaining = int(count) - int(min(count, cap));
-                if (overflowRemaining > 0 && emitted < GPU_MAX_ITEMS_PER_PASS)
+                if (overflowRemaining > 0 && (parallel || emitted < GPU_MAX_ITEMS_PER_PASS))
                 {
                     uint overflowBase = (*meshCounts)[uint(slot) * 8u + 3u + uint(passIndex)];
                     if (overflowBase != 0xFFFFFFFFu)
                     {
                         int overflowOffset = 0;
-                        while (overflowRemaining > 0 && emitted < GPU_MAX_ITEMS_PER_PASS)
+                        while (overflowRemaining > 0 && (parallel || emitted < GPU_MAX_ITEMS_PER_PASS))
                         {
                             int chunkQuads = min(overflowRemaining, 32768);
                             uint selector = SELECTOR_OVERFLOW
@@ -212,8 +259,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                             item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
                             item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w,
                                     node.minCorner.y + node.centerDetail.z, 0);
-                            (*items)[passBase + emitted] = item;
-                            emitted++;
+                            selectEmit(items, visibleCount, countSlot, passBase, item, emitted, parallel);
                             overflowRemaining -= chunkQuads;
                             overflowOffset += chunkQuads;
                         }
@@ -227,10 +273,12 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y, wrapperInfo.indexCountPad.y);
                 item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, indexCount);
                 item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w, node.minCorner.y + node.centerDetail.z, 0);
-                (*items)[passBase + emitted] = item;
-                emitted++;
+                selectEmit(items, visibleCount, countSlot, passBase, item, emitted, parallel);
             }
         }
     }
-    (*visibleCount)[3u + select.params0.z] = uint(emitted);
+    if (!parallel)
+    {
+        (*visibleCount)[countSlot] = uint(emitted);
+    }
 }

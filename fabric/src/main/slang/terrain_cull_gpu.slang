@@ -1,20 +1,4 @@
-#include "dh_gpu_types.slangh"
-
-// Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
-
-// Layout must match the 112-byte push constant block written by Java.
-struct CullParams
-{
-    float4 frustum[6];  // normalized JOML frustum planes (joml FRUSTUM convention: n.x+n.w >= 0 inside)
-    uint itemBase;      // first global item index for this pass (fixed per-pass offset on the GPU path)
-    uint itemCount;     // unused on the GPU LOD path (read from the header count); kept for ABI compatibility
-    uint countIndex;    // visible count slot (per pass)
-    uint compact;       // 1 = compact into visible list, 0 = keep 1:1 order
-    uint2 items;
-    uint2 indirect;
-    uint2 visibleCount;
-};
-[[vk::push_constant]] CullParams cull;
+#include "dh_cull.slangh"
 
 // Same as terrain_cull.slang, but the item count is produced on the GPU by terrain_select.slang
 // (stored at (*visibleCount)[3 + countIndex]). The CPU dispatches a fixed number of groups covering
@@ -61,6 +45,10 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             visible = false;
             break;
         }
+    }
+    if (visible && hzbOccluded(boundsMin, boundsMax))
+    {
+        visible = false;
     }
 
     uint indexCount = visible ? uint(item.minIndexCount.w) : 0u;
