@@ -49,7 +49,8 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
     bool frustumVisible = visible;
-    if (frustumVisible && hzbOccluded(boundsMin, boundsMax))
+    int hzbDiag = 0;
+    if (frustumVisible && hzbOccluded(boundsMin, boundsMax, hzbDiag))
     {
         visible = false;
     }
@@ -60,6 +61,10 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (!visible)
         {
             InterlockedAdd((*visibleCount)[statsBase + (frustumVisible ? 2u : 1u)], 1u);
+        }
+        if (frustumVisible)
+        {
+            InterlockedAdd((*visibleCount)[16u + uint(hzbDiag)], 1u);
         }
     }
 
