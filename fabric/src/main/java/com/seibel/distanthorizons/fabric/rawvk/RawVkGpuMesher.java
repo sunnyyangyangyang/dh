@@ -49,31 +49,33 @@ public final class RawVkGpuMesher
 	public static final int COL_WORDS = 4;
 	public static final int POINT_WORDS = 4;
 	public static final int SETS_PER_SLOT = 4;
-	// Compact fixed primary caps per slot/pass; records beyond these spill into a shared
-	// per-pass overflow arena (see RawVkGpuTerrainRenderer). Sized from measured testworld
-	// peaks/distributions so slot storage stays ~1/2 of the old full-cap arena while the
-	// overflow arena only holds the rare excess records.
-	public static final int OPAQUE_CAP = 8192;
-	public static final int NOSSAO_CAP = 2048;
-	public static final int TRANSPARENT_CAP = 1024;
-	public static final int OPAQUE_OFFSET = 0;
-	public static final int NOSSAO_OFFSET = OPAQUE_CAP;
-	public static final int TRANSPARENT_OFFSET = OPAQUE_CAP + NOSSAO_CAP;
-	public static final int SLOT_RECORDS = OPAQUE_CAP + NOSSAO_CAP + TRANSPARENT_CAP;
-	/** Slots per primary arena slab (slabs are allocated lazily, no whole-arena growth copy). */
-	public static final int SLAB_SLOTS = 64;
-	public static final int SLAB_RECORDS = SLAB_SLOTS * SLOT_RECORDS;
+	// Paged record arena: fixed-size pages are assigned to slots by the CPU in a page table
+	// stored in the host-visible mesh counts buffer. A slot's per-pass maximum pages are
+	// reserved before dispatch and unused tail pages are returned to the pool once the job
+	// has settled. Pages come from lazily allocated slabs; empty slabs are released.
+	public static final int PAGE_RECORDS = 2048;
+	public static final int PAGE_SHIFT = 11;
+	public static final int OPAQUE_PAGES = 28;
+	public static final int NOSSAO_PAGES = 10;
+	public static final int TRANSPARENT_PAGES = 4;
+	public static final int SLOT_PAGES = OPAQUE_PAGES + NOSSAO_PAGES + TRANSPARENT_PAGES;
+	public static final int OPAQUE_MAX_RECORDS = OPAQUE_PAGES * PAGE_RECORDS;
+	public static final int NOSSAO_MAX_RECORDS = NOSSAO_PAGES * PAGE_RECORDS;
+	public static final int TRANSPARENT_MAX_RECORDS = TRANSPARENT_PAGES * PAGE_RECORDS;
 	public static final int MAX_SLOTS = 2048;
-	public static final int MAX_SLABS = (MAX_SLOTS + SLAB_SLOTS - 1) / SLAB_SLOTS;
-	/** Per-slot layout: 3 pass counts, 3 overflow bases, 3 pass minY, 3 pass maxY, 4 spare words. */
+	public static final int SLAB_RECORDS = 720896;
+	public static final int SLAB_PAGES = SLAB_RECORDS / PAGE_RECORDS;
+	public static final int MAX_SLABS = 32;
+	public static final int MAX_PAGES = MAX_SLABS * SLAB_PAGES;
+	/** Per-slot layout: 3 pass counts, 3 spare, 3 pass minY, 3 pass maxY, 4 spare words. */
 	public static final int SLOT_COUNTER_WORDS = 16;
 	public static final int SLOT_MIN_Y_WORD = 6;
 	public static final int SLOT_MAX_Y_WORD = 9;
-	/** Global control words after the slot table: 3 overflow cursors + 1 lost counter + spare. */
 	public static final int CONTROL_BASE_WORD = MAX_SLOTS * SLOT_COUNTER_WORDS;
-	public static final int OVERFLOW_CURSOR_WORD = CONTROL_BASE_WORD;
-	public static final int OVERFLOW_LOST_WORD = CONTROL_BASE_WORD + 3;
-	public static final int MESH_COUNTS_WORDS = CONTROL_BASE_WORD + 8;
+	public static final int LOST_WORD = CONTROL_BASE_WORD;
+	public static final int PAGE_TABLE_BASE_WORD = CONTROL_BASE_WORD + 8;
+	public static final int PAGE_TABLE_WORDS = MAX_SLOTS * SLOT_PAGES;
+	public static final int MESH_COUNTS_WORDS = PAGE_TABLE_BASE_WORD + PAGE_TABLE_WORDS;
 
 	// header indices
 	public static final int H_MIN_X = 0;

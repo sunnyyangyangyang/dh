@@ -1,19 +1,22 @@
 // Shared GPU-driven terrain structs (raw Vulkan Stage 3/4).
 static const int MAX_RECORD_TEXTURES = 4096;
 static const int GPU_MAX_ITEMS_PER_PASS = 16384;
-static const int OPAQUE_CAP = 8192;
-static const int NOSSAO_CAP = 2048;
-static const int TRANSPARENT_CAP = 1024;
-static const int SLOT_RECORDS = 11264;
-static const int SLAB_SLOTS = 64;
+static const int MESH_PAGE_RECORDS = 2048;
+static const int MESH_PAGE_SHIFT = 11;
+static const int MESH_OPAQUE_PAGES = 28;
+static const int MESH_NOSSAO_PAGES = 10;
+static const int MESH_TRANSPARENT_PAGES = 4;
+static const int MESH_SLOT_PAGES = 42;
+static const int MESH_OPAQUE_MAX_RECORDS = 57344;
+static const int MESH_NOSSAO_MAX_RECORDS = 20480;
+static const int MESH_TRANSPARENT_MAX_RECORDS = 8192;
 static const int SLAB_RECORDS = 720896;
+static const int MESH_PAGE_TABLE_BASE_WORD = 32776;
+static const int MESH_LOST_WORD = 32768;
 // DrawItem record selector encoding:
 //   bit31 set: primary slab arena, low bits = global slot record index
-//   bit30 set: overflow arena, bits29..28 = pass, low28 = overflow record index
 //   neither: sampled-image descriptor handle for a CPU record texture
 static const uint SELECTOR_MAIN = 0x80000000u;
-static const uint SELECTOR_OVERFLOW = 0x40000000u;
-static const uint SELECTOR_OVERFLOW_PASS_SHIFT = 28u;
 
 struct VertSharedUniformBlock
 {
