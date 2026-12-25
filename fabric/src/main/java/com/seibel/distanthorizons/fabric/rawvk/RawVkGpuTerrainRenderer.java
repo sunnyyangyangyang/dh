@@ -1742,6 +1742,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					+ " freePages=" + this.meshPageStackCount + " slabs=" + this.meshSlabCount
 					+ " recordMiB=" + (this.meshSlabCount * (RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES) / (1024L * 1024L))
 					+ " pageTableKB=" + ((long) RawVkGpuMesher.MESH_COUNTS_WORDS * 4L / 1024L));
+			String loadTiming = LodRenderSection.rawvkLoadTimingSummary();
+			if (loadTiming != null)
+			{
+				LOGGER.info("[rawvk] load timing: " + loadTiming);
+			}
 		}
 	}
 
