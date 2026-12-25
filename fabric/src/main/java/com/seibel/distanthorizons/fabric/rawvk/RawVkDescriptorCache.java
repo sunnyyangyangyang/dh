@@ -171,18 +171,6 @@ final class RawVkDescriptorCache
 			return newHandle;
 		}
 
-		/** Keeps descriptor handles still referenced by the active GPU scene from aging out. */
-		void markUsed(final java.util.Set<Integer> handles, final long frame)
-		{
-			for (Entry entry : this.entries.values())
-			{
-				if (handles.contains(Integer.valueOf(entry.handle)))
-				{
-					entry.lastUsedFrame = frame;
-				}
-			}
-		}
-
 		void prune(final DescriptorHeap heap, final long frame)
 		{
 			Iterator<Map.Entry<Object, Entry>> iterator = this.entries.entrySet().iterator();
