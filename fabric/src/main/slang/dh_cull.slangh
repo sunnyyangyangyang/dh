@@ -11,7 +11,8 @@ struct CullParams
     uint2 items;         // 112
     uint2 indirect;      // 120
     uint2 visibleCount;  // 128
-    uint2 pad;           // 136
+    uint meshOutput;     // 136: 1 = write VkDrawMeshTasksIndirectCommandEXT (word3 = item index)
+    uint pad;            // 140
     float4x4 viewProj;   // 144
     uint2 hzb;           // 208
     uint hzbWidth;       // 216

@@ -59,6 +59,7 @@ import org.joml.Vector4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTDescriptorHeap;
+import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkAttachmentDescription;
@@ -73,6 +74,8 @@ import org.lwjgl.vulkan.VkFramebufferCreateInfo;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderPropertiesEXT;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
@@ -117,6 +120,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	public static final RawVkGpuTerrainRenderer INSTANCE = new RawVkGpuTerrainRenderer();
 
 	private static final String GPU_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_gpu.spv";
+	private static final String MESH_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_meshlet.spv";
 	private static final String CULL_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_cull.spv";
 	private static final String SELECT_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_select.spv";
 	private static final String CULL_GPU_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_cull_gpu.spv";
@@ -131,6 +135,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean LOD_SELECTION_ENABLED = !"false".equals(System.getProperty("rawvk.gpuLodSelect", "true"));
 	/** GPU meshing (compute quad generation) is on by default; -Drawvk.gpuMesh=false falls back to CPU ColumnRenderBufferBuilder. */
 	private static final boolean GPU_MESH_ENABLED = !"false".equals(System.getProperty("rawvk.gpuMesh", "true"));
+	/** VK_EXT_mesh_shader terrain draw path; -Drawvk.meshShader=false keeps the indexed vertex path. */
+	private static final boolean MESH_SHADER_ENABLED = !"false".equals(System.getProperty("rawvk.meshShader", "true"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
 	private static final int MAX_ITEMS = 65536;
@@ -143,7 +149,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int CULL_PUSH_DATA_BYTES = 232;
 	private static final int HZB_PUSH_DATA_BYTES = 48;
 	private static final int MESH_PUSH_DATA_BYTES = 72;
-	private static final int TERRAIN_ROOT_BYTES = 232;
+	private static final int TERRAIN_ROOT_BYTES = 248;
 	private static final int MESH_THREADS_PER_JOB = 4096;
 	private static final int MESH_GROUPS_PER_JOB = MESH_THREADS_PER_JOB / 64;
 	private static final int MESH_SLOT_RECORDS = RawVkGpuMesher.SLOT_RECORDS;
@@ -245,6 +251,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private long renderPass = 0L;
 	private long opaquePipeline = 0L;
 	private long transparentPipeline = 0L;
+	private long meshOpaquePipeline = 0L;
+	private long meshTransparentPipeline = 0L;
+	private boolean meshShaderUsable = false;
 	private long computePipeline = 0L;
 	private long selectPipeline = 0L;
 	private long cullGpuPipeline = 0L;
@@ -670,6 +679,64 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			MemoryUtil.memFree(gpuSpv);
 		}
 
+		this.meshShaderUsable = false;
+		if (MESH_SHADER_ENABLED)
+		{
+			try
+			{
+				VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
+				int maxVerts;
+				int maxPrims;
+				try (MemoryStack stack = MemoryStack.stackPush())
+				{
+					VkPhysicalDeviceMeshShaderPropertiesEXT props = VkPhysicalDeviceMeshShaderPropertiesEXT.calloc(stack).sType$Default();
+					VkPhysicalDeviceProperties2 props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(props.address());
+					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, props2);
+					maxVerts = props.maxMeshOutputVertices();
+					maxPrims = props.maxMeshOutputPrimitives();
+				}
+				if (maxVerts < 128 || maxPrims < 64)
+				{
+					LOGGER.warn("[rawvk] mesh shader path unavailable (maxMeshOutputVertices=" + maxVerts
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ") using indexed path");
+				}
+				else
+				{
+					ByteBuffer meshSpv = readSpv(MESH_SHADER_SPV);
+					try (MemoryStack stack = MemoryStack.stackPush())
+					{
+						VkShaderModuleCreateInfo moduleInfo = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(meshSpv);
+						var moduleHandle = stack.callocLong(1);
+						check(VK12.vkCreateShaderModule(vk, moduleInfo, null, moduleHandle), "vkCreateShaderModule(meshlet)");
+						long module = moduleHandle.get(0);
+						try
+						{
+							this.meshOpaquePipeline = this.createMeshGraphicsPipeline(vk, module, false);
+							this.meshTransparentPipeline = this.createMeshGraphicsPipeline(vk, module, true);
+							this.meshShaderUsable = true;
+						}
+						finally
+						{
+							VK12.vkDestroyShaderModule(vk, module, null);
+						}
+					}
+					finally
+					{
+						MemoryUtil.memFree(meshSpv);
+					}
+					LOGGER.info("[rawvk] mesh shader terrain draw active (maxMeshOutputVertices=" + maxVerts
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ")");
+				}
+			}
+			catch (Throwable t)
+			{
+				LOGGER.warn("[rawvk] mesh shader pipeline creation failed, using indexed path", t);
+				if (this.meshOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshOpaquePipeline, null); this.meshOpaquePipeline = 0L; }
+				if (this.meshTransparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshTransparentPipeline, null); this.meshTransparentPipeline = 0L; }
+				this.meshShaderUsable = false;
+			}
+		}
+
 		this.computePipeline = this.createComputePipeline(vk, CULL_SPV);
 		this.selectPipeline = this.createComputePipeline(vk, SELECT_SPV);
 		this.cullGpuPipeline = this.createComputePipeline(vk, CULL_GPU_SPV);
@@ -795,6 +862,81 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			return handle.get(0);
 		}
 	}
+
+	private long createMeshGraphicsPipeline(VkDevice vk, long module, boolean transparent)
+	{
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
+			stages.get(0).sType$Default().stage(EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT).module(module).pName(stack.UTF8("meshMain"));
+			stages.get(1).sType$Default().stage(FRAGMENT_STAGE).module(module).pName(stack.UTF8("fragMain"));
+			var viewportState = VkPipelineViewportStateCreateInfo.calloc(stack)
+					.sType$Default()
+					.viewportCount(1)
+					.scissorCount(1);
+			var raster = VkPipelineRasterizationStateCreateInfo.calloc(stack)
+					.sType$Default()
+					.polygonMode(VK12.VK_POLYGON_MODE_FILL)
+					.cullMode(VK12.VK_CULL_MODE_BACK_BIT)
+					.frontFace(VK12.VK_FRONT_FACE_CLOCKWISE)
+					.lineWidth(1.0f);
+			var multisample = VkPipelineMultisampleStateCreateInfo.calloc(stack)
+					.sType$Default()
+					.rasterizationSamples(VK12.VK_SAMPLE_COUNT_1_BIT);
+			var depthStencil = VkPipelineDepthStencilStateCreateInfo.calloc(stack)
+					.sType$Default()
+					.depthTestEnable(true)
+					.depthWriteEnable(true)
+					.depthCompareOp(VK12.VK_COMPARE_OP_GREATER)
+					.depthBoundsTestEnable(false)
+					.stencilTestEnable(false)
+					.minDepthBounds(0.0f)
+					.maxDepthBounds(1.0f);
+			VkPipelineColorBlendAttachmentState.Buffer blend = VkPipelineColorBlendAttachmentState.calloc(1, stack);
+			blend.get(0)
+					.blendEnable(transparent)
+					.colorWriteMask(0xF)
+					.srcColorBlendFactor(VK12.VK_BLEND_FACTOR_SRC_ALPHA)
+					.dstColorBlendFactor(VK12.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+					.colorBlendOp(VK12.VK_BLEND_OP_ADD)
+					.srcAlphaBlendFactor(VK12.VK_BLEND_FACTOR_ONE)
+					.dstAlphaBlendFactor(VK12.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+					.alphaBlendOp(VK12.VK_BLEND_OP_ADD);
+			var colorBlend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
+					.sType$Default()
+					.logicOpEnable(false)
+					.logicOp(VK12.VK_LOGIC_OP_COPY)
+					.attachmentCount(1)
+					.pAttachments(blend);
+			var dynamicStates = stack.ints(VK12.VK_DYNAMIC_STATE_VIEWPORT, VK12.VK_DYNAMIC_STATE_SCISSOR);
+			var dynamicState = VkPipelineDynamicStateCreateInfo.calloc(stack)
+					.sType$Default()
+					.pDynamicStates(dynamicStates);
+			VkPipelineCreateFlags2CreateInfo flags2 = VkPipelineCreateFlags2CreateInfo.calloc(stack)
+					.sType$Default()
+					.flags(EXTDescriptorHeap.VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT);
+			VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack);
+			pipelineInfo.get(0)
+					.sType$Default()
+					.pNext(flags2.address())
+					.pStages(stages)
+					.pViewportState(viewportState)
+					.pRasterizationState(raster)
+					.pMultisampleState(multisample)
+					.pDepthStencilState(depthStencil)
+					.pColorBlendState(colorBlend)
+					.pDynamicState(dynamicState)
+					.layout(VK12.VK_NULL_HANDLE)
+					.renderPass(this.renderPass)
+					.subpass(0)
+					.basePipelineHandle(VK12.VK_NULL_HANDLE)
+					.basePipelineIndex(-1);
+			var handle = stack.callocLong(1);
+			check(VK12.vkCreateGraphicsPipelines(vk, VK12.VK_NULL_HANDLE, pipelineInfo, null, handle), "vkCreateGraphicsPipelines(meshlet)");
+			return handle.get(0);
+		}
+	}
+
 
 	private static void computeFrustumPlanes(RenderParam renderParams)
 	{
@@ -1248,8 +1390,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						scissor.get(0).extent().set(width, height);
 						VK12.vkCmdSetScissor(cmd, 0, scissor);
 					}
+					boolean useMesh = this.meshShaderUsable;
 					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
-							opaquePass ? this.opaquePipeline : this.transparentPipeline);
+							opaquePass
+									? (useMesh ? this.meshOpaquePipeline : this.opaquePipeline)
+									: (useMesh ? this.meshTransparentPipeline : this.transparentPipeline));
 					try (MemoryStack stack = MemoryStack.stackPush())
 					{
 						ByteBuffer root = stack.malloc(TERRAIN_ROOT_BYTES).order(ByteOrder.nativeOrder());
@@ -1265,21 +1410,40 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.putHandle(root, 208, hOverflow0);
 						RawVkPushData.putHandle(root, 216, hOverflow1);
 						RawVkPushData.putHandle(root, 224, hOverflow2);
+						RawVkPushData.putHandle(root, 232, hIndirect);
+						root.putInt(240, passBase);
+						root.putInt(244, 0);
 						root.position(TERRAIN_ROOT_BYTES);
 						root.flip();
 						RawVkPushData.push(cmd, root, stack);
 					}
-					VK12.vkCmdBindIndexBuffer(cmd, drawIndexBuffer, 0L, VK12.VK_INDEX_TYPE_UINT32);
 					long indirectOffset = (long)passBase * INDIRECT_STRIDE;
-					if (compact)
+					if (useMesh)
 					{
-						VK12.vkCmdDrawIndexedIndirectCount(cmd, indirectBuf.vkBuffer(), indirectOffset,
-								countBuf.vkBuffer(), (long)countIndex * 4L, passCount, INDIRECT_STRIDE);
+						if (compact)
+						{
+							EXTMeshShader.vkCmdDrawMeshTasksIndirectCountEXT(cmd, indirectBuf.vkBuffer(), indirectOffset,
+									countBuf.vkBuffer(), (long)countIndex * 4L, passCount, INDIRECT_STRIDE);
+						}
+						else
+						{
+							EXTMeshShader.vkCmdDrawMeshTasksIndirectEXT(cmd, indirectBuf.vkBuffer(), indirectOffset,
+									passCount, INDIRECT_STRIDE);
+						}
 					}
 					else
 					{
-						VK12.vkCmdDrawIndexedIndirect(cmd, indirectBuf.vkBuffer(), indirectOffset,
-								passCount, INDIRECT_STRIDE);
+						VK12.vkCmdBindIndexBuffer(cmd, drawIndexBuffer, 0L, VK12.VK_INDEX_TYPE_UINT32);
+						if (compact)
+						{
+							VK12.vkCmdDrawIndexedIndirectCount(cmd, indirectBuf.vkBuffer(), indirectOffset,
+									countBuf.vkBuffer(), (long)countIndex * 4L, passCount, INDIRECT_STRIDE);
+						}
+						else
+						{
+							VK12.vkCmdDrawIndexedIndirect(cmd, indirectBuf.vkBuffer(), indirectOffset,
+									passCount, INDIRECT_STRIDE);
+						}
 					}
 				}
 				finally
@@ -2036,7 +2200,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		RawVkPushData.putHandle(push, 112, hItems);
 		RawVkPushData.putHandle(push, 120, hIndirect);
 		RawVkPushData.putHandle(push, 128, hVisibleCount);
-		push.putInt(136, 0);
+		push.putInt(136, this.meshShaderUsable ? 1 : 0);
 		push.putInt(140, 0);
 		ByteBuffer matrixSlice = push.duplicate().order(ByteOrder.nativeOrder());
 		matrixSlice.position(144);
@@ -2289,6 +2453,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (this.framebuffer != 0L) { VK12.vkDestroyFramebuffer(vk, this.framebuffer, null); this.framebuffer = 0L; }
 		if (this.opaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.opaquePipeline, null); this.opaquePipeline = 0L; }
 		if (this.transparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transparentPipeline, null); this.transparentPipeline = 0L; }
+		if (this.meshOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshOpaquePipeline, null); this.meshOpaquePipeline = 0L; }
+		if (this.meshTransparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshTransparentPipeline, null); this.meshTransparentPipeline = 0L; }
 		if (this.computePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.computePipeline, null); this.computePipeline = 0L; }
 		if (this.selectPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.selectPipeline, null); this.selectPipeline = 0L; }
 		if (this.cullGpuPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.cullGpuPipeline, null); this.cullGpuPipeline = 0L; }
@@ -2416,6 +2582,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.colorFormat = 0;
 		this.depthFormat = 0;
 		this.gpuFeatureCheck = 0;
+		this.meshShaderUsable = false;
 	}
 
 	private static void check(int result, String what)
