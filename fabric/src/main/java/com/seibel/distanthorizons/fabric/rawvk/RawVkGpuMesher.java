@@ -310,6 +310,7 @@ public final class RawVkGpuMesher
 	public static void onSectionClosed(long pos)
 	{
 		CLOSED.add(new CloseEvent(pos, SEQUENCE.get()));
+		RawVkGpuTerrainRenderer.markSceneDirty();
 	}
 
 	/** true if any pending work exists (for quick checks) */
