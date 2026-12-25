@@ -127,6 +127,10 @@ tasks.matching { it.name == 'runClient' }.configureEach {
             jvmArgs "-D${k}=${v}".toString()
         }
     }
+    def vkIcd = gradle.startParameter.systemPropertiesArgs['rawvk.vkIcd']
+    if (vkIcd != null) {
+        environment 'VK_ICD_FILENAMES', vkIcd
+    }
 }
 
     def commonSources = project(":common").sourcesJar

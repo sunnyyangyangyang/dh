@@ -1,0 +1,89 @@
+name: rawvk-compile
+
+on:
+  push:
+    paths:
+      - 'fabric/src/main/java/com/seibel/distanthorizons/fabric/rawvk/**'
+      - 'fabric/src/main/slang/**'
+      - 'scripts/rawvk/**'
+      - 'fabric/build.gradle'
+      - '.github/workflows/rawvk-compile.yml'
+  pull_request:
+    paths:
+      - 'fabric/src/main/java/com/seibel/distanthorizons/fabric/rawvk/**'
+      - 'fabric/src/main/slang/**'
+      - 'scripts/rawvk/**'
+      - 'fabric/build.gradle'
+      - '.github/workflows/rawvk-compile.yml'
+
+jobs:
+  compile:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Slang
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import io, json, os, shutil, tarfile, urllib.request, zipfile
+          is_win = os.environ.get("RUNNER_OS") == "Windows"
+          req = urllib.request.Request(
+              "https://api.github.com/repos/shader-slang/slang/releases/latest",
+              headers={"User-Agent": "rawvk-ci"})
+          rel = json.load(urllib.request.urlopen(req))
+          want_os = "windows" if is_win else "linux"
+          candidates = []
+          for a in rel.get("assets", []):
+              name = a["name"].lower()
+              if want_os in name and "arm" not in name and ("x86_64" in name or "64" in name):
+                  if name.endswith(".zip") or name.endswith(".tar.gz"):
+                      candidates.append(a)
+          if not candidates:
+              raise SystemExit("no suitable Slang asset in " + rel.get("tag_name", "?"))
+          asset = candidates[0]
+          data = urllib.request.urlopen(urllib.request.Request(asset["browser_download_url"],
+              headers={"User-Agent": "rawvk-ci"})).read()
+          tmp = "/tmp/slang-dl"
+          shutil.rmtree(tmp, ignore_errors=True)
+          os.makedirs(tmp)
+          arc = os.path.join(tmp, "slang-archive")
+          open(arc, "wb").write(data)
+          out = os.path.join(tmp, "x")
+          os.makedirs(out)
+          if arc.endswith(".zip"):
+              zipfile.ZipFile(arc).extractall(out)
+          else:
+              tarfile.open(arc).extractall(out)
+          found = None
+          for root, dirs, files in os.walk(out):
+              for f in files:
+                  if f == ("slangc.exe" if is_win else "slangc"):
+                      found = os.path.join(root, f)
+                      break
+              if found: break
+          if not found:
+              raise SystemExit("slangc not found in archive")
+          root = os.path.dirname(os.path.dirname(found))
+          dest = os.path.join("tools", "slangc", "2026.21")
+          shutil.rmtree(dest, ignore_errors=True)
+          os.makedirs(os.path.dirname(dest), exist_ok=True)
+          shutil.copytree(root, dest)
+          exe = os.path.join(dest, "bin", "slangc.exe" if is_win else "slangc")
+          os.chmod(exe, 0o755)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write("SLANGC=" + exe.replace("\\", "/") + "\n")
+          PY
+      - name: Compile Java and Slang shaders
+        shell: bash
+        run: ./gradlew :fabric:compileJava :fabric:compileRawVkSlang :fabric:processResources -PdhSlangc="$SLANGC" --no-daemon
+      - name: Run rawvk tool tests
+        shell: bash
+        run: python3 -m unittest scripts/rawvk/test_tools.py -v

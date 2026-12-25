@@ -156,8 +156,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
 	private static final int MAX_RECORD_SLOTS = 4096;
-	private static final int HEAP_STORAGE_BUFFERS = 192;
-	private static final int HEAP_SAMPLED_IMAGES = 4 * MAX_RECORD_SLOTS + 64;
+	private static final int HEAP_STORAGE_BUFFERS = 128;
+	// keep under the 1 MiB maxResourceHeapSize reported by RADV (3 passes * 4096 wrappers)
+	private static final int HEAP_SAMPLED_IMAGES = 3 * MAX_RECORD_SLOTS + 8;
 	private static final int HEAP_SAMPLERS = 16;
 
 	private static final IMinecraftClientWrapper MC_CLIENT = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
@@ -828,7 +829,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.frameSlotIndex = Math.floorMod(this.frameCounter, FRAME_SLOTS);
 				this.resourceHeap.reclaim(this.frameCounter);
 				this.samplerHeap.reclaim(this.frameCounter);
-				if (this.frameCounter % 120L == 0L)
+				if (this.frameCounter % 30L == 0L)
 				{
 					this.recordTextureCache.prune(this.resourceHeap, this.frameCounter);
 				}
