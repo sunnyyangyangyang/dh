@@ -23,9 +23,11 @@ import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrappe
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Stage 4b: CPU side of GPU meshing. Copies a render section's ColumnRenderSource data
@@ -47,14 +49,29 @@ public final class RawVkGpuMesher
 	public static final int COL_WORDS = 4;
 	public static final int POINT_WORDS = 4;
 	public static final int SETS_PER_SLOT = 4;
-	public static final int OPAQUE_CAP = 65536;
-	public static final int NOSSAO_CAP = 16384;
-	public static final int TRANSPARENT_CAP = 8192;
+	// Compact fixed primary caps per slot/pass; records beyond these spill into a shared
+	// per-pass overflow arena (see RawVkGpuTerrainRenderer). Sized from measured testworld
+	// peaks/distributions so slot storage stays ~1/2 of the old full-cap arena while the
+	// overflow arena only holds the rare excess records.
+	public static final int OPAQUE_CAP = 8192;
+	public static final int NOSSAO_CAP = 2048;
+	public static final int TRANSPARENT_CAP = 1024;
 	public static final int OPAQUE_OFFSET = 0;
 	public static final int NOSSAO_OFFSET = OPAQUE_CAP;
 	public static final int TRANSPARENT_OFFSET = OPAQUE_CAP + NOSSAO_CAP;
 	public static final int SLOT_RECORDS = OPAQUE_CAP + NOSSAO_CAP + TRANSPARENT_CAP;
+	/** Slots per primary arena slab (slabs are allocated lazily, no whole-arena growth copy). */
+	public static final int SLAB_SLOTS = 64;
+	public static final int SLAB_RECORDS = SLAB_SLOTS * SLOT_RECORDS;
 	public static final int MAX_SLOTS = 2048;
+	public static final int MAX_SLABS = (MAX_SLOTS + SLAB_SLOTS - 1) / SLAB_SLOTS;
+	/** Per-slot counts layout: 3 counts + 3 overflow bases + 2 spare words. */
+	public static final int SLOT_COUNTER_WORDS = 8;
+	/** Global control words after the slot table: 3 overflow cursors + 1 lost counter + spare. */
+	public static final int CONTROL_BASE_WORD = MAX_SLOTS * SLOT_COUNTER_WORDS;
+	public static final int OVERFLOW_CURSOR_WORD = CONTROL_BASE_WORD;
+	public static final int OVERFLOW_LOST_WORD = CONTROL_BASE_WORD + 3;
+	public static final int MESH_COUNTS_WORDS = CONTROL_BASE_WORD + 8;
 
 	// header indices
 	public static final int H_MIN_X = 0;
@@ -92,7 +109,165 @@ public final class RawVkGpuMesher
 	private static final AtomicLong SEQUENCE = new AtomicLong();
 	private static final AtomicLong HANDLED_COUNT = new AtomicLong();
 	private static final AtomicLong FAILED_COUNT = new AtomicLong();
-	/** TEMP debug: sequence of the job built by this thread for the current makeLodRenderData call (0 = CPU path). */
+	private static final AtomicLong INPUT_FULL_COUNT = new AtomicLong();
+
+	// ---- mapped job input arena (loaders write directly; render thread only dispatches offsets) ----
+	public static final int INPUT_ARENA_BYTES = 128 * 1024 * 1024;
+	private static final Object INPUT_LOCK = new Object();
+	private static long inputArenaPointer = 0L;
+	private static int inputArenaCapacityWords = 0;
+	private static int inputArenaBumpWord = 0;
+	private static final ArrayList<InputBlock> inputFreeBlocks = new ArrayList<>();
+	private static final ArrayList<InputBlock> inputRetiredBlocks = new ArrayList<>();
+
+	public static final class InputBlock
+	{
+		final int startWord;
+		final int words;
+		long freeAtFrame = 0L;
+		boolean released = false;
+
+		InputBlock(int startWord, int words)
+		{
+			this.startWord = startWord;
+			this.words = words;
+		}
+	}
+
+	private static final class BuilderScratch
+	{
+		final ArrayList<BlockRenderSet> sets = new ArrayList<>();
+		final IdentityHashMap<BlockRenderSet, Integer> setIndexBySet = new IdentityHashMap<>();
+		final int[][] paletteMaps = new int[9][];
+		final int[][] adjPaletteMap = new int[4][];
+		final int[][][] diagPaletteMap = new int[2][2][];
+		final boolean[] adjUsable = new boolean[4];
+		final boolean[][] diagUsable = new boolean[2][2];
+	}
+
+	private static final ThreadLocal<BuilderScratch> SCRATCH = ThreadLocal.withInitial(BuilderScratch::new);
+	private static final long INPUT_BLOCK_MIN_SPLIT_WORDS = 4096L;
+
+	private static final class WordSink
+	{
+		final long pointer;
+		WordSink(long pointer) { this.pointer = pointer; }
+		void put(int index, int value) { MemoryUtil.memPutInt(this.pointer + (long) index * 4L, value); }
+	}
+
+	public static void initInputArena(long mappedPointer, int capacityBytes)
+	{
+		synchronized (INPUT_LOCK)
+		{
+			inputArenaPointer = mappedPointer;
+			inputArenaCapacityWords = capacityBytes / 4;
+			inputArenaBumpWord = 0;
+			inputFreeBlocks.clear();
+			inputRetiredBlocks.clear();
+		}
+	}
+
+	public static void releaseInputArena()
+	{
+		synchronized (INPUT_LOCK)
+		{
+			inputArenaPointer = 0L;
+			inputArenaCapacityWords = 0;
+			inputArenaBumpWord = 0;
+			inputFreeBlocks.clear();
+			inputRetiredBlocks.clear();
+		}
+	}
+
+	private static InputBlock allocateInputBlock(int words)
+	{
+		synchronized (INPUT_LOCK)
+		{
+			if (inputArenaPointer == 0L || words <= 0 || words > inputArenaCapacityWords)
+			{
+				return null;
+			}
+			for (int i = 0; i < inputFreeBlocks.size(); i++)
+			{
+				InputBlock free = inputFreeBlocks.get(i);
+				if (free.words < words)
+				{
+					continue;
+				}
+				inputFreeBlocks.remove(i);
+				if (free.words - words >= INPUT_BLOCK_MIN_SPLIT_WORDS)
+				{
+					inputFreeBlocks.add(new InputBlock(free.startWord + words, free.words - words));
+				}
+				return new InputBlock(free.startWord, words);
+			}
+			if (inputArenaBumpWord + words <= inputArenaCapacityWords)
+			{
+				int start = inputArenaBumpWord;
+				inputArenaBumpWord += words;
+				return new InputBlock(start, words);
+			}
+			return null;
+		}
+	}
+
+	/** Returns a block to the free list; if freeAtFrame > 0 the block is pinned until the GPU is done. */
+	public static void releaseInputBlock(InputBlock block, long freeAtFrame)
+	{
+		if (block == null)
+		{
+			return;
+		}
+		synchronized (INPUT_LOCK)
+		{
+			if (block.released)
+			{
+				return;
+			}
+			block.released = true;
+			if (freeAtFrame <= 0L)
+			{
+				inputFreeBlocks.add(block);
+			}
+			else
+			{
+				block.freeAtFrame = freeAtFrame;
+				inputRetiredBlocks.add(block);
+			}
+		}
+	}
+
+	public static void reclaimInputBlocks(long frame)
+	{
+		synchronized (INPUT_LOCK)
+		{
+			boolean changed = false;
+			for (int i = inputRetiredBlocks.size() - 1; i >= 0; i--)
+			{
+				InputBlock block = inputRetiredBlocks.get(i);
+				if (block.freeAtFrame <= frame)
+				{
+					inputRetiredBlocks.remove(i);
+					inputFreeBlocks.add(block);
+					changed = true;
+				}
+			}
+			if (changed && inputFreeBlocks.size() > 1)
+			{
+				inputFreeBlocks.sort((a, b) -> Integer.compare(a.startWord, b.startWord));
+				for (int i = inputFreeBlocks.size() - 1; i > 0; i--)
+				{
+					InputBlock left = inputFreeBlocks.get(i - 1);
+					InputBlock right = inputFreeBlocks.get(i);
+					if (left.startWord + left.words == right.startWord)
+					{
+						inputFreeBlocks.set(i - 1, new InputBlock(left.startWord, left.words + right.words));
+						inputFreeBlocks.remove(i);
+					}
+				}
+			}
+		}
+	}
 
 	private RawVkGpuMesher() { }
 
@@ -100,15 +275,20 @@ public final class RawVkGpuMesher
 	{
 		public final long pos;
 		public final long sequence;
-		public final int[] words;
+		public final InputBlock input;
+		public final int inputBaseWord;
+		public final int inputWords;
 		public final int verticalSlices;
 		public final boolean hasNoSsao;
 
-		GpuMeshJob(long pos, long sequence, int[] words, int verticalSlices, boolean hasNoSsao)
+		GpuMeshJob(long pos, long sequence, InputBlock input, int inputBaseWord, int inputWords,
+				int verticalSlices, boolean hasNoSsao)
 		{
 			this.pos = pos;
 			this.sequence = sequence;
-			this.words = words;
+			this.input = input;
+			this.inputBaseWord = inputBaseWord;
+			this.inputWords = inputWords;
 			this.verticalSlices = verticalSlices;
 			this.hasNoSsao = hasNoSsao;
 		}
@@ -139,14 +319,21 @@ public final class RawVkGpuMesher
 		return !PENDING.isEmpty() || !CLOSED.isEmpty();
 	}
 
-	private static int[] paletteMap(ColumnRenderSource src, int dataDetail, ArrayList<BlockRenderSet> sets, IdentityHashMap<BlockRenderSet, Integer> setIndexBySet)
+	private static int[] paletteMap(ColumnRenderSource src, int dataDetail, BuilderScratch scratch, int slot)
 	{
 		if (src == null || src.getDataDetailLevel() != dataDetail || !src.hasSetIds())
 		{
 			return null;
 		}
 		int paletteSize = src.getPaletteSize();
-		int[] map = new int[paletteSize];
+		int[] map = scratch.paletteMaps[slot];
+		if (map == null || map.length < paletteSize)
+		{
+			map = new int[Math.max(paletteSize, 16)];
+			scratch.paletteMaps[slot] = map;
+		}
+		ArrayList<BlockRenderSet> sets = scratch.sets;
+		IdentityHashMap<BlockRenderSet, Integer> setIndexBySet = scratch.setIndexBySet;
 		for (int i = 0; i < paletteSize; i++)
 		{
 			BlockRenderSet set = BlockRenderRegistry.INSTANCE.getRenderSet(src.getPaletteSetId(i));
@@ -180,6 +367,7 @@ public final class RawVkGpuMesher
 		{
 			return false;
 		}
+		InputBlock allocatedBlock = null;
 		try
 		{
 			if (renderDefinition.getTerrainVertexFormat() != EDhApiTerrainVertexFormat.INDEXED_POS_TEXTURE_SIZE_COLORS_OFFSET_BLOCK_MATERIAL_META)
@@ -209,22 +397,29 @@ public final class RawVkGpuMesher
 					: Integer.MIN_VALUE;
 			int grassMode = Config.Client.Advanced.Graphics.Quality.grassSideRendering.get().ordinal();
 
-			ArrayList<BlockRenderSet> sets = new ArrayList<>();
-			IdentityHashMap<BlockRenderSet, Integer> setIndexBySet = new IdentityHashMap<>();
-			int[] ownPaletteMap = paletteMap(source, dataDetail, sets, setIndexBySet);
-			int[][] adjPaletteMap = new int[4][];
-			boolean[] adjUsable = new boolean[4];
+			BuilderScratch scratch = SCRATCH.get();
+			ArrayList<BlockRenderSet> sets = scratch.sets;
+			IdentityHashMap<BlockRenderSet, Integer> setIndexBySet = scratch.setIndexBySet;
+			sets.clear();
+			setIndexBySet.clear();
+			int[][] adjPaletteMap = scratch.adjPaletteMap;
+			int[][][] diagPaletteMap = scratch.diagPaletteMap;
+			boolean[] adjUsable = scratch.adjUsable;
+			boolean[][] diagUsable = scratch.diagUsable;
+			Arrays.fill(adjUsable, false);
+			for (boolean[] row : diagUsable) { Arrays.fill(row, false); }
+			Arrays.fill(adjPaletteMap, null);
+			for (int[][] row : diagPaletteMap) { Arrays.fill(row, null); }
+			int[] ownPaletteMap = paletteMap(source, dataDetail, scratch, 0);
 			for (int ci = 0; ci < 4; ci++)
 			{
 				ColumnRenderSource adj = adjRegions != null && ci < adjRegions.length ? adjRegions[ci] : null;
 				if (adj != null && adj.getDataDetailLevel() == dataDetail && adj.maxVerticalSliceCount == verticalSlices)
 				{
 					adjUsable[ci] = true;
-					adjPaletteMap[ci] = paletteMap(adj, dataDetail, sets, setIndexBySet);
+					adjPaletteMap[ci] = paletteMap(adj, dataDetail, scratch, 1 + ci);
 				}
 			}
-			int[][][] diagPaletteMap = new int[2][2][];
-			boolean[][] diagUsable = new boolean[2][2];
 			for (int wx = 0; wx < 2; wx++)
 			{
 				for (int nz = 0; nz < 2; nz++)
@@ -234,7 +429,7 @@ public final class RawVkGpuMesher
 					if (diag != null && diag.getDataDetailLevel() == dataDetail && diag.maxVerticalSliceCount == verticalSlices)
 					{
 						diagUsable[wx][nz] = true;
-						diagPaletteMap[wx][nz] = paletteMap(diag, dataDetail, sets, setIndexBySet);
+						diagPaletteMap[wx][nz] = paletteMap(diag, dataDetail, scratch, 5 + wx * 2 + nz);
 					}
 				}
 			}
@@ -274,38 +469,49 @@ public final class RawVkGpuMesher
 			int colOffset = modelOffset + modelCount * MODEL_WORDS;
 			int pointOffset = colOffset + GRID * GRID * COL_WORDS;
 			int totalWords = pointOffset + GRID * GRID * verticalSlices * POINT_WORDS;
-			int[] words = new int[totalWords];
+			allocatedBlock = allocateInputBlock(totalWords);
+			if (allocatedBlock == null)
+			{
+				long n = INPUT_FULL_COUNT.incrementAndGet();
+				if (n <= 3)
+				{
+					LOGGER.warn("[rawvk] GPU mesh input arena full, falling back to CPU meshing (job words=" + totalWords + ")");
+				}
+				return false;
+			}
+			MemoryUtil.memSet(inputArenaPointer + (long) allocatedBlock.startWord * 4L, 0, (long) totalWords * 4L);
+			WordSink words = new WordSink(inputArenaPointer + (long) allocatedBlock.startWord * 4L);
 
 			// header
-			words[H_MIN_X] = DhSectionPos.getMinCornerBlockX(source.pos);
-			words[H_MIN_Z] = DhSectionPos.getMinCornerBlockZ(source.pos);
-			words[H_WORLD_MIN_Y] = level.getMinHeight();
-			words[H_DATA_DETAIL] = dataDetail;
-			words[H_BLOCK_WIDTH] = blockWidth;
-			words[H_SECTION_WIDTH] = sectionWidth;
-			words[H_VERTICAL_SLICES] = verticalSlices;
-			words[H_FLAGS] = (doTransparency ? F_DO_TRANSPARENCY : 0)
+			words.put(H_MIN_X, DhSectionPos.getMinCornerBlockX(source.pos));
+			words.put(H_MIN_Z, DhSectionPos.getMinCornerBlockZ(source.pos));
+			words.put(H_WORLD_MIN_Y, level.getMinHeight());
+			words.put(H_DATA_DETAIL, dataDetail);
+			words.put(H_BLOCK_WIDTH, blockWidth);
+			words.put(H_SECTION_WIDTH, sectionWidth);
+			words.put(H_VERTICAL_SLICES, verticalSlices);
+			words.put(H_FLAGS, (doTransparency ? F_DO_TRANSPARENCY : 0)
 					| F_LOWER_FLUID
 					| (drawModels ? F_DRAW_MODELS : 0)
 					| (usesTextures ? F_USES_TEXTURES : 0)
 					| (caveCulling ? F_CAVE_CULLING : 0)
-					| ((grassMode & 7) << F_GRASS_MODE_SHIFT);
-			words[H_CAVE_CULL_MAX_Y] = caveCullingMaxY;
-			words[H_SATURATION] = Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get());
-			words[H_BRIGHTNESS] = Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get());
-			words[H_DIRT_COLOR] = level.getDirtBlockColor();
-			words[H_WATER_SET] = waterSetIndex;
-			words[H_WATER_BLOCK_ID] = waterBlockId;
+					| ((grassMode & 7) << F_GRASS_MODE_SHIFT));
+			words.put(H_CAVE_CULL_MAX_Y, caveCullingMaxY);
+			words.put(H_SATURATION, Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get()));
+			words.put(H_BRIGHTNESS, Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get()));
+			words.put(H_DIRT_COLOR, level.getDirtBlockColor());
+			words.put(H_WATER_SET, waterSetIndex);
+			words.put(H_WATER_BLOCK_ID, waterBlockId);
 			for (EDhDirection dir : EDhDirection.ALL)
 			{
-				words[H_SHADE0 + dir.faceIndex] = Float.floatToRawIntBits(level.getShade(dir));
+				words.put(H_SHADE0 + dir.faceIndex, Float.floatToRawIntBits(level.getShade(dir)));
 			}
-			words[H_SET_COUNT] = sets.size();
-			words[H_MODEL_COUNT] = modelCount;
-			words[H_SET_OFFSET] = setOffset;
-			words[H_MODEL_OFFSET] = modelOffset;
-			words[H_COL_OFFSET] = colOffset;
-			words[H_POINT_OFFSET] = pointOffset;
+			words.put(H_SET_COUNT, sets.size());
+			words.put(H_MODEL_COUNT, modelCount);
+			words.put(H_SET_OFFSET, setOffset);
+			words.put(H_MODEL_OFFSET, modelOffset);
+			words.put(H_COL_OFFSET, colOffset);
+			words.put(H_POINT_OFFSET, pointOffset);
 
 			// set + model tables
 			int modelCursor = 0;
@@ -321,20 +527,20 @@ public final class RawVkGpuMesher
 				}
 				int tileCount = Math.min(set.faceTileIds.length, 10);
 				flags |= (tileCount & 0x1F) << 9;
-				words[off] = flags;
-				words[off + 1] = modelCursor;
-				words[off + 2] = set.modelQuads.length;
-				words[off + 3] = Float.floatToRawIntBits(blockState.getMaxHorizontalModelOffset());
-				words[off + 4] = Float.floatToRawIntBits(blockState.getMaxVerticalModelOffset());
+				words.put(off, flags);
+				words.put(off + 1, modelCursor);
+				words.put(off + 2, set.modelQuads.length);
+				words.put(off + 3, Float.floatToRawIntBits(blockState.getMaxHorizontalModelOffset()));
+				words.put(off + 4, Float.floatToRawIntBits(blockState.getMaxVerticalModelOffset()));
 				for (int f = 0; f < 6; f++)
 				{
-					words[off + 5 + f] = set.faceColors[f];
+					words.put(off + 5 + f, set.faceColors[f]);
 				}
 				for (int t = 0; t < 10; t += 2)
 				{
 					int t0 = t < tileCount ? set.faceTileIds[t] & 0xFFFF : 0;
 					int t1 = (t + 1) < tileCount ? set.faceTileIds[t + 1] & 0xFFFF : 0;
-					words[off + 11 + t / 2] = t0 | (t1 << 16);
+					words.put(off + 11 + t / 2, t0 | (t1 << 16));
 				}
 				for (EDhDirection sideDir : EDhDirection.ALL)
 				{
@@ -346,7 +552,7 @@ public final class RawVkGpuMesher
 						DhBlockModelQuad piece = shape.uncoveredFacePiece;
 						code = (piece == null) ? 0 : DhModelQuadTable.INSTANCE.getOrAddIndex(piece) + 1;
 					}
-					words[off + 16 + side] = code;
+					words.put(off + 16 + side, code);
 				}
 				for (int q = 0; q < set.modelQuads.length; q++)
 				{
@@ -357,24 +563,24 @@ public final class RawVkGpuMesher
 						int px = quad.cornerPositions[c * 3];
 						int py = quad.cornerPositions[c * 3 + 1];
 						int pz = quad.cornerPositions[c * 3 + 2];
-						words[mo + c] = (px & 0x1FF) | ((py & 0x1FF) << 9) | ((pz & 0x1FF) << 18);
+						words.put(mo + c, (px & 0x1FF) | ((py & 0x1FF) << 9) | ((pz & 0x1FF) << 18));
 					}
 					int u0 = quad.cornerUvBytes[0] & 0xFF, v0 = quad.cornerUvBytes[1] & 0xFF;
 					int u1 = quad.cornerUvBytes[2] & 0xFF, v1 = quad.cornerUvBytes[3] & 0xFF;
 					int u2 = quad.cornerUvBytes[4] & 0xFF, v2 = quad.cornerUvBytes[5] & 0xFF;
 					int u3 = quad.cornerUvBytes[6] & 0xFF, v3 = quad.cornerUvBytes[7] & 0xFF;
-					words[mo + 4] = u0 | (v0 << 8) | (u1 << 16) | (v1 << 24);
-					words[mo + 5] = u2 | (v2 << 8) | (u3 << 16) | (v3 << 24);
+					words.put(mo + 4, u0 | (v0 << 8) | (u1 << 16) | (v1 << 24));
+					words.put(mo + 5, u2 | (v2 << 8) | (u3 << 16) | (v3 << 24));
 					int qflags = (quad.cullDirection == null ? 7 : quad.cullDirection.faceIndex)
 							| (quad.shadeDirection.faceIndex << 3)
 							| (quad.ambientOcclusion ? 1 << 6 : 0)
 							| (quad.tinted ? 1 << 7 : 0)
 							| (quad.texture.hasClearPixels() ? 1 << 8 : 0);
-					words[mo + 6] = qflags;
+					words.put(mo + 6, qflags);
 					int tileId = usesTextures ? (set.modelQuadTileIds[q] & 0xFFFF) : 0;
-					words[mo + 7] = (quad.packedNormal & 0xFFFF) | (tileId << 16);
-					words[mo + 8] = set.modelQuadColors[q];
-					words[mo + 9] = DhModelQuadTable.INSTANCE.getOrAddIndex(quad);
+					words.put(mo + 7, (quad.packedNormal & 0xFFFF) | (tileId << 16));
+					words.put(mo + 8, set.modelQuadColors[q]);
+					words.put(mo + 9, DhModelQuadTable.INSTANCE.getOrAddIndex(quad));
 				}
 				modelCursor += set.modelQuads.length;
 			}
@@ -425,30 +631,31 @@ public final class RawVkGpuMesher
 					int co = colOffset + colIdx * COL_WORDS;
 					int voidIdx = ((sx - src.minX) * (src.maxZ - src.minZ)) + (sz - src.minZ);
 					long voidData = src.voidRenderDataContainer.getLong(voidIdx);
-					words[co] = (int) voidData;
-					words[co + 1] = (int) (voidData >>> 32);
+					words.put(co, (int) voidData);
+					words.put(co + 1, (int) (voidData >>> 32));
 					boolean modelsEnabled = drawModels && src.columnDrawsModels(sx, sz);
-					words[co + 2] = 1 | (modelsEnabled ? 2 : 0);
+					words.put(co + 2, 1 | (modelsEnabled ? 2 : 0));
 					int po = pointOffset + colIdx * verticalSlices * POINT_WORDS;
 					for (int i = 0; i < verticalSlices; i++)
 					{
 						int p = po + i * POINT_WORDS;
 						long data = src.getDataPoint(sx, sz, i);
-						words[p] = (int) data;
-						words[p + 1] = (int) (data >>> 32);
+						words.put(p, (int) data);
+						words.put(p + 1, (int) (data >>> 32));
 						int pal = src.getDataPointPaletteIndex(sx, sz, i);
-						words[p + 2] = src.getPaletteBlockId(pal);
+						words.put(p + 2, src.getPaletteBlockId(pal));
 						int setIdx = (palette != null && pal >= 0 && pal < palette.length) ? palette[pal] : 0xFFFF;
 						int fluid = src.getDataPointFluidAmount(sx, sz, i);
 						boolean waterlogged = src.isDataPointWaterlogged(sx, sz, i);
-						words[p + 3] = (setIdx & 0xFFFF) | ((fluid & 0xF) << 16) | (waterlogged ? 1 << 20 : 0);
+						words.put(p + 3, (setIdx & 0xFFFF) | ((fluid & 0xF) << 16) | (waterlogged ? 1 << 20 : 0));
 					}
 				}
 			}
 
 			long seq = SEQUENCE.incrementAndGet();
 			boolean hasNoSsao = drawModels && dataDetail == 0;
-			GpuMeshJob job = new GpuMeshJob(source.pos, seq, words, verticalSlices, hasNoSsao);
+			GpuMeshJob job = new GpuMeshJob(source.pos, seq, allocatedBlock, allocatedBlock.startWord,
+					totalWords, verticalSlices, hasNoSsao);
 			LATEST.put(source.pos, job);
 			PENDING.add(job);
 			long n = HANDLED_COUNT.incrementAndGet();
@@ -457,10 +664,15 @@ public final class RawVkGpuMesher
 				LOGGER.info("[rawvk] GPU mesh jobs enabled (first job: pos=" + DhSectionPos.toString(source.pos)
 						+ ", sets=" + sets.size() + ", modelQuads=" + modelCount + ", slices=" + verticalSlices + ", words=" + totalWords + ")");
 			}
+			allocatedBlock = null;
 			return true;
 		}
 		catch (Throwable t)
 		{
+			if (allocatedBlock != null)
+			{
+				releaseInputBlock(allocatedBlock, 0L);
+			}
 			long n = FAILED_COUNT.incrementAndGet();
 			if (n <= 3)
 			{
