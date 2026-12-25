@@ -1,0 +1,3 @@
+# Pre-existing Distant Horizons / Blaze validation warnings, not rawvk-owned.
+VUID-VkBufferCopy-size-01988
+VUID-vkDestroyDevice-device-05137

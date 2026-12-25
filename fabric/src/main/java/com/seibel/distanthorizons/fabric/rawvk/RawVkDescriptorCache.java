@@ -21,7 +21,7 @@ final class RawVkDescriptorCache
 {
 	/** Frames to wait before a retired descriptor slot may be recycled (in-flight frames <= 2). */
 	static final long RETIRE_FRAMES = 5L;
-	private static final long RECORD_TEXTURE_IDLE_FRAMES = 600L;
+	private static final long RECORD_TEXTURE_IDLE_FRAMES = 120L;
 
 	private RawVkDescriptorCache() { }
 

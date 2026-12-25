@@ -169,11 +169,14 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 // Stage 4b GPU mesh wrapper: bit 31 = arena record, x low bits = slot id,
                 // y = record base index in the arena, quad count comes from the GPU mesh counter.
                 // The shared DH index buffer covers at most 32768 quads per draw, so split larger
-                // sections into multiple draws with consecutive arena record ranges.
+                // sections into multiple draws with consecutive arena record ranges. Records
+                // beyond the compact primary cap live in the per-pass overflow arena and are
+                // emitted as extra draws after the primary range (bit30 selector).
                 int slot = int(wrapperSelector & 0x7FFFFFFFu);
-                uint count = (*meshCounts)[uint(slot) * 4u + uint(passIndex)];
+                uint count = (*meshCounts)[uint(slot) * 8u + uint(passIndex)];
                 if (count == 0u) { continue; }
-                uint cap = (passIndex == 0) ? 65536u : ((passIndex == 1) ? 16384u : 8192u);
+                uint cap = (passIndex == 0) ? uint(OPAQUE_CAP)
+                        : ((passIndex == 1) ? uint(NOSSAO_CAP) : uint(TRANSPARENT_CAP));
                 int remaining = int(min(count, cap));
                 int recordBase = wrapperInfo.indexCountPad.y;
                 int chunkOffset = 0;
@@ -189,6 +192,32 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                     emitted++;
                     remaining -= chunkQuads;
                     chunkOffset += chunkQuads;
+                }
+                int overflowRemaining = int(count) - int(min(count, cap));
+                if (overflowRemaining > 0 && emitted < GPU_MAX_ITEMS_PER_PASS)
+                {
+                    uint overflowBase = (*meshCounts)[uint(slot) * 8u + 3u + uint(passIndex)];
+                    if (overflowBase != 0xFFFFFFFFu)
+                    {
+                        int overflowOffset = 0;
+                        while (overflowRemaining > 0 && emitted < GPU_MAX_ITEMS_PER_PASS)
+                        {
+                            int chunkQuads = min(overflowRemaining, 32768);
+                            uint selector = SELECTOR_OVERFLOW
+                                    | (uint(passIndex) << SELECTOR_OVERFLOW_PASS_SHIFT)
+                                    | (overflowBase + uint(overflowOffset));
+                            DrawItem item;
+                            item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
+                                    int(selector));
+                            item.minIndexCount = int4(node.minCorner.x, select.player.z, node.minCorner.y, chunkQuads * 6);
+                            item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, select.player.w,
+                                    node.minCorner.y + node.centerDetail.z, 0);
+                            (*items)[passBase + emitted] = item;
+                            emitted++;
+                            overflowRemaining -= chunkQuads;
+                            overflowOffset += chunkQuads;
+                        }
+                    }
                 }
             }
             else

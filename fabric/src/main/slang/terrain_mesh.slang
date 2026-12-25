@@ -7,9 +7,14 @@ struct MeshParams
 {
     uint baseWord;  // word offset of this job's header in the mesh input buffer
     uint slot;      // record arena slot id
-    uint pad0;
-    uint pad1;
-    uint2 recordArena;
+    uint overflowCap0;
+    uint overflowCap1;
+    uint overflowCap2;
+    uint pad;
+    uint2 arenaSlabs;
+    uint2 overflowArena0;
+    uint2 overflowArena1;
+    uint2 overflowArena2;
     uint2 meshCounts;
     uint2 meshInput;
 };
@@ -18,13 +23,19 @@ struct MeshParams
 static const int PASS_OPAQUE = 0;
 static const int PASS_NOSSAO = 1;
 static const int PASS_TRANSPARENT = 2;
-static const int CAP_OPAQUE = 65536;
-static const int CAP_NOSSAO = 16384;
-static const int CAP_TRANSPARENT = 8192;
+static const int CAP_OPAQUE = 8192;
+static const int CAP_NOSSAO = 2048;
+static const int CAP_TRANSPARENT = 1024;
 static const int OFF_OPAQUE = 0;
-static const int OFF_NOSSAO = 65536;
-static const int OFF_TRANSPARENT = 81920;
-static const int SLOT_RECORDS = 90112;
+static const int OFF_NOSSAO = 8192;
+static const int OFF_TRANSPARENT = 10240;
+static const int SLOT_RECORDS = 11264;
+static const int SLAB_SLOTS = 64;
+static const int SLAB_RECORDS = 720896;
+static const int SLOT_COUNTER_WORDS = 8;
+static const uint CONTROL_BASE_WORD = 16384u;
+static const uint OVERFLOW_CURSOR_WORD = 16384u;
+static const uint OVERFLOW_LOST_WORD = 16387u;
 static const int GRID = 66;
 static const int SET_WORDS = 24;
 static const int MODEL_WORDS = 12;
@@ -269,18 +280,48 @@ int packLight(int sky, int block) { return (sky & 15) | ((block & 15) << 4); }
 // ---------------- record emission ----------------
 void emitRecord(int pass, uint4 firstWords, uint4 lastWords)
 {
-    uint idx = 0;
     DescriptorHandle<RWStructuredBuffer<uint>> counts = (DescriptorHandle<RWStructuredBuffer<uint>>)mp.meshCounts;
-    InterlockedAdd((*counts)[mp.slot * 4u + uint(pass)], 1u, idx);
+    uint slotBase = mp.slot * uint(SLOT_COUNTER_WORDS);
+    uint idx = 0;
+    InterlockedAdd((*counts)[slotBase + uint(pass)], 1u, idx);
     int cap; int off;
     if (pass == PASS_OPAQUE) { cap = CAP_OPAQUE; off = OFF_OPAQUE; }
     else if (pass == PASS_NOSSAO) { cap = CAP_NOSSAO; off = OFF_NOSSAO; }
     else { cap = CAP_TRANSPARENT; off = OFF_TRANSPARENT; }
-    if (idx >= uint(cap)) { return; }
-    uint rec = mp.slot * uint(SLOT_RECORDS) + uint(off) + idx;
-    DescriptorHandle<RWStructuredBuffer<uint4>> arena = (DescriptorHandle<RWStructuredBuffer<uint4>>)mp.recordArena;
-    (*arena)[rec * 2u] = firstWords;
-    (*arena)[rec * 2u + 1u] = lastWords;
+    if (idx < uint(cap))
+    {
+        uint rec = mp.slot * uint(SLOT_RECORDS) + uint(off) + idx;
+        uint slab = rec / uint(SLAB_RECORDS);
+        uint inSlab = rec % uint(SLAB_RECORDS);
+        DescriptorHandle<StructuredBuffer<uint>> slabTable =
+            (DescriptorHandle<StructuredBuffer<uint>>)mp.arenaSlabs;
+        uint slabHandle = (*slabTable)[slab];
+        DescriptorHandle<RWStructuredBuffer<uint4>> arena =
+            (DescriptorHandle<RWStructuredBuffer<uint4>>)uint2(slabHandle, 0u);
+        (*arena)[inSlab * 2u] = firstWords;
+        (*arena)[inSlab * 2u + 1u] = lastWords;
+        return;
+    }
+
+    // Records beyond the compact primary slot cap go to the shared per-pass overflow arena.
+    // Mesh dispatches are serialized with barriers, so one job's per-pass overflow indices
+    // are contiguous: atomicMin gives the slice base, the count gives the length.
+    uint ovIdx = 0u;
+    InterlockedAdd((*counts)[OVERFLOW_CURSOR_WORD + uint(pass)], 1u, ovIdx);
+    uint ovCap = (pass == PASS_OPAQUE) ? mp.overflowCap0
+            : ((pass == PASS_NOSSAO) ? mp.overflowCap1 : mp.overflowCap2);
+    if (ovIdx >= ovCap)
+    {
+        InterlockedAdd((*counts)[OVERFLOW_LOST_WORD], 1u);
+        return;
+    }
+    InterlockedMin((*counts)[slotBase + 3u + uint(pass)], ovIdx);
+    uint2 ovHandle = (pass == PASS_OPAQUE) ? mp.overflowArena0
+            : ((pass == PASS_NOSSAO) ? mp.overflowArena1 : mp.overflowArena2);
+    DescriptorHandle<RWStructuredBuffer<uint4>> ovArena =
+        (DescriptorHandle<RWStructuredBuffer<uint4>>)ovHandle;
+    (*ovArena)[ovIdx * 2u] = firstWords;
+    (*ovArena)[ovIdx * 2u + 1u] = lastWords;
 }
 int getCornerDrop(int topDrops, bool isMaxX, bool isMaxZ)
 {

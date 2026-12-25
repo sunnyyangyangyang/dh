@@ -134,7 +134,8 @@ public final class DescriptorHeap
 		long totalSize = contentBytes + minReserved;
 		if (samplerHeap ? totalSize > heapProperties.maxSamplerHeapSize : totalSize > heapProperties.maxResourceHeapSize)
 		{
-			throw new IllegalStateException("descriptor heap too large: " + totalSize + " bytes");
+			throw new IllegalStateException("descriptor heap too large: " + totalSize + " bytes (device max "
+					+ (samplerHeap ? heapProperties.maxSamplerHeapSize : heapProperties.maxResourceHeapSize) + ")");
 		}
 		this.size = totalSize;
 

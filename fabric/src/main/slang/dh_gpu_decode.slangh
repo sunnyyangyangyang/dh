@@ -14,7 +14,10 @@ struct TerrainRoot
     uint2 atlasSampler;
     uint2 modelTable;
     uint2 items;
-    uint2 recordArena;
+    uint2 arenaSlabs;
+    uint2 overflowArena0;
+    uint2 overflowArena1;
+    uint2 overflowArena2;
 };
 [[vk::push_constant]] TerrainRoot root;
 
@@ -80,12 +83,32 @@ void dh_readRecord(int recordSlot, int recordIndex, out uint4 firstWords, out ui
 void dh_readRecordSelect(int recordSlot, int recordIndex, out uint4 firstWords, out uint4 lastWords)
 {
     uint selector = uint(recordSlot);
-    if ((selector & 0x80000000u) != 0u)
+    if ((selector & (SELECTOR_MAIN | SELECTOR_OVERFLOW)) != 0u)
     {
-        DescriptorHandle<StructuredBuffer<uint4>> arena = (DescriptorHandle<StructuredBuffer<uint4>>)root.recordArena;
-        int rec = int(selector & 0x7FFFFFFFu) + recordIndex;
-        firstWords = (*arena)[rec * 2];
-        lastWords = (*arena)[rec * 2 + 1];
+        if ((selector & SELECTOR_MAIN) != 0u)
+        {
+            uint rec = (selector & 0x7FFFFFFFu) + uint(recordIndex);
+            uint slab = rec / uint(SLAB_RECORDS);
+            uint inSlab = rec % uint(SLAB_RECORDS);
+            DescriptorHandle<StructuredBuffer<uint>> slabTable =
+                (DescriptorHandle<StructuredBuffer<uint>>)root.arenaSlabs;
+            uint slabHandle = (*slabTable)[slab];
+            DescriptorHandle<StructuredBuffer<uint4>> arena =
+                (DescriptorHandle<StructuredBuffer<uint4>>)uint2(slabHandle, 0u);
+            firstWords = (*arena)[inSlab * 2u];
+            lastWords = (*arena)[inSlab * 2u + 1u];
+        }
+        else
+        {
+            uint pass = (selector >> SELECTOR_OVERFLOW_PASS_SHIFT) & 3u;
+            uint rec = (selector & 0x0FFFFFFFu) + uint(recordIndex);
+            uint2 arenaHandle = (pass == 0u) ? root.overflowArena0
+                : ((pass == 1u) ? root.overflowArena1 : root.overflowArena2);
+            DescriptorHandle<StructuredBuffer<uint4>> arena =
+                (DescriptorHandle<StructuredBuffer<uint4>>)arenaHandle;
+            firstWords = (*arena)[rec * 2u];
+            lastWords = (*arena)[rec * 2u + 1u];
+        }
     }
     else
     {
