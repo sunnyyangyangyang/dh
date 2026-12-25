@@ -7,14 +7,9 @@ struct MeshParams
 {
     uint baseWord;  // word offset of this job's header in the mesh input buffer
     uint slot;      // record arena slot id
-    uint overflowCap0;
-    uint overflowCap1;
-    uint overflowCap2;
-    uint pad;
+    uint pad0;
+    uint pad1;
     uint2 arenaSlabs;
-    uint2 overflowArena0;
-    uint2 overflowArena1;
-    uint2 overflowArena2;
     uint2 meshCounts;
     uint2 meshInput;
 };
@@ -23,21 +18,22 @@ struct MeshParams
 static const int PASS_OPAQUE = 0;
 static const int PASS_NOSSAO = 1;
 static const int PASS_TRANSPARENT = 2;
-static const int CAP_OPAQUE = 8192;
-static const int CAP_NOSSAO = 2048;
-static const int CAP_TRANSPARENT = 1024;
-static const int OFF_OPAQUE = 0;
-static const int OFF_NOSSAO = 8192;
-static const int OFF_TRANSPARENT = 10240;
-static const int SLOT_RECORDS = 11264;
-static const int SLAB_SLOTS = 64;
+static const int PAGE_RECORDS = 2048;
+static const int PAGE_SHIFT = 11;
+static const int OPAQUE_PAGES = 28;
+static const int NOSSAO_PAGES = 10;
+static const int TRANSPARENT_PAGES = 4;
+static const int SLOT_PAGES = 42;
+static const int CAP_OPAQUE = 57344;
+static const int CAP_NOSSAO = 20480;
+static const int CAP_TRANSPARENT = 8192;
 static const int SLAB_RECORDS = 720896;
 static const int SLOT_COUNTER_WORDS = 16;
 static const int SLOT_MIN_Y_WORD = 6;
 static const int SLOT_MAX_Y_WORD = 9;
 static const uint CONTROL_BASE_WORD = 32768u;
-static const uint OVERFLOW_CURSOR_WORD = 32768u;
-static const uint OVERFLOW_LOST_WORD = 32771u;
+static const uint LOST_WORD = 32768u;
+static const uint PAGE_TABLE_BASE_WORD = 32776u;
 static const int GRID = 66;
 static const int SET_WORDS = 24;
 static const int MODEL_WORDS = 12;
@@ -292,44 +288,35 @@ void emitRecord(int pass, uint4 firstWords, uint4 lastWords)
     uint slotBase = mp.slot * uint(SLOT_COUNTER_WORDS);
     uint idx = 0;
     InterlockedAdd((*counts)[slotBase + uint(pass)], 1u, idx);
-    int cap; int off;
-    if (pass == PASS_OPAQUE) { cap = CAP_OPAQUE; off = OFF_OPAQUE; }
-    else if (pass == PASS_NOSSAO) { cap = CAP_NOSSAO; off = OFF_NOSSAO; }
-    else { cap = CAP_TRANSPARENT; off = OFF_TRANSPARENT; }
-    if (idx < uint(cap))
+    int cap; int pageOffset;
+    if (pass == PASS_OPAQUE) { cap = CAP_OPAQUE; pageOffset = 0; }
+    else if (pass == PASS_NOSSAO) { cap = CAP_NOSSAO; pageOffset = OPAQUE_PAGES; }
+    else { cap = CAP_TRANSPARENT; pageOffset = OPAQUE_PAGES + NOSSAO_PAGES; }
+    if (idx >= uint(cap))
     {
-        uint rec = mp.slot * uint(SLOT_RECORDS) + uint(off) + idx;
-        uint slab = rec / uint(SLAB_RECORDS);
-        uint inSlab = rec % uint(SLAB_RECORDS);
-        DescriptorHandle<StructuredBuffer<uint>> slabTable =
-            (DescriptorHandle<StructuredBuffer<uint>>)mp.arenaSlabs;
-        uint slabHandle = (*slabTable)[slab];
-        DescriptorHandle<RWStructuredBuffer<uint4>> arena =
-            (DescriptorHandle<RWStructuredBuffer<uint4>>)uint2(slabHandle, 0u);
-        (*arena)[inSlab * 2u] = firstWords;
-        (*arena)[inSlab * 2u + 1u] = lastWords;
+        InterlockedAdd((*counts)[LOST_WORD], 1u);
         return;
     }
-
-    // Records beyond the compact primary slot cap go to the shared per-pass overflow arena.
-    // Mesh dispatches are serialized with barriers, so one job's per-pass overflow indices
-    // are contiguous: atomicMin gives the slice base, the count gives the length.
-    uint ovIdx = 0u;
-    InterlockedAdd((*counts)[OVERFLOW_CURSOR_WORD + uint(pass)], 1u, ovIdx);
-    uint ovCap = (pass == PASS_OPAQUE) ? mp.overflowCap0
-            : ((pass == PASS_NOSSAO) ? mp.overflowCap1 : mp.overflowCap2);
-    if (ovIdx >= ovCap)
+    // Pages are assigned by the CPU in the page table (host-visible counts buffer):
+    // slot -> pass -> page ordinal. Each page holds PAGE_RECORDS contiguous records.
+    uint pageOrd = idx >> uint(PAGE_SHIFT);
+    uint pageWord = PAGE_TABLE_BASE_WORD + mp.slot * uint(SLOT_PAGES) + uint(pageOffset) + pageOrd;
+    uint pageId = (*counts)[pageWord];
+    if (pageId == 0xFFFFFFFFu)
     {
-        InterlockedAdd((*counts)[OVERFLOW_LOST_WORD], 1u);
+        InterlockedAdd((*counts)[LOST_WORD], 1u);
         return;
     }
-    InterlockedMin((*counts)[slotBase + 3u + uint(pass)], ovIdx);
-    uint2 ovHandle = (pass == PASS_OPAQUE) ? mp.overflowArena0
-            : ((pass == PASS_NOSSAO) ? mp.overflowArena1 : mp.overflowArena2);
-    DescriptorHandle<RWStructuredBuffer<uint4>> ovArena =
-        (DescriptorHandle<RWStructuredBuffer<uint4>>)ovHandle;
-    (*ovArena)[ovIdx * 2u] = firstWords;
-    (*ovArena)[ovIdx * 2u + 1u] = lastWords;
+    uint rec = pageId * uint(PAGE_RECORDS) + (idx & uint(PAGE_RECORDS - 1));
+    uint slab = rec / uint(SLAB_RECORDS);
+    uint inSlab = rec % uint(SLAB_RECORDS);
+    DescriptorHandle<StructuredBuffer<uint>> slabTable =
+        (DescriptorHandle<StructuredBuffer<uint>>)mp.arenaSlabs;
+    uint slabHandle = (*slabTable)[slab];
+    DescriptorHandle<RWStructuredBuffer<uint4>> arena =
+        (DescriptorHandle<RWStructuredBuffer<uint4>>)uint2(slabHandle, 0u);
+    (*arena)[inSlab * 2u] = firstWords;
+    (*arena)[inSlab * 2u + 1u] = lastWords;
 }
 int getCornerDrop(int topDrops, bool isMaxX, bool isMaxZ)
 {

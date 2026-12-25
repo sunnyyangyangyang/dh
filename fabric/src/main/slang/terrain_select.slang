@@ -161,48 +161,44 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             int slot = int(wrapperSelector & 0x7FFFFFFFu);
             uint count = (*meshCounts)[uint(slot) * uint(MESH_SLOT_COUNTER_WORDS) + uint(passIndex)];
             if (count == 0u) { continue; }
-            uint cap = (passIndex == 0) ? uint(OPAQUE_CAP)
-                    : ((passIndex == 1) ? uint(NOSSAO_CAP) : uint(TRANSPARENT_CAP));
-            int remaining = int(min(count, cap));
-            int recordBase = wrapperInfo.indexCountPad.y;
-            int chunkOffset = 0;
-            while (remaining > 0)
+            uint maxRecords = (passIndex == 0) ? uint(MESH_OPAQUE_MAX_RECORDS)
+                    : ((passIndex == 1) ? uint(MESH_NOSSAO_MAX_RECORDS) : uint(MESH_TRANSPARENT_MAX_RECORDS));
+            uint pageOffset = (passIndex == 0) ? 0u
+                    : ((passIndex == 1) ? uint(MESH_OPAQUE_PAGES) : uint(MESH_OPAQUE_PAGES + MESH_NOSSAO_PAGES));
+            uint used = min(count, maxRecords);
+            uint pages = (used + uint(MESH_PAGE_RECORDS - 1)) >> uint(MESH_PAGE_SHIFT);
+            uint pageTableWord = uint(MESH_PAGE_TABLE_BASE_WORD) + uint(slot) * uint(MESH_SLOT_PAGES) + pageOffset;
+            int remaining = int(used);
+            uint pg = 0u;
+            while (remaining > 0 && pg < pages)
             {
-                int chunkQuads = min(remaining, 32768);
-                DrawItem item;
-                item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
-                        int(uint(recordBase + chunkOffset) | 0x80000000u));
-                item.minIndexCount = int4(node.minCorner.x, aabbMinY, node.minCorner.y, chunkQuads * 6);
-                item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, aabbMaxY, node.minCorner.y + node.centerDetail.z,
-                        (passIndex == 2) ? asint(dist) : 0);
-                selectEmit(items, visibleCount, countSlot, passBase, item);
-                remaining -= chunkQuads;
-                chunkOffset += chunkQuads;
-            }
-            int overflowRemaining = int(count) - int(min(count, cap));
-            if (overflowRemaining > 0)
-            {
-                uint overflowBase = (*meshCounts)[uint(slot) * uint(MESH_SLOT_COUNTER_WORDS) + 3u + uint(passIndex)];
-                if (overflowBase != 0xFFFFFFFFu)
+                uint pageId = (*meshCounts)[pageTableWord + pg];
+                if (pageId == 0xFFFFFFFFu) { break; }
+                // Merge physically consecutive pages into one draw segment (up to 32768 quads).
+                uint maxRunPages = min(pages - pg, uint(remaining + MESH_PAGE_RECORDS - 1) >> uint(MESH_PAGE_SHIFT));
+                uint runPages = 1u;
+                while (runPages < maxRunPages
+                        && (*meshCounts)[pageTableWord + pg + runPages] == pageId + runPages)
                 {
-                    int overflowOffset = 0;
-                    while (overflowRemaining > 0)
-                    {
-                        int chunkQuads = min(overflowRemaining, 32768);
-                        uint selector = SELECTOR_OVERFLOW
-                                | (uint(passIndex) << SELECTOR_OVERFLOW_PASS_SHIFT)
-                                | (overflowBase + uint(overflowOffset));
-                        DrawItem item;
-                        item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
-                                int(selector));
-                        item.minIndexCount = int4(node.minCorner.x, aabbMinY, node.minCorner.y, chunkQuads * 6);
-                        item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, aabbMaxY,
-                                node.minCorner.y + node.centerDetail.z, (passIndex == 2) ? asint(dist) : 0);
-                        selectEmit(items, visibleCount, countSlot, passBase, item);
-                        overflowRemaining -= chunkQuads;
-                        overflowOffset += chunkQuads;
-                    }
+                    runPages++;
                 }
+                int runQuads = min(remaining, int(runPages) * MESH_PAGE_RECORDS);
+                int runOffset = 0;
+                while (runOffset < runQuads)
+                {
+                    int chunkQuads = min(runQuads - runOffset, 32768);
+                    uint selector = SELECTOR_MAIN | (uint((pageId << uint(MESH_PAGE_SHIFT)) + uint(runOffset)));
+                    DrawItem item;
+                    item.modelOffsetSlot = int4(node.minCorner.x, select.player.z, node.minCorner.y,
+                            int(selector));
+                    item.minIndexCount = int4(node.minCorner.x, aabbMinY, node.minCorner.y, chunkQuads * 6);
+                    item.maxFlags = int4(node.minCorner.x + node.centerDetail.z, aabbMaxY, node.minCorner.y + node.centerDetail.z,
+                            (passIndex == 2) ? asint(dist) : 0);
+                    selectEmit(items, visibleCount, countSlot, passBase, item);
+                    runOffset += chunkQuads;
+                }
+                remaining -= runQuads;
+                pg += runPages;
             }
         }
         else

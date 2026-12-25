@@ -163,11 +163,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int SELECT_PUSH_DATA_BYTES = 168;
 	private static final int CULL_PUSH_DATA_BYTES = 232;
 	private static final int HZB_PUSH_DATA_BYTES = 48;
-	private static final int MESH_PUSH_DATA_BYTES = 72;
-	private static final int TERRAIN_ROOT_BYTES = 248;
+	private static final int MESH_PUSH_DATA_BYTES = 40;
+	private static final int TERRAIN_ROOT_BYTES = 224;
 	private static final int MESH_THREADS_PER_JOB = 4096;
 	private static final int MESH_GROUPS_PER_JOB = MESH_THREADS_PER_JOB / 64;
-	private static final int MESH_SLOT_RECORDS = RawVkGpuMesher.SLOT_RECORDS;
 	private static final int MESH_RECORD_BYTES = 32;
 	private static final int MESH_ARENA_USAGE = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 			| VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -175,8 +174,17 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int MESH_INPUT_ARENA_BYTES = RawVkGpuMesher.INPUT_ARENA_BYTES;
 	private static final int MESH_MAX_JOBS_PER_FRAME = 16;
 	private static final int MESH_RETIRE_FRAMES = 5; // FRAME_SLOTS (4) + 1
-	private static final long[] MESH_OVERFLOW_INITIAL_CAPACITY = { 8_000_000L, 1_000_000L, 1_000_000L };
-	private static final long[] MESH_OVERFLOW_FRAME_MARGIN = { 1_000_000L, 256_000L, 256_000L };
+	private static final int MESH_STATS_DELAY = 3; // settled after two submissions in flight
+	private static final int MESH_PAGE_RECORDS = RawVkGpuMesher.PAGE_RECORDS;
+	private static final int MESH_SLOT_PAGES = RawVkGpuMesher.SLOT_PAGES;
+	private static final int MESH_SLAB_PAGES = RawVkGpuMesher.SLAB_PAGES;
+	private static final int MESH_PAGE_TABLE_BASE_WORD = RawVkGpuMesher.PAGE_TABLE_BASE_WORD;
+	private static final int[] MESH_PASS_PAGES = {
+			RawVkGpuMesher.OPAQUE_PAGES, RawVkGpuMesher.NOSSAO_PAGES, RawVkGpuMesher.TRANSPARENT_PAGES };
+	private static final int[] MESH_PASS_PAGE_OFFSET = {
+			0, RawVkGpuMesher.OPAQUE_PAGES, RawVkGpuMesher.OPAQUE_PAGES + RawVkGpuMesher.NOSSAO_PAGES };
+	private static final int[] MESH_PASS_MAX_RECORDS = {
+			RawVkGpuMesher.OPAQUE_MAX_RECORDS, RawVkGpuMesher.NOSSAO_MAX_RECORDS, RawVkGpuMesher.TRANSPARENT_MAX_RECORDS };
 	private static final int DRAW_ITEM_BYTES = 48;
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
@@ -371,19 +379,25 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private long meshPipeline = 0L;
 	private long hzbPipeline = 0L;
 	private final RawVkDeviceBuffer[] meshSlabs = new RawVkDeviceBuffer[RawVkGpuMesher.MAX_SLABS];
+	private final int[] meshSlabHandles = new int[RawVkGpuMesher.MAX_SLABS];
+	private final int[] meshSlabUsedPages = new int[RawVkGpuMesher.MAX_SLABS];
+	private final int[] meshSlabFreeFrame = new int[RawVkGpuMesher.MAX_SLABS];
 	private int meshSlabCount = 0;
 	private RawVkHostBuffer meshSlabHandleBuffer = null;
 	private int meshSlabTableHandle = -1;
-	private final RawVkDeviceBuffer[] meshOverflowBuffers = new RawVkDeviceBuffer[3];
-	private final int[] meshOverflowHandles = { -1, -1, -1 };
-	private final long[] meshOverflowCapacity = new long[3];
+	private final int[] meshPageStack = new int[RawVkGpuMesher.MAX_PAGES];
+	private int meshPageStackCount = 0;
+	private int meshPageAssigned = 0;
+	private int meshPagePeakAssigned = 0;
+	private final int[] meshSlotScratchPages = new int[MESH_SLOT_PAGES];
+	private final int[] slotPageAlloc = new int[RawVkGpuMesher.MAX_SLOTS * 3];
+	private boolean meshAllocFailLogged = false;
 	private RawVkHostBuffer meshCountsBuffer = null;
 	private final int[] meshFreeSlots = new int[RawVkGpuMesher.MAX_SLOTS];
 	private int meshFreeSlotCount = 0;
 	private int meshNextSlot = 0;
 	private final ArrayList<RetiredSlot> retiredMeshSlots = new ArrayList<>();
-	private final ArrayList<RetiredArena> retiredMeshArenas = new ArrayList<>();
-	private final ArrayList<ArenaCopy> pendingArenaCopies = new ArrayList<>();
+	private final ArrayList<RetiredSlab> retiredMeshSlabs = new ArrayList<>();
 	private final HashMap<Long, SectionMeshEntry> meshSections = new HashMap<>();
 	private final RawVkGpuMesher.GpuMeshJob[] frameJobRefs = new RawVkGpuMesher.GpuMeshJob[MESH_MAX_JOBS_PER_FRAME];
 	private final int[] frameJobSlots = new int[MESH_MAX_JOBS_PER_FRAME];
@@ -400,7 +414,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private long meshSlotsCounted = 0L;
 	private long meshCapHits = 0L;
 	private long meshOverflowRecords = 0L;
-	private int meshOverflowLostReported = 0;
+	private int meshLostReported = 0;
 
 	private static final class SectionMeshEntry
 	{
@@ -417,17 +431,13 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		final int freeFrame;
 		RetiredSlot(int slot, int freeFrame) { this.slot = slot; this.freeFrame = freeFrame; }
 	}
-	private static final class RetiredArena
+	private static final class RetiredSlab
 	{
+		final int slabIndex;
 		final RawVkDeviceBuffer buffer;
-		final int freeFrame;
-		RetiredArena(RawVkDeviceBuffer buffer, int freeFrame) { this.buffer = buffer; this.freeFrame = freeFrame; }
-	}
-	private static final class ArenaCopy
-	{
-		final RawVkDeviceBuffer src;
-		final RawVkDeviceBuffer dst;
-		ArenaCopy(RawVkDeviceBuffer src, RawVkDeviceBuffer dst) { this.src = src; this.dst = dst; }
+		final long freeFrame;
+		RetiredSlab(int slabIndex, RawVkDeviceBuffer buffer, long freeFrame)
+		{ this.slabIndex = slabIndex; this.buffer = buffer; this.freeFrame = freeFrame; }
 	}
 	private static final class RetiredHzb
 	{
@@ -546,15 +556,17 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		MemoryUtil.memSet(this.meshSlabHandleBuffer.mappedPointer(), 0, (long) RawVkGpuMesher.MAX_SLABS * 4L);
 		this.meshSlabTableHandle = this.resourceHeap.createStorageBuffer(vk,
 				this.meshSlabHandleBuffer.deviceAddress(), this.meshSlabHandleBuffer.size());
+		java.util.Arrays.fill(this.meshSlabs, null);
+		java.util.Arrays.fill(this.meshSlabHandles, -1);
+		java.util.Arrays.fill(this.meshSlabUsedPages, 0);
+		java.util.Arrays.fill(this.meshSlabFreeFrame, 0);
+		java.util.Arrays.fill(this.slotPageAlloc, 0);
+		this.retiredMeshSlabs.clear();
 		this.meshSlabCount = 0;
-		for (int pass = 0; pass < 3; pass++)
-		{
-			this.meshOverflowCapacity[pass] = MESH_OVERFLOW_INITIAL_CAPACITY[pass];
-			this.meshOverflowBuffers[pass] = RawVkDeviceBuffer.create(vk, physicalDevice,
-					this.meshOverflowCapacity[pass] * MESH_RECORD_BYTES, MESH_ARENA_USAGE);
-			this.meshOverflowHandles[pass] = this.resourceHeap.createStorageBuffer(vk,
-					this.meshOverflowBuffers[pass].deviceAddress(), this.meshOverflowBuffers[pass].size());
-		}
+		this.meshPageStackCount = 0;
+		this.meshPageAssigned = 0;
+		this.meshPagePeakAssigned = 0;
+		this.meshAllocFailLogged = false;
 		this.meshInputArenaBuffer = RawVkHostBuffer.create(vk, physicalDevice,
 				MESH_INPUT_ARENA_BYTES, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		this.meshInputArenaHandle = this.resourceHeap.createStorageBuffer(vk,
@@ -583,7 +595,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.meshCountsBuffer.deviceAddress(), this.meshCountsBuffer.size());
 		this.timestamps = new RawVkGpuTimestamps(vk, device.getDeviceInfo().timestampPeriod());
 		this.timestampSlot = -1;
-		java.util.Arrays.fill(this.meshSlabs, null);
 		java.util.Arrays.fill(this.slotDispatchFrame, 0);
 		java.util.Arrays.fill(this.slotStatsRead, false);
 		this.meshNextSlot = 0;
@@ -594,7 +605,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.carryJobSlots.clear();
 		this.meshSections.clear();
 		this.retiredMeshSlots.clear();
-		this.pendingArenaCopies.clear();
+		this.meshSlotsCounted = 0L;
+		this.meshCapHits = 0L;
+		this.meshOverflowRecords = 0L;
+		this.meshLostReported = 0;
 		this.hzbBuffer = null;
 		this.hzbHandle = -1;
 		this.hzbWidth = 0;
@@ -1198,9 +1212,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				int hSceneNodes = this.sceneNodeHandles[this.currentSceneSlot];
 				int hSceneWrappers = this.sceneWrapperHandles[this.currentSceneSlot][passIndex];
 				int hSlabTable = this.meshSlabTableHandle;
-				int hOverflow0 = this.meshOverflowHandles[0];
-				int hOverflow1 = this.meshOverflowHandles[1];
-				int hOverflow2 = this.meshOverflowHandles[2];
 				int hMeshCounts = this.meshCountsHandle;
 				int hMeshInput = this.meshInputArenaHandle;
 				int hDepth = HZB_ENABLED ? this.depthSlot.handle(heap, vk, depthView, frame) : -1;
@@ -1218,9 +1229,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					this.timestampMark(cmd, RawVkGpuTimestamps.MARK_START, RawVkGpuTimestamps.STAGE_START);
 				}
 
-				// Stage 4b: arena growth copies, then this frame's mesh compute jobs
-				this.applyPendingArenaCopies(cmd);
-				this.dispatchMeshJobs(cmd, hSlabTable, hOverflow0, hOverflow1, hOverflow2, hMeshCounts, hMeshInput);
+				// Stage 4b: this frame's mesh compute jobs
+				this.dispatchMeshJobs(cmd, hSlabTable, hMeshCounts, hMeshInput);
 				if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
 				{
 					this.timestampMark(cmd, RawVkGpuTimestamps.MARK_MESH, RawVkGpuTimestamps.STAGE_COMPUTE);
@@ -1496,12 +1506,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.putHandle(root, 184, hModelTable);
 						RawVkPushData.putHandle(root, 192, hItems);
 						RawVkPushData.putHandle(root, 200, hSlabTable);
-						RawVkPushData.putHandle(root, 208, hOverflow0);
-						RawVkPushData.putHandle(root, 216, hOverflow1);
-						RawVkPushData.putHandle(root, 224, hOverflow2);
-						RawVkPushData.putHandle(root, 232, hIndirect);
-						root.putInt(240, passBase);
-						root.putInt(244, 0);
+						RawVkPushData.putHandle(root, 208, hIndirect);
+						root.putInt(216, passBase);
+						root.putInt(220, 0);
 						root.position(TERRAIN_ROOT_BYTES);
 						root.flip();
 						RawVkPushData.push(cmd, root, stack);
@@ -1571,20 +1578,21 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	// ==================== Stage 4b GPU meshing ====================
 
-	/** Processes section close events, queued mesh jobs and arena growth for this frame. */
+	/** Processes section close events, queued mesh jobs and record page release for this frame. */
 	private void prepareGpuMesh()
 	{
 		if (!GPU_MESH_ENABLED || this.failed || !this.initialised)
 		{
 			return;
 		}
-		// release retired slots / arena buffers once no in-flight frame can reference them
+		// release retired slots / slabs once no in-flight frame can reference them
 		for (int i = this.retiredMeshSlots.size() - 1; i >= 0; i--)
 		{
 			RetiredSlot rs = this.retiredMeshSlots.get(i);
 			if (rs.freeFrame <= this.frameCounter)
 			{
-				this.recordSlotStats(rs.slot);
+				this.recordSlotStats(rs.slot, false);
+				this.releaseSlotPages(rs.slot);
 				if (this.meshFreeSlotCount < this.meshFreeSlots.length)
 				{
 					this.meshFreeSlots[this.meshFreeSlotCount++] = rs.slot;
@@ -1592,13 +1600,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.retiredMeshSlots.remove(i);
 			}
 		}
-		for (int i = this.retiredMeshArenas.size() - 1; i >= 0; i--)
+		for (int i = this.retiredMeshSlabs.size() - 1; i >= 0; i--)
 		{
-			RetiredArena ra = this.retiredMeshArenas.get(i);
+			RetiredSlab ra = this.retiredMeshSlabs.get(i);
 			if (ra.freeFrame <= this.frameCounter)
 			{
 				try { ra.buffer.destroy(); } catch (Throwable ignored) { }
-				this.retiredMeshArenas.remove(i);
+				this.meshSlabFreeFrame[ra.slabIndex] = 0;
+				this.retiredMeshSlabs.remove(i);
 			}
 		}
 		this.pollLiveMeshStats();
@@ -1657,14 +1666,26 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 			RawVkGpuMesher.PENDING.poll();
 			int slot = this.allocMeshSlot();
+			if (!this.allocateSlotPages(slot))
+			{
+				this.meshFreeSlots[this.meshFreeSlotCount++] = slot;
+				RawVkGpuMesher.PENDING.add(job);
+				if (!this.meshAllocFailLogged)
+				{
+					this.meshAllocFailLogged = true;
+					LOGGER.warn("[rawvk] GPU mesh record slabs exhausted ("
+							+ this.meshSlabCount + " active, " + this.meshPageAssigned
+							+ " pages assigned); deferring mesh jobs");
+				}
+				break;
+			}
 			long countPtr = this.meshCountsBuffer.mappedPointer()
 					+ (long) slot * RawVkGpuMesher.SLOT_COUNTER_WORDS * 4L;
 			for (int k = 0; k < RawVkGpuMesher.SLOT_COUNTER_WORDS; k++)
 			{
-				// counts=0, overflowBases=EMPTY (0xFFFFFFFF), minY=INT_MAX, maxY=INT_MIN, spare=0
+				// counts=0, minY=INT_MAX, maxY=INT_MIN, spare=0
 				int value = 0;
-				if (k >= 3 && k <= 5) { value = -1; }
-				else if (k >= RawVkGpuMesher.SLOT_MIN_Y_WORD && k < RawVkGpuMesher.SLOT_MIN_Y_WORD + 3) { value = Integer.MAX_VALUE; }
+				if (k >= RawVkGpuMesher.SLOT_MIN_Y_WORD && k < RawVkGpuMesher.SLOT_MIN_Y_WORD + 3) { value = Integer.MAX_VALUE; }
 				else if (k >= RawVkGpuMesher.SLOT_MAX_Y_WORD && k < RawVkGpuMesher.SLOT_MAX_Y_WORD + 3) { value = Integer.MIN_VALUE; }
 				MemoryUtil.memPutInt(countPtr + k * 4L, value);
 			}
@@ -1677,7 +1698,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			markSectionChanged(job.pos);
 			dirty = true;
 		}
-		this.ensureMeshOverflowCapacity();
 	}
 
 	private void addFrameJob(RawVkGpuMesher.GpuMeshJob job, int slot, int baseWord)
@@ -1698,39 +1718,33 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			if (!this.slotStatsRead[entry.slot]
 					&& this.slotDispatchFrame[entry.slot] > 0
-					&& this.slotDispatchFrame[entry.slot] + MESH_RETIRE_FRAMES <= this.frameCounter)
+					&& this.slotDispatchFrame[entry.slot] + MESH_STATS_DELAY <= this.frameCounter)
 			{
-				this.recordSlotStats(entry.slot);
+				this.recordSlotStats(entry.slot, true);
 			}
 		}
 		if (this.frameCounter > 0 && this.frameCounter % 240L == 0L && this.meshSlotsCounted > 0L)
 		{
-			long controlPtr = this.meshCountsBuffer.mappedPointer()
-					+ (long) RawVkGpuMesher.OVERFLOW_CURSOR_WORD * 4L;
-			long cursor0 = Integer.toUnsignedLong(MemoryUtil.memGetInt(controlPtr));
-			long cursor1 = Integer.toUnsignedLong(MemoryUtil.memGetInt(controlPtr + 4L));
-			long cursor2 = Integer.toUnsignedLong(MemoryUtil.memGetInt(controlPtr + 8L));
 			int lost = MemoryUtil.memGetInt(this.meshCountsBuffer.mappedPointer()
-					+ (long) RawVkGpuMesher.OVERFLOW_LOST_WORD * 4L);
-			if (lost > this.meshOverflowLostReported)
+					+ (long) RawVkGpuMesher.LOST_WORD * 4L);
+			if (lost > this.meshLostReported)
 			{
-				LOGGER.warn("[rawvk] GPU mesh overflow arena capacity exceeded: lost=" + lost
-						+ " records (cursor " + cursor0 + "/" + cursor1 + "/" + cursor2
-						+ ", capacity " + this.meshOverflowCapacity[0] + "/"
-						+ this.meshOverflowCapacity[1] + "/" + this.meshOverflowCapacity[2] + ")");
-				this.meshOverflowLostReported = lost;
+				LOGGER.warn("[rawvk] GPU mesh record cap exceeded: lost=" + lost + " records");
+				this.meshLostReported = lost;
 			}
 			LOGGER.info("[rawvk] mesh record stats: slots=" + this.meshSlotsCounted
 					+ " peaks(op/nos/tr)=" + this.meshCountPeaks[0] + "/" + this.meshCountPeaks[1] + "/" + this.meshCountPeaks[2]
 					+ " totals=" + this.meshCountTotals[0] + "/" + this.meshCountTotals[1] + "/" + this.meshCountTotals[2]
-					+ " capHits=" + this.meshCapHits + " overflowRecords=" + this.meshOverflowRecords
-					+ " overflowCursor=" + cursor0 + "/" + cursor1 + "/" + cursor2
-					+ " overflowCap=" + this.meshOverflowCapacity[0] + "/" + this.meshOverflowCapacity[1] + "/" + this.meshOverflowCapacity[2]
-					+ " overflowLost=" + lost);
+					+ " capHits=" + this.meshCapHits + " excessRecords=" + this.meshOverflowRecords
+					+ " lost=" + lost
+					+ " pagesAssigned=" + this.meshPageAssigned + " peakPages=" + this.meshPagePeakAssigned
+					+ " freePages=" + this.meshPageStackCount + " slabs=" + this.meshSlabCount
+					+ " recordMiB=" + (this.meshSlabCount * (RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES) / (1024L * 1024L))
+					+ " pageTableKB=" + ((long) RawVkGpuMesher.MESH_COUNTS_WORDS * 4L / 1024L));
 		}
 	}
 
-	private void recordSlotStats(int slot)
+	private void recordSlotStats(int slot, boolean reclaimPages)
 	{
 		if (slot < 0 || slot >= RawVkGpuMesher.MAX_SLOTS || this.slotStatsRead[slot]
 				|| this.slotDispatchFrame[slot] <= 0)
@@ -1740,17 +1754,21 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.slotStatsRead[slot] = true;
 		long ptr = this.meshCountsBuffer.mappedPointer()
 				+ (long) slot * RawVkGpuMesher.SLOT_COUNTER_WORDS * 4L;
-		int[] caps = { RawVkGpuMesher.OPAQUE_CAP, RawVkGpuMesher.NOSSAO_CAP, RawVkGpuMesher.TRANSPARENT_CAP };
 		for (int pass = 0; pass < 3; pass++)
 		{
 			int count = MemoryUtil.memGetInt(ptr + (long) pass * 4L);
+			int usedRecords = Math.min(Math.max(count, 0), MESH_PASS_MAX_RECORDS[pass]);
+			if (reclaimPages)
+			{
+				this.shrinkSlotPages(slot, pass, usedRecords);
+			}
 			if (count <= 0) { continue; }
 			this.meshCountTotals[pass] += count;
 			if (count > this.meshCountPeaks[pass]) { this.meshCountPeaks[pass] = count; }
-			if (count > caps[pass])
+			if (count > MESH_PASS_MAX_RECORDS[pass])
 			{
 				this.meshCapHits++;
-				this.meshOverflowRecords += count - caps[pass];
+				this.meshOverflowRecords += count - MESH_PASS_MAX_RECORDS[pass];
 			}
 		}
 		this.meshSlotsCounted++;
@@ -1770,72 +1788,203 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				throw new IllegalStateException("too many GPU mesh slots (>" + RawVkGpuMesher.MAX_SLOTS + ")");
 			}
-			this.ensureMeshSlab(slot / RawVkGpuMesher.SLAB_SLOTS);
 		}
 		return slot;
 	}
 
-	/** Allocates primary record slabs lazily; growing the slot count never copies old slabs. */
-	private void ensureMeshSlab(int slabIndex)
+	/** Reserves the maximum page set for every pass of a slot and fills its page table. */
+	private boolean allocateSlotPages(int slot)
 	{
-		while (this.meshSlabCount <= slabIndex)
+		int n = 0;
+		for (int pass = 0; pass < 3; pass++)
 		{
-			if (this.meshSlabCount >= RawVkGpuMesher.MAX_SLABS)
+			int pages = MESH_PASS_PAGES[pass];
+			for (int p = 0; p < pages; p++)
 			{
-				throw new IllegalStateException("too many GPU mesh arena slabs (>" + RawVkGpuMesher.MAX_SLABS + ")");
+				int page = this.allocMeshPage();
+				if (page < 0)
+				{
+					for (int i = 0; i < n; i++)
+					{
+						this.freeMeshPage(this.meshSlotScratchPages[i]);
+					}
+					return false;
+				}
+				this.meshSlotScratchPages[n++] = page;
 			}
-			int idx = this.meshSlabCount++;
-			VkDevice vk = this.deviceRef.vkDevice();
-			RawVkDeviceBuffer slab = RawVkDeviceBuffer.create(vk, RawVkRuntime.physicalDevice(),
-					(long) RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES, MESH_ARENA_USAGE);
-			this.meshSlabs[idx] = slab;
-			int handle = this.resourceHeap.createStorageBuffer(vk, slab.deviceAddress(), slab.size());
-			MemoryUtil.memPutInt(this.meshSlabHandleBuffer.mappedPointer() + (long) idx * 4L, handle);
-			LOGGER.info("[rawvk] GPU mesh record slab " + idx + " allocated ("
-					+ (slab.size() / (1024 * 1024)) + " MiB, slot capacity="
-					+ ((long) (idx + 1) * RawVkGpuMesher.SLAB_SLOTS) + ")");
 		}
+		long basePtr = this.meshCountsBuffer.mappedPointer()
+				+ (long) (MESH_PAGE_TABLE_BASE_WORD + slot * MESH_SLOT_PAGES) * 4L;
+		int k = 0;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int pages = MESH_PASS_PAGES[pass];
+			long passPtr = basePtr + (long) MESH_PASS_PAGE_OFFSET[pass] * 4L;
+			for (int p = 0; p < pages; p++)
+			{
+				// allocateSlotPages pops from a LIFO stack, so a fresh slab yields descending
+				// page ids; write them reversed so a run is physically contiguous ascending
+				MemoryUtil.memPutInt(passPtr + p * 4L, this.meshSlotScratchPages[k + pages - 1 - p]);
+			}
+			k += pages;
+			this.slotPageAlloc[slot * 3 + pass] = pages;
+		}
+		return true;
 	}
 
-	/** Grows an overflow arena before dispatching jobs when its GPU cursor approaches capacity. */
-	private void ensureMeshOverflowCapacity()
+	private int allocMeshPage()
 	{
-		if (this.frameJobCount <= 0)
+		if (this.meshPageStackCount == 0 && !this.allocMeshSlab())
+		{
+			return -1;
+		}
+		int page = this.meshPageStack[--this.meshPageStackCount];
+		this.meshSlabUsedPages[page / MESH_SLAB_PAGES]++;
+		this.meshPageAssigned++;
+		if (this.meshPageAssigned > this.meshPagePeakAssigned)
+		{
+			this.meshPagePeakAssigned = this.meshPageAssigned;
+		}
+		return page;
+	}
+
+	private void freeMeshPage(int page)
+	{
+		if (page < 0 || page >= RawVkGpuMesher.MAX_PAGES)
 		{
 			return;
 		}
-		long controlPtr = this.meshCountsBuffer.mappedPointer()
-				+ (long) RawVkGpuMesher.OVERFLOW_CURSOR_WORD * 4L;
-		for (int pass = 0; pass < 3; pass++)
+		int slab = page / MESH_SLAB_PAGES;
+		if (this.meshSlabs[slab] == null)
 		{
-			long cursor = Integer.toUnsignedLong(MemoryUtil.memGetInt(controlPtr + (long) pass * 4L));
-			long capacity = this.meshOverflowCapacity[pass];
-			if (cursor + MESH_OVERFLOW_FRAME_MARGIN[pass] > capacity)
-			{
-				long step = pass == 0 ? 2_000_000L : 1_000_000L;
-				long needed = cursor + MESH_OVERFLOW_FRAME_MARGIN[pass] + step;
-				long newCapacity = Math.max(capacity + step, needed);
-				this.growMeshOverflowArena(pass, newCapacity);
-			}
+			LOGGER.warn("[rawvk] freeing page " + page + " from inactive slab " + slab);
+			return;
+		}
+		this.meshPageStack[this.meshPageStackCount++] = page;
+		this.meshPageAssigned--;
+		this.meshSlabUsedPages[slab]--;
+		if (this.meshSlabUsedPages[slab] <= 0)
+		{
+			this.releaseMeshSlab(slab);
 		}
 	}
 
-	private void growMeshOverflowArena(int pass, long newCapacityRecords)
+	private boolean allocMeshSlab()
 	{
+		int idx = -1;
+		for (int i = 0; i < RawVkGpuMesher.MAX_SLABS; i++)
+		{
+			if (this.meshSlabs[i] == null && this.meshSlabHandles[i] < 0 && this.meshSlabFreeFrame[i] == 0)
+			{
+				idx = i;
+				break;
+			}
+		}
+		if (idx < 0)
+		{
+			return false;
+		}
 		VkDevice vk = this.deviceRef.vkDevice();
-		RawVkDeviceBuffer old = this.meshOverflowBuffers[pass];
-		RawVkDeviceBuffer grown = RawVkDeviceBuffer.create(vk, RawVkRuntime.physicalDevice(),
-				newCapacityRecords * MESH_RECORD_BYTES, MESH_ARENA_USAGE);
-		this.pendingArenaCopies.add(new ArenaCopy(old, grown));
-		int oldHandle = this.meshOverflowHandles[pass];
-		this.resourceHeap.retire(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, oldHandle,
-				this.frameCounter + MESH_RETIRE_FRAMES);
-		int newHandle = this.resourceHeap.createStorageBuffer(vk, grown.deviceAddress(), grown.size());
-		this.meshOverflowBuffers[pass] = grown;
-		this.meshOverflowHandles[pass] = newHandle;
-		this.meshOverflowCapacity[pass] = newCapacityRecords;
-		LOGGER.info("[rawvk] GPU mesh overflow arena pass " + pass + " grown to "
-				+ newCapacityRecords + " records (" + (grown.size() / (1024 * 1024)) + " MiB)");
+		RawVkDeviceBuffer slab = RawVkDeviceBuffer.create(vk, RawVkRuntime.physicalDevice(),
+				(long) RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES, MESH_ARENA_USAGE);
+		int handle = this.resourceHeap.createStorageBuffer(vk, slab.deviceAddress(), slab.size());
+		this.meshSlabs[idx] = slab;
+		this.meshSlabHandles[idx] = handle;
+		this.meshSlabUsedPages[idx] = 0;
+		MemoryUtil.memPutInt(this.meshSlabHandleBuffer.mappedPointer() + (long) idx * 4L, handle);
+		int basePage = idx * MESH_SLAB_PAGES;
+		for (int p = 0; p < MESH_SLAB_PAGES; p++)
+		{
+			this.meshPageStack[this.meshPageStackCount++] = basePage + p;
+		}
+		this.meshSlabCount++;
+		LOGGER.info("[rawvk] GPU mesh record slab allocated (idx " + idx + ", "
+				+ (slab.size() / (1024 * 1024)) + " MiB, active=" + this.meshSlabCount + ")");
+		return true;
+	}
+
+	private void releaseMeshSlab(int slabIndex)
+	{
+		RawVkDeviceBuffer buffer = this.meshSlabs[slabIndex];
+		if (buffer == null)
+		{
+			return;
+		}
+		int w = 0;
+		for (int i = 0; i < this.meshPageStackCount; i++)
+		{
+			int page = this.meshPageStack[i];
+			if (page / MESH_SLAB_PAGES != slabIndex)
+			{
+				this.meshPageStack[w++] = page;
+			}
+		}
+		this.meshPageStackCount = w;
+		int handle = this.meshSlabHandles[slabIndex];
+		long freeFrame = this.frameCounter + MESH_RETIRE_FRAMES;
+		if (handle >= 0)
+		{
+			this.resourceHeap.retire(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, handle, freeFrame);
+		}
+		this.retiredMeshSlabs.add(new RetiredSlab(slabIndex, buffer, freeFrame));
+		this.meshSlabs[slabIndex] = null;
+		this.meshSlabHandles[slabIndex] = -1;
+		this.meshSlabUsedPages[slabIndex] = 0;
+		this.meshSlabFreeFrame[slabIndex] = (int) freeFrame;
+		this.meshSlabCount--;
+		LOGGER.info("[rawvk] GPU mesh record slab " + slabIndex + " released (active=" + this.meshSlabCount + ")");
+	}
+
+	private void shrinkSlotPages(int slot, int pass, int usedRecords)
+	{
+		int usedPages = (usedRecords + MESH_PAGE_RECORDS - 1) >> RawVkGpuMesher.PAGE_SHIFT;
+		if (usedPages > MESH_PASS_PAGES[pass])
+		{
+			usedPages = MESH_PASS_PAGES[pass];
+		}
+		int allocIndex = slot * 3 + pass;
+		int allocated = this.slotPageAlloc[allocIndex];
+		if (usedPages >= allocated)
+		{
+			return;
+		}
+		long passPtr = this.meshCountsBuffer.mappedPointer()
+				+ (long) (MESH_PAGE_TABLE_BASE_WORD + slot * MESH_SLOT_PAGES + MESH_PASS_PAGE_OFFSET[pass]) * 4L;
+		for (int p = usedPages; p < allocated; p++)
+		{
+			int page = MemoryUtil.memGetInt(passPtr + p * 4L);
+			MemoryUtil.memPutInt(passPtr + p * 4L, -1);
+			if (page >= 0)
+			{
+				this.freeMeshPage(page);
+			}
+		}
+		this.slotPageAlloc[allocIndex] = usedPages;
+	}
+
+	private void releaseSlotPages(int slot)
+	{
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int allocIndex = slot * 3 + pass;
+			int allocated = this.slotPageAlloc[allocIndex];
+			if (allocated <= 0)
+			{
+				continue;
+			}
+			long passPtr = this.meshCountsBuffer.mappedPointer()
+					+ (long) (MESH_PAGE_TABLE_BASE_WORD + slot * MESH_SLOT_PAGES + MESH_PASS_PAGE_OFFSET[pass]) * 4L;
+			for (int p = 0; p < allocated; p++)
+			{
+				int page = MemoryUtil.memGetInt(passPtr + p * 4L);
+				MemoryUtil.memPutInt(passPtr + p * 4L, -1);
+				if (page >= 0)
+				{
+					this.freeMeshPage(page);
+				}
+			}
+			this.slotPageAlloc[allocIndex] = 0;
+		}
 	}
 
 	private void retireMeshSlot(int slot)
@@ -1843,33 +1992,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.retiredMeshSlots.add(new RetiredSlot(slot, this.frameCounter + MESH_RETIRE_FRAMES));
 	}
 
-	/** Copies old arena contents into grown arenas; runs inside the frame's command buffer. */
-	private void applyPendingArenaCopies(VkCommandBuffer cmd)
-	{
-		if (this.pendingArenaCopies.isEmpty())
-		{
-			return;
-		}
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			for (ArenaCopy copy : this.pendingArenaCopies)
-			{
-				VkBufferCopy.Buffer region = VkBufferCopy.calloc(1, stack);
-				region.get(0).srcOffset(0L).dstOffset(0L).size(Math.min(copy.src.size(), copy.dst.size()));
-				VK12.vkCmdCopyBuffer(cmd, copy.src.vkBuffer(), copy.dst.vkBuffer(), region);
-				// chained arena growth copies (A->B, B->C, ...) need a transfer barrier so the
-				// next copy reads the freshly written destination region, not stale memory
-				transferToTransferBarrier(cmd);
-				this.retiredMeshArenas.add(new RetiredArena(copy.src, this.frameCounter + MESH_RETIRE_FRAMES));
-			}
-		}
-		this.pendingArenaCopies.clear();
-		fullMemoryBarrier(cmd);
-	}
-
 	/** Dispatches this frame's GPU mesh jobs into allocated slots. */
-	private void dispatchMeshJobs(VkCommandBuffer cmd, int hSlabTable, int hOverflow0, int hOverflow1, int hOverflow2,
-			int hMeshCounts, int hMeshInput)
+	private void dispatchMeshJobs(VkCommandBuffer cmd, int hSlabTable, int hMeshCounts, int hMeshInput)
 	{
 		if (this.frameJobCount <= 0 || this.meshPipeline == 0L)
 		{
@@ -1886,23 +2010,19 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				ByteBuffer push = stack.malloc(MESH_PUSH_DATA_BYTES).order(ByteOrder.nativeOrder());
 				push.putInt(this.frameJobBaseWords[i]);
 				push.putInt(this.frameJobSlots[i]);
-				push.putInt((int) this.meshOverflowCapacity[0]);
-				push.putInt((int) this.meshOverflowCapacity[1]);
-				push.putInt((int) this.meshOverflowCapacity[2]);
 				push.putInt(0);
-				RawVkPushData.putHandle(push, 24, hSlabTable);
-				RawVkPushData.putHandle(push, 32, hOverflow0);
-				RawVkPushData.putHandle(push, 40, hOverflow1);
-				RawVkPushData.putHandle(push, 48, hOverflow2);
-				RawVkPushData.putHandle(push, 56, hMeshCounts);
-				RawVkPushData.putHandle(push, 64, hMeshInput);
+				push.putInt(0);
+				RawVkPushData.putHandle(push, 16, hSlabTable);
+				RawVkPushData.putHandle(push, 24, hMeshCounts);
+				RawVkPushData.putHandle(push, 32, hMeshInput);
 				push.position(MESH_PUSH_DATA_BYTES);
 				push.flip();
 				RawVkPushData.push(cmd, push, stack);
 				VK12.vkCmdDispatch(cmd, MESH_GROUPS_PER_JOB, 1, 1);
 				if (i + 1 < this.frameJobCount)
 				{
-					// serializes per-pass overflow cursor slices between jobs (write-after-write)
+					// serialize jobs: each job's page table/counts writes are independent, but
+					// serializing keeps atomics and timing deterministic
 					computeToComputeWriteBarrier(cmd);
 				}
 			}
@@ -2345,11 +2465,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				{
 					if (meshEntry != null)
 					{
-						int passOffset = pass == 0 ? RawVkGpuMesher.OPAQUE_OFFSET
-								: (pass == 1 ? RawVkGpuMesher.NOSSAO_OFFSET : RawVkGpuMesher.TRANSPARENT_OFFSET);
 						int ws = first * SCENE_WRAPPER_WORDS;
 						this.sceneWrapperWords[pass][ws] = 0x80000000 | meshEntry.slot;
-						this.sceneWrapperWords[pass][ws + 1] = meshEntry.slot * MESH_SLOT_RECORDS + passOffset;
+						this.sceneWrapperWords[pass][ws + 1] = 0;
 						this.sceneWrapperWords[pass][ws + 2] = 0;
 						this.sceneWrapperWords[pass][ws + 3] = 0;
 					}
@@ -3006,10 +3124,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 								return -1;
 							}
 							int slot = first + count;
-							int passOffset = pass == 0 ? RawVkGpuMesher.OPAQUE_OFFSET
-									: (pass == 1 ? RawVkGpuMesher.NOSSAO_OFFSET : RawVkGpuMesher.TRANSPARENT_OFFSET);
 							this.wrapperInts[pass][slot * 4] = 0x80000000 | meshEntry.slot;
-							this.wrapperInts[pass][slot * 4 + 1] = meshEntry.slot * MESH_SLOT_RECORDS + passOffset;
+							this.wrapperInts[pass][slot * 4 + 1] = 0;
 							this.wrapperInts[pass][slot * 4 + 2] = 0;
 							this.wrapperInts[pass][slot * 4 + 3] = 0;
 							count++;
@@ -3408,17 +3524,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					if (slab != null) { try { slab.destroy(); } catch (Throwable ignored) { } }
 				}
 				java.util.Arrays.fill(this.meshSlabs, null);
-				for (RawVkDeviceBuffer overflow : this.meshOverflowBuffers)
+				for (RetiredSlab ra : this.retiredMeshSlabs)
 				{
-					if (overflow != null) { try { overflow.destroy(); } catch (Throwable ignored) { } }
+					try { ra.buffer.destroy(); } catch (Throwable ignored) { }
 				}
-				for (RetiredArena ra : this.retiredMeshArenas) { try { ra.buffer.destroy(); } catch (Throwable ignored) { } }
-				this.retiredMeshArenas.clear();
-				for (ArenaCopy copy : this.pendingArenaCopies)
-				{
-					try { copy.src.destroy(); } catch (Throwable ignored) { }
-				}
-				this.pendingArenaCopies.clear();
+				this.retiredMeshSlabs.clear();
 				if (this.hzbBuffer != null) { try { this.hzbBuffer.destroy(); } catch (Throwable ignored) { } this.hzbBuffer = null; }
 				for (RetiredHzb retired : this.retiredHzb)
 				{
@@ -3446,9 +3556,22 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.resetSceneCanonical();
 		this.meshSlabCount = 0;
 		this.meshSlabTableHandle = -1;
-		java.util.Arrays.fill(this.meshOverflowBuffers, null);
-		java.util.Arrays.fill(this.meshOverflowHandles, -1);
-		java.util.Arrays.fill(this.meshOverflowCapacity, 0L);
+		java.util.Arrays.fill(this.meshSlabs, null);
+		java.util.Arrays.fill(this.meshSlabHandles, -1);
+		java.util.Arrays.fill(this.meshSlabUsedPages, 0);
+		java.util.Arrays.fill(this.meshSlabFreeFrame, 0);
+		java.util.Arrays.fill(this.slotPageAlloc, 0);
+		java.util.Arrays.fill(this.slotDispatchFrame, 0);
+		java.util.Arrays.fill(this.slotStatsRead, false);
+		this.retiredMeshSlabs.clear();
+		this.meshPageStackCount = 0;
+		this.meshPageAssigned = 0;
+		this.meshPagePeakAssigned = 0;
+		this.meshAllocFailLogged = false;
+		this.meshSlotsCounted = 0L;
+		this.meshCapHits = 0L;
+		this.meshOverflowRecords = 0L;
+		this.meshLostReported = 0;
 		this.meshNextSlot = 0;
 		this.meshFreeSlotCount = 0;
 		this.frameJobCount = 0;
