@@ -56,7 +56,7 @@ struct DrawItem
 struct SceneNode
 {
     int4 centerDetail;      // x = center block X, y = center block Z, z = block width, w = section detail level
-    int4 minCorner;         // x = min block X, y = min block Z, z = unused, w = flags (bit0 has container, bit1 childrenCover)
+    int4 minCorner;         // x = min block X, y = min block Z, z = parent scene-node index (-1 for roots), w = flags (bit0 has container, bit1 childrenCover)
     int4 children;          // 4 child node indices, -1 when that child has no renderable content
     int4 passOpaque;        // x = first wrapper, y = wrapper count (0 = none), zw unused
     int4 passNoSsao;        // x = first wrapper, y = wrapper count (0 = none), zw unused
