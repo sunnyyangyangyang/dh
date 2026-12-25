@@ -145,6 +145,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
 	/** Optional HZB cull statistics (atomic counters in count buffer words 6..14); -Drawvk.hzbStats=true. */
 	private static final boolean HZB_STATS = Boolean.getBoolean("rawvk.hzbStats");
+	/** Bound the GPU transparent indirect draw by the select count instead of zeroing trailing commands; -Drawvk.transIndirectCount=false restores the old path. */
+	private static final boolean TRANS_INDIRECT_COUNT = !"false".equals(System.getProperty("rawvk.transIndirectCount", "true"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
 	private static final int MAX_ITEMS = 65536;
@@ -1283,7 +1285,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.cullGpuPipeline);
 					try (MemoryStack stack = MemoryStack.stackPush())
 					{
-						this.pushCullData(cmd, passBase, passCount, countIndex, compact, hItems, hIndirect, hVisibleCount, stack);
+						this.pushCullData(cmd, passBase, passCount, countIndex, compact ? 1 : (TRANS_INDIRECT_COUNT ? 2 : 0), hItems, hIndirect, hVisibleCount, stack);
 					}
 					VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
 					if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
@@ -1416,7 +1418,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.computePipeline);
 					try (MemoryStack stack = MemoryStack.stackPush())
 					{
-						this.pushCullData(cmd, passBase, passCount, countIndex, compact, hItems, hIndirect, hVisibleCount, stack);
+						this.pushCullData(cmd, passBase, passCount, countIndex, compact ? 1 : 0, hItems, hIndirect, hVisibleCount, stack);
 					}
 					VK12.vkCmdDispatch(cmd, (passCount + 63) / 64, 1, 1);
 					if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
@@ -1478,12 +1480,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.push(cmd, root, stack);
 					}
 					long indirectOffset = (long)passBase * INDIRECT_STRIDE;
+					// GPU LOD pass also bounds the transparent draw by the select count (visibleCount[3 + countIndex]);
+					// compacted passes use the visible count cull writes into visibleCount[countIndex].
+					boolean indirectCount = compact || (gpuLod && TRANS_INDIRECT_COUNT);
+					long countOffset = (compact ? (long)countIndex : (long)(3 + countIndex)) * 4L;
 					if (useMesh)
 					{
-						if (compact)
+						if (indirectCount)
 						{
 							EXTMeshShader.vkCmdDrawMeshTasksIndirectCountEXT(cmd, indirectBuf.vkBuffer(), indirectOffset,
-									countBuf.vkBuffer(), (long)countIndex * 4L, passCount, INDIRECT_STRIDE);
+									countBuf.vkBuffer(), countOffset, passCount, INDIRECT_STRIDE);
 						}
 						else
 						{
@@ -1494,10 +1500,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					else
 					{
 						VK12.vkCmdBindIndexBuffer(cmd, drawIndexBuffer, 0L, VK12.VK_INDEX_TYPE_UINT32);
-						if (compact)
+						if (indirectCount)
 						{
 							VK12.vkCmdDrawIndexedIndirectCount(cmd, indirectBuf.vkBuffer(), indirectOffset,
-									countBuf.vkBuffer(), (long)countIndex * 4L, passCount, INDIRECT_STRIDE);
+									countBuf.vkBuffer(), countOffset, passCount, INDIRECT_STRIDE);
 						}
 						else
 						{
@@ -3017,7 +3023,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private void pushCullData(VkCommandBuffer cmd, int passBase, int passCount, int countIndex, boolean compact,
+	private void pushCullData(VkCommandBuffer cmd, int passBase, int passCount, int countIndex, int compactMode,
 			int hItems, int hIndirect, int hVisibleCount, MemoryStack stack)
 	{
 		ByteBuffer push = stack.malloc(CULL_PUSH_DATA_BYTES).order(ByteOrder.nativeOrder());
@@ -3028,7 +3034,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		push.putInt(passBase);
 		push.putInt(passCount);
 		push.putInt(countIndex);
-		push.putInt(compact ? 1 : 0);
+		push.putInt(compactMode);
 		RawVkPushData.putHandle(push, 112, hItems);
 		RawVkPushData.putHandle(push, 120, hIndirect);
 		RawVkPushData.putHandle(push, 128, hVisibleCount);

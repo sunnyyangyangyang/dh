@@ -23,6 +23,8 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             (*indirect)[zeroBase + 3u] = 0u;
             (*indirect)[zeroBase + 4u] = cull.itemBase + local;
         }
+        // compact == 2: GPU transparent pass; the draw count comes from the select
+        // pass (visibleCount[3 + countIndex]), so trailing commands are never read.
         return;
     }
     uint itemIndex = cull.itemBase + local;
@@ -62,7 +64,7 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     uint indexCount = visible ? uint(item.minIndexCount.w) : 0u;
-    if (cull.compact != 0u)
+    if (cull.compact == 1u)
     {
         if (visible)
         {
