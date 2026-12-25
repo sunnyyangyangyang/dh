@@ -38,6 +38,9 @@ public final class RawVkDebugDump
 	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", "15"));
 	/** optional fixed camera position "x,y,z" for parity runs (-Drawvk.lockPos=...) */
 	private static final double[] LOCK_POS = parseLockPos(System.getProperty("rawvk.lockPos"));
+	/** optional forward flight speed in blocks per client tick (-Drawvk.lockFlySpeed=...), for moving-load tests */
+	private static final double LOCK_FLY_SPEED = Double.parseDouble(System.getProperty("rawvk.lockFlySpeed", "0"));
+	private static int flyTicks = 0;
 	/** optional fixed time of day for parity runs (-Drawvk.lockTime=6000); disabled when unset */
 	private static final String LOCK_TIME_PROP = System.getProperty("rawvk.lockTime");
 	private static final long LOCK_TIME = LOCK_TIME_PROP != null ? Long.parseLong(LOCK_TIME_PROP) : Long.MIN_VALUE;
@@ -141,7 +144,19 @@ public final class RawVkDebugDump
 			}
 			lockHasPos = true;
 			LOGGER.info("[rawvk] lock view pos=" + lockX + "," + lockY + "," + lockZ
-					+ " yaw=" + LOCK_YAW + " pitch=" + LOCK_PITCH);
+					+ " yaw=" + LOCK_YAW + " pitch=" + LOCK_PITCH
+					+ (LOCK_FLY_SPEED != 0.0 ? " flySpeed=" + LOCK_FLY_SPEED + " blocks/tick" : ""));
+		}
+		if (LOCK_FLY_SPEED != 0.0)
+		{
+			double yawRad = Math.toRadians(LOCK_YAW);
+			lockX += -Math.sin(yawRad) * LOCK_FLY_SPEED;
+			lockZ += Math.cos(yawRad) * LOCK_FLY_SPEED;
+			flyTicks++;
+			if (flyTicks == 1 || flyTicks % 100 == 0)
+			{
+				LOGGER.info("[rawvk] lock flight tick=" + flyTicks + " pos=" + lockX + "," + lockY + "," + lockZ);
+			}
 		}
 		player.setPos(lockX, lockY, lockZ);
 		player.setDeltaMovement(0.0, 0.0, 0.0);
