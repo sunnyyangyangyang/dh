@@ -65,7 +65,7 @@ public final class RawVkGpuMesher
 	public static final int MAX_SLOTS = 2048;
 	public static final int SLAB_RECORDS = 720896;
 	public static final int SLAB_PAGES = SLAB_RECORDS / PAGE_RECORDS;
-	public static final int MAX_SLABS = 32;
+	public static final int MAX_SLABS = 44;
 	public static final int MAX_PAGES = MAX_SLABS * SLAB_PAGES;
 	/** Per-slot layout: 3 pass counts, 3 spare, 3 pass minY, 3 pass maxY, 4 spare words. */
 	public static final int SLOT_COUNTER_WORDS = 16;
@@ -692,6 +692,8 @@ public final class RawVkGpuMesher
 	}
 
 	static GpuMeshJob latest(long pos) { return LATEST.get(pos); }
+	/** True when a GPU mesh job for pos is queued or not yet registered in the renderer slot map. */
+	public static boolean hasPendingMeshJob(long pos) { return LATEST.containsKey(Long.valueOf(pos)); }
 	static void removeLatest(long pos, long sequence)
 	{
 		LATEST.computeIfPresent(pos, (k, v) -> (v.sequence <= sequence) ? null : v);

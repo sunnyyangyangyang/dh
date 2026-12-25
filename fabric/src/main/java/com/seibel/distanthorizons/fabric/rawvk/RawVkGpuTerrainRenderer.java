@@ -190,7 +190,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
 	private static final int MAX_RECORD_SLOTS = 4096;
-	private static final int HEAP_STORAGE_BUFFERS = 128;
+	private static final int HEAP_STORAGE_BUFFERS = 160;
 	// keep under the 1 MiB maxResourceHeapSize reported by RADV (3 passes * 4096 wrappers)
 	private static final int HEAP_SAMPLED_IMAGES = 3 * MAX_RECORD_SLOTS + 8;
 	private static final int HEAP_SAMPLERS = 16;
@@ -2363,6 +2363,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		LodRenderSection section = quadNode != null ? quadNode.value : null;
 		LodBufferContainer container = section != null ? section.renderBufferContainer : null;
 		boolean hasContainer = container != null && container.buffersUploaded;
+		if (hasContainer && !this.meshSections.containsKey(Long.valueOf(pos)) && RawVkGpuMesher.hasPendingMeshJob(pos))
+		{
+			// A GPU mesh job is still queued; don't expose the empty placeholder container as
+			// renderable yet (it would mask fallback coverage and leave a one-frame hole).
+			hasContainer = false;
+		}
 
 		int[] childSlots = { -1, -1, -1, -1 };
 		boolean hasAnyChild = false;
@@ -3049,6 +3055,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 			LodBufferContainer container = section.renderBufferContainer;
 			boolean hasContainer = container != null && container.buffersUploaded;
+			if (hasContainer && !this.meshSections.containsKey(Long.valueOf(quadNode.sectionPos)) && RawVkGpuMesher.hasPendingMeshJob(quadNode.sectionPos))
+			{
+				hasContainer = false;
+			}
 
 			int[] childIndices = { -1, -1, -1, -1 };
 			for (int i = 0; i < 4; i++)
