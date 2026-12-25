@@ -59,6 +59,10 @@ public class BlazeVertexBufferWrapper implements IDhApiVertexBufferWrapper
 	
 	public int indexCount = -1;
 	public boolean uploaded = false;
+	/** Local (section-relative) Y bounds scanned from the uploaded 32-byte quad records. */
+	public int minBlockY = Integer.MAX_VALUE;
+	public int maxBlockY = Integer.MIN_VALUE;
+	public boolean hasBlockYBounds() { return this.minBlockY != Integer.MAX_VALUE && this.minBlockY <= this.maxBlockY; }
 	
 	
 	private GpuBuffer indexGpuBuffer = null;
@@ -124,6 +128,7 @@ public class BlazeVertexBufferWrapper implements IDhApiVertexBufferWrapper
 		// 4 vertices per face, but 6 indices (IE 2 triangles) per face, aka need to multiply by 1.5
 		this.indexCount = (int)(vertexCount * 1.5);
 		this.uploaded = true;
+		this.computeBlockYBounds(vertexBuffer);
 		
 		
 		
@@ -156,6 +161,52 @@ public class BlazeVertexBufferWrapper implements IDhApiVertexBufferWrapper
 			ByteBuffer lastRow = vertexBuffer.slice(lastRowStart, lastRowTexelCount * texelByteSize);
 			this.recordTexture.writeToTexture(lastRow, /*destinationX*/ 0, fullRowCount, /*mipLevel*/ 0, lastRowTexelCount, /*height*/ 1);
 		}
+	}
+
+	/** Scans the 32-byte record buffer for conservative local Y bounds (same rules as terrain_mesh.slang). */
+	private void computeBlockYBounds(ByteBuffer vertexBuffer)
+	{
+		int min = Integer.MAX_VALUE;
+		int max = Integer.MIN_VALUE;
+		int base = vertexBuffer.position();
+		int limit = vertexBuffer.limit();
+		for (int off = base; off + 32 <= limit; off += 32)
+		{
+			int w0 = vertexBuffer.getInt(off);
+			int w2 = vertexBuffer.getInt(off + 8);
+			int w5 = vertexBuffer.getInt(off + 20);
+			int w7 = vertexBuffer.getInt(off + 28);
+			int y = (w0 >>> 16) & 0xFFFF;
+			int dirFlags = (w7 >>> 8) & 0xFF;
+			boolean isModel = (dirFlags & 0x08) != 0;
+			int dir = dirFlags & 0x07;
+			int lo;
+			int hi;
+			if (isModel)
+			{
+				// 256th-block corners + signed 10-bit plant offsets + water lowering
+				lo = y - 2;
+				hi = y + 3;
+			}
+			else
+			{
+				int height = (w2 >>> 16) & 0xFFFF;
+				lo = y;
+				hi = y;
+				if (dir == 1)
+				{
+					if (w5 != 0) { lo = y - 1; }
+				}
+				else if (dir >= 2)
+				{
+					hi = y + height;
+				}
+			}
+			if (lo < min) { min = lo; }
+			if (hi > max) { max = hi; }
+		}
+		this.minBlockY = min;
+		this.maxBlockY = max;
 	}
 	
 	@Override 

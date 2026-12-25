@@ -32,10 +32,12 @@ static const int OFF_TRANSPARENT = 10240;
 static const int SLOT_RECORDS = 11264;
 static const int SLAB_SLOTS = 64;
 static const int SLAB_RECORDS = 720896;
-static const int SLOT_COUNTER_WORDS = 8;
-static const uint CONTROL_BASE_WORD = 16384u;
-static const uint OVERFLOW_CURSOR_WORD = 16384u;
-static const uint OVERFLOW_LOST_WORD = 16387u;
+static const int SLOT_COUNTER_WORDS = 16;
+static const int SLOT_MIN_Y_WORD = 6;
+static const int SLOT_MAX_Y_WORD = 9;
+static const uint CONTROL_BASE_WORD = 32768u;
+static const uint OVERFLOW_CURSOR_WORD = 32768u;
+static const uint OVERFLOW_LOST_WORD = 32771u;
 static const int GRID = 66;
 static const int SET_WORDS = 24;
 static const int MODEL_WORDS = 12;
@@ -278,6 +280,12 @@ int toRgbaWord(int c)
 int packLight(int sky, int block) { return (sky & 15) | ((block & 15) << 4); }
 
 // ---------------- record emission ----------------
+// Per-thread local-Y bounds accumulators for each pass (0 opaque, 1 noSSAO, 2 transparent).
+static int gPassMinY[3];
+static int gPassMaxY[3];
+groupshared int gGroupMinY[3 * 64];
+groupshared int gGroupMaxY[3 * 64];
+
 void emitRecord(int pass, uint4 firstWords, uint4 lastWords)
 {
     DescriptorHandle<RWStructuredBuffer<uint>> counts = (DescriptorHandle<RWStructuredBuffer<uint>>)mp.meshCounts;
@@ -376,12 +384,27 @@ void emitBoxQuad(int dir, int x, int y, int z, int widthEW, int widthNSH, int co
     int w6 = (blockId & 0xFFFFFF) | (material << 24);
     int dirFlags = dir | (usesModelUv ? 16 : 0);
     int w7 = packLight(skyLight, blockLight) | (dirFlags << 8);
+    int quadMinY = y;
+    int quadMaxY = y;
+    if (dir >= 2)
+    {
+        quadMaxY = y + widthNSH;
+    }
+    else if (dir == 1 && topDrops != 0)
+    {
+        quadMinY = y - 1;
+    }
+    gPassMinY[pass] = min(gPassMinY[pass], quadMinY);
+    gPassMaxY[pass] = max(gPassMaxY[pass], quadMaxY);
     emitRecord(pass, uint4(w0, w1, w2, w3), uint4(w4, cornerDrops, w6, w7));
 }
 void emitModelRecord(int pass, int x, int y, int z, int color, int tileId, int material, int blockId,
         int skyLight, int blockLight, int direction, int topDrops, int offX, int offY, int offZ,
         int modelTableIndex, bool isFlatNearSide)
 {
+    // Conservative model bounds: 256th-block corners + signed 10-bit plant offsets + water lowering.
+    gPassMinY[pass] = min(gPassMinY[pass], y - 2);
+    gPassMaxY[pass] = max(gPassMaxY[pass], y + 3);
     int cornerDrops = 0;
     if (topDrops != 0)
     {
@@ -993,75 +1016,118 @@ void buildBox(int rx, int rz, int localX, int minY, int localZ, int blockWidth, 
 // ---------------- main ----------------
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID)
+void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID)
 {
     int tid = int(dispatchThreadId.x);
+    int lane = int(groupThreadId.x);
     int relX = tid & 63;
     int relZ = tid >> 6;
-    if (tid >= 4096) { return; }
-    if (!colPresent(relX, relZ)) { return; }
-    int slices = verticalSlices();
-    if (slices <= 0) { return; }
-    DPoint first = pointData(relX, relZ, 0);
-    if (!doesExist(first) || hasZeroHeight(first)) { return; }
-    int blockWidth = hdrI(H_BLOCK_WIDTH);
-    int localX = relX * blockWidth;
-    int localZ = relZ * blockWidth;
-    bool modelsInColumn = colModels(relX, relZ);
-    bool lowerFluid = flagOn(F_LOWER_FLUID);
-    int waterSet = hdrI(H_WATER_SET);
-    int waterBlockId = hdrI(H_WATER_BLOCK_ID);
-    for (int i = 0; i < slices; i++)
+    for (int p = 0; p < 3; p++)
     {
-        DPoint data = pointData(relX, relZ, i);
-        if (hasZeroHeight(data) || !doesExist(data)) { break; }
-        int minY = getYMin(data);
-        int pointMaxY = getYMax(data);
-        int blockMaxY = pointMaxY - minY;
-        if (blockMaxY == 0) { continue; }
-        if (blockMaxY < 0) { break; }
-        DPoint topData = (i - 1) >= 0 ? pointData(relX, relZ, i - 1) : zeroPoint();
-        DPoint bottomData = (i + 1) < slices ? pointData(relX, relZ, i + 1) : colVoid(relX, relZ);
-        if (!doesExist(bottomData)) { bottomData = colVoid(relX, relZ); }
-        int material = getMaterial(data);
-        int skyLight = getLightSky(data);
-        int blockLight = getLightBlock(data);
-        int blockId = pointBlockId(relX, relZ, i);
-        int renderSet = pointSetIndex(relX, relZ, i);
-        if (renderSet == 0xFFFF) { renderSet = -1; }
-        int modelSet = -1;
-        if (modelsInColumn && renderSet >= 0 && setModelCount(renderSet) > 0) { modelSet = renderSet; }
-        int faceSet = renderSet;
-        if (modelSet >= 0 && setWaterlogged(modelSet)) { faceSet = waterSet; }
-        int topSet = -1;
-        int bottomSet = -1;
-        if (modelsInColumn)
+        gPassMinY[p] = 0x7FFFFFFF;
+        gPassMaxY[p] = int(0x80000000);
+    }
+    bool active = tid < 4096 && colPresent(relX, relZ);
+    int slices = active ? verticalSlices() : 0;
+    if (active && slices > 0)
+    {
+        DPoint first = pointData(relX, relZ, 0);
+        if (doesExist(first) && !hasZeroHeight(first))
         {
-            if (i > 0)
+            int blockWidth = hdrI(H_BLOCK_WIDTH);
+            int localX = relX * blockWidth;
+            int localZ = relZ * blockWidth;
+            bool modelsInColumn = colModels(relX, relZ);
+            bool lowerFluid = flagOn(F_LOWER_FLUID);
+            int waterSet = hdrI(H_WATER_SET);
+            int waterBlockId = hdrI(H_WATER_BLOCK_ID);
+            for (int i = 0; i < slices; i++)
             {
-                int si = pointSetIndex(relX, relZ, i - 1);
-                if (si != 0xFFFF) { topSet = si; }
-            }
-            if ((i + 1) < slices && doesExist(pointData(relX, relZ, i + 1)))
-            {
-                int si = pointSetIndex(relX, relZ, i + 1);
-                if (si != 0xFFFF) { bottomSet = si; }
+                DPoint data = pointData(relX, relZ, i);
+                if (hasZeroHeight(data) || !doesExist(data)) { break; }
+                int minY = getYMin(data);
+                int pointMaxY = getYMax(data);
+                int blockMaxY = pointMaxY - minY;
+                if (blockMaxY == 0) { continue; }
+                if (blockMaxY < 0) { break; }
+                DPoint topData = (i - 1) >= 0 ? pointData(relX, relZ, i - 1) : zeroPoint();
+                DPoint bottomData = (i + 1) < slices ? pointData(relX, relZ, i + 1) : colVoid(relX, relZ);
+                if (!doesExist(bottomData)) { bottomData = colVoid(relX, relZ); }
+                int material = getMaterial(data);
+                int skyLight = getLightSky(data);
+                int blockLight = getLightBlock(data);
+                int blockId = pointBlockId(relX, relZ, i);
+                int renderSet = pointSetIndex(relX, relZ, i);
+                if (renderSet == 0xFFFF) { renderSet = -1; }
+                int modelSet = -1;
+                if (modelsInColumn && renderSet >= 0 && setModelCount(renderSet) > 0) { modelSet = renderSet; }
+                int faceSet = renderSet;
+                if (modelSet >= 0 && setWaterlogged(modelSet)) { faceSet = waterSet; }
+                int topSet = -1;
+                int bottomSet = -1;
+                if (modelsInColumn)
+                {
+                    if (i > 0)
+                    {
+                        int si = pointSetIndex(relX, relZ, i - 1);
+                        if (si != 0xFFFF) { topSet = si; }
+                    }
+                    if ((i + 1) < slices && doesExist(pointData(relX, relZ, i + 1)))
+                    {
+                        int si = pointSetIndex(relX, relZ, i + 1);
+                        if (si != 0xFFFF) { bottomSet = si; }
+                    }
+                }
+                int topDrops = 0;
+                if (lowerFluid && isFluidData(data)) { topDrops = createCornerDrop(relX, relZ, i, data); }
+                int color = applyColorSettings(getColor(data), saturation(), brightness());
+                int rawColor = getColor(data);
+                if (modelSet >= 0)
+                {
+                    bool waterlogged = setWaterlogged(modelSet);
+                    int modelColor = waterlogged ? colorSetAlpha(color, 255) : color;
+                    emitModels(relX, relZ, localX, localZ, minY, pointMaxY, modelSet, material, blockId,
+                            skyLight, blockLight, modelColor, topDrops, topData, bottomData, topSet, bottomSet);
+                    if (!waterlogged) { continue; }
+                }
+                int boxBlockId = (modelSet >= 0) ? waterBlockId : blockId;
+                buildBox(relX, relZ, localX, minY, localZ, blockWidth, blockMaxY, color, data, topData, bottomData,
+                        faceSet, material, boxBlockId, skyLight, blockLight, topSet, bottomSet, topDrops, modelSet);
             }
         }
-        int topDrops = 0;
-        if (lowerFluid && isFluidData(data)) { topDrops = createCornerDrop(relX, relZ, i, data); }
-        int color = applyColorSettings(getColor(data), saturation(), brightness());
-        int rawColor = getColor(data);
-        if (modelSet >= 0)
+    }
+
+    for (int p = 0; p < 3; p++)
+    {
+        gGroupMinY[p * 64 + lane] = gPassMinY[p];
+        gGroupMaxY[p * 64 + lane] = gPassMaxY[p];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (int offset = 32; offset > 0; offset >>= 1)
+    {
+        for (int p = 0; p < 3; p++)
         {
-            bool waterlogged = setWaterlogged(modelSet);
-            int modelColor = waterlogged ? colorSetAlpha(color, 255) : color;
-            emitModels(relX, relZ, localX, localZ, minY, pointMaxY, modelSet, material, blockId,
-                    skyLight, blockLight, modelColor, topDrops, topData, bottomData, topSet, bottomSet);
-            if (!waterlogged) { continue; }
+            if (lane < offset)
+            {
+                gGroupMinY[p * 64 + lane] = min(gGroupMinY[p * 64 + lane], gGroupMinY[p * 64 + lane + offset]);
+                gGroupMaxY[p * 64 + lane] = max(gGroupMaxY[p * 64 + lane], gGroupMaxY[p * 64 + lane + offset]);
+            }
         }
-        int boxBlockId = (modelSet >= 0) ? waterBlockId : blockId;
-        buildBox(relX, relZ, localX, minY, localZ, blockWidth, blockMaxY, color, data, topData, bottomData,
-                faceSet, material, boxBlockId, skyLight, blockLight, topSet, bottomSet, topDrops, modelSet);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0)
+    {
+        DescriptorHandle<RWStructuredBuffer<int>> counts = (DescriptorHandle<RWStructuredBuffer<int>>)mp.meshCounts;
+        uint slotBase = mp.slot * uint(SLOT_COUNTER_WORDS);
+        for (int p = 0; p < 3; p++)
+        {
+            int mn = gGroupMinY[p * 64];
+            int mx = gGroupMaxY[p * 64];
+            if (mn <= mx)
+            {
+                InterlockedMin((*counts)[slotBase + uint(SLOT_MIN_Y_WORD + p)], mn);
+                InterlockedMax((*counts)[slotBase + uint(SLOT_MAX_Y_WORD + p)], mx);
+            }
+        }
     }
 }
