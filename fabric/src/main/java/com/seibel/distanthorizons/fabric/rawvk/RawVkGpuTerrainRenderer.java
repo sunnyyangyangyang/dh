@@ -143,6 +143,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	/** Incremental GPU scene updates; -Drawvk.incrementalScene=false rebuilds the full scene on every change. */
 	private static final boolean INCREMENTAL_SCENE_ENABLED = !"false".equals(System.getProperty("rawvk.incrementalScene", "true"));
 	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
+	/** Optional HZB cull statistics (atomic counters in count buffer words 6..14); -Drawvk.hzbStats=true. */
+	private static final boolean HZB_STATS = Boolean.getBoolean("rawvk.hzbStats");
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
 	private static final int MAX_ITEMS = 65536;
@@ -318,6 +320,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private long sceneIncrementalUpdates = 0L;
 	private long sceneEventsApplied = 0L;
 	private int sceneHzbFrames = 0;
+	private final long[] hzbStatsTotals = new long[9];
+	private int hzbStatsFrames = 0;
 	private int sceneTreeCenterX = Integer.MIN_VALUE;
 	private int sceneTreeCenterZ = Integer.MIN_VALUE;
 	private int sceneTreeDiameter = -1;
@@ -1045,6 +1049,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				this.frameCounter++;
 				this.frameSlotIndex = Math.floorMod(this.frameCounter, FRAME_SLOTS);
+				if (HZB_STATS)
+				{
+					long countPtr = this.countBuffers[this.frameSlotIndex].mappedPointer();
+					for (int i = 0; i < 9; i++)
+					{
+						this.hzbStatsTotals[i] += MemoryUtil.memGetInt(countPtr + (long) (6 + i) * 4L) & 0xFFFFFFFFL;
+						MemoryUtil.memPutInt(countPtr + (long) (6 + i) * 4L, 0);
+					}
+					this.hzbStatsFrames++;
+				}
 				this.resourceHeap.reclaim(this.frameCounter);
 				this.samplerHeap.reclaim(this.frameCounter);
 				for (int i = this.retiredHzb.size() - 1; i >= 0; i--)
@@ -2746,6 +2760,25 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					+ " fullRebuilds=" + this.sceneFullRebuilds + " hzbOpaque=" + this.sceneHzbFrames + "/240"
 					+ " meshPending=" + RawVkGpuMesher.PENDING.size());
 			this.sceneHzbFrames = 0;
+			if (HZB_STATS && this.hzbStatsFrames > 0)
+			{
+				StringBuilder sb = new StringBuilder("[rawvk] hzb stats avg/frame (frames=" + this.hzbStatsFrames + "): ");
+				String[] names = { "opaque", "nosa", "trans" };
+				for (int pass = 0; pass < 3; pass++)
+				{
+					long total = this.hzbStatsTotals[pass * 3] / this.hzbStatsFrames;
+					long frustum = this.hzbStatsTotals[pass * 3 + 1] / this.hzbStatsFrames;
+					long hzb = this.hzbStatsTotals[pass * 3 + 2] / this.hzbStatsFrames;
+					double pct = total > 0 ? (1000.0 * hzb / total) : 0.0;
+					if (pass > 0) sb.append(" | ");
+					sb.append(names[pass]).append(" items=").append(total).append(" frustumCulled=").append(frustum)
+							.append(" hzbCulled=").append(hzb).append(" hzbPct=").append(Math.round(pct) / 10.0)
+							.append(" visible=").append(total - frustum - hzb);
+				}
+				LOGGER.info(sb.toString());
+				Arrays.fill(this.hzbStatsTotals, 0L);
+				this.hzbStatsFrames = 0;
+			}
 		}
 	}
 
@@ -2987,7 +3020,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		RawVkPushData.putHandle(push, 120, hIndirect);
 		RawVkPushData.putHandle(push, 128, hVisibleCount);
 		push.putInt(136, this.meshShaderUsable ? 1 : 0);
-		push.putInt(140, 0);
+		push.putInt(140, HZB_STATS ? 1 : 0);
 		ByteBuffer matrixSlice = push.duplicate().order(ByteOrder.nativeOrder());
 		matrixSlice.position(144);
 		matrixSlice.limit(208);

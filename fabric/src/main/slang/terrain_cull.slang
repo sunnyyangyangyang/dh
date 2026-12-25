@@ -33,9 +33,19 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             break;
         }
     }
-    if (visible && hzbOccluded(boundsMin, boundsMax))
+    bool frustumVisible = visible;
+    if (frustumVisible && hzbOccluded(boundsMin, boundsMax))
     {
         visible = false;
+    }
+    if (cull.statsEnabled != 0u)
+    {
+        uint statsBase = 6u + cull.countIndex * 3u;
+        InterlockedAdd((*visibleCount)[statsBase + 0u], 1u);
+        if (!visible)
+        {
+            InterlockedAdd((*visibleCount)[statsBase + (frustumVisible ? 2u : 1u)], 1u);
+        }
     }
 
     uint indexCount = visible ? uint(item.minIndexCount.w) : 0u;
