@@ -8,7 +8,7 @@ JAVA_HOME="${JAVA_HOME:?Set JAVA_HOME to a JDK 25 installation}"
 GRADLE_USER_HOME="${GRADLE_USER_HOME:-/tmp/dh-gradle-home}"
 SLANGC="${SLANGC:?Set SLANGC to the slangc binary}"
 OUT="${RAWVK_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/rawvk-parity.XXXXXX")}"
-FRAMES="${RAWVK_PARITY_FRAMES:-300}"
+FRAMES="${RAWVK_PARITY_FRAMES:-800}"
 VVL="${RAWVK_PARITY_VVL:-0}"
 export JAVA_HOME GRADLE_USER_HOME
 
@@ -34,7 +34,7 @@ run_client() {
   local extra_args="$*"
   ./gradlew :fabric:runClient \
     -PdhSlangc="$SLANGC" \
-    -Drawvk.lockView=true -Drawvk.lockTime=6000 \
+    -Drawvk.lockView=true -Drawvk.lockTime=6000 -Drawvk.lockWeather=clear \
     -Drawvk.lockPos="$lockpos" -Drawvk.lockYaw="$yaw" -Drawvk.lockPitch="$pitch" \
     -Drawvk.dumpAt="$FRAMES" -Drawvk.autoExit=true \
     --args="$extra_args" --console=plain > "$log" 2>&1
