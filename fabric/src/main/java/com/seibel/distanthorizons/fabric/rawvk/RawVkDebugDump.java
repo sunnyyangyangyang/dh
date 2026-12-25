@@ -41,6 +41,9 @@ public final class RawVkDebugDump
 	/** optional fixed time of day for parity runs (-Drawvk.lockTime=6000); disabled when unset */
 	private static final String LOCK_TIME_PROP = System.getProperty("rawvk.lockTime");
 	private static final long LOCK_TIME = LOCK_TIME_PROP != null ? Long.parseLong(LOCK_TIME_PROP) : Long.MIN_VALUE;
+	/** optional fixed weather for parity runs (-Drawvk.lockWeather=clear|rain|thunder); disabled when unset */
+	private static final String LOCK_WEATHER = System.getProperty("rawvk.lockWeather");
+	private static boolean lockWeatherFailedLogged = false;
 	private static int activeFrames = 0;
 	private static boolean dumpRequested = false;
 	private static int framesSinceDump = 0;
@@ -96,6 +99,29 @@ public final class RawVkDebugDump
 								server.createCommandSourceStack().withSuppressedOutput(), "time set " + LOCK_TIME);
 					}
 					catch (Throwable ignored) { }
+				});
+			}
+		}
+		if (LOCK_WEATHER != null && mc.hasSingleplayerServer())
+		{
+			var server = mc.getSingleplayerServer();
+			if (server != null)
+			{
+				server.execute(() ->
+				{
+					try
+					{
+						server.getCommands().performPrefixedCommand(
+								server.createCommandSourceStack().withSuppressedOutput(), "weather " + LOCK_WEATHER);
+					}
+					catch (Throwable t)
+					{
+						if (!lockWeatherFailedLogged)
+						{
+							lockWeatherFailedLogged = true;
+							LOGGER.warn("[rawvk] lockWeather command failed: " + t.getMessage());
+						}
+					}
 				});
 			}
 		}
