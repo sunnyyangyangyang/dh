@@ -59,20 +59,44 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             uint slot;
             InterlockedAdd((*visibleCount)[cull.countIndex], 1u, slot);
             uint base = (cull.itemBase + slot) * 5u;
-            (*indirect)[base + 0u] = indexCount;
-            (*indirect)[base + 1u] = 1u;
-            (*indirect)[base + 2u] = 0u;
-            (*indirect)[base + 3u] = 0u;
-            (*indirect)[base + 4u] = itemIndex;
+            if (cull.meshOutput != 0u)
+            {
+                uint quads = indexCount / 6u;
+                (*indirect)[base + 0u] = (quads + 31u) / 32u;
+                (*indirect)[base + 1u] = 1u;
+                (*indirect)[base + 2u] = 1u;
+                (*indirect)[base + 3u] = itemIndex;
+                (*indirect)[base + 4u] = 0u;
+            }
+            else
+            {
+                (*indirect)[base + 0u] = indexCount;
+                (*indirect)[base + 1u] = 1u;
+                (*indirect)[base + 2u] = 0u;
+                (*indirect)[base + 3u] = 0u;
+                (*indirect)[base + 4u] = itemIndex;
+            }
         }
     }
     else
     {
         uint base = (cull.itemBase + local) * 5u;
-        (*indirect)[base + 0u] = indexCount;
-        (*indirect)[base + 1u] = indexCount != 0u ? 1u : 0u;
-        (*indirect)[base + 2u] = 0u;
-        (*indirect)[base + 3u] = 0u;
-        (*indirect)[base + 4u] = itemIndex;
+        if (cull.meshOutput != 0u)
+        {
+            uint quads = indexCount / 6u;
+            (*indirect)[base + 0u] = (quads + 31u) / 32u;
+            (*indirect)[base + 1u] = 1u;
+            (*indirect)[base + 2u] = 1u;
+            (*indirect)[base + 3u] = itemIndex;
+            (*indirect)[base + 4u] = 0u;
+        }
+        else
+        {
+            (*indirect)[base + 0u] = indexCount;
+            (*indirect)[base + 1u] = indexCount != 0u ? 1u : 0u;
+            (*indirect)[base + 2u] = 0u;
+            (*indirect)[base + 3u] = 0u;
+            (*indirect)[base + 4u] = itemIndex;
+        }
     }
 }

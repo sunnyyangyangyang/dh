@@ -18,6 +18,9 @@ struct TerrainRoot
     uint2 overflowArena0;
     uint2 overflowArena1;
     uint2 overflowArena2;
+    uint2 meshIndirect;
+    uint meshItemBase;
+    uint meshPad;
 };
 [[vk::push_constant]] TerrainRoot root;
 
