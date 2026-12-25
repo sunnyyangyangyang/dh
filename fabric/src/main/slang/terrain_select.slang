@@ -31,7 +31,7 @@ float sceneNodeDistance(int nodeIndex)
 {
     SceneNode node = getSceneNode(nodeIndex);
     float dx = float(node.centerDetail.x - select.player.x);
-    float dz = float(node.centerDetail.y - select.player.z);
+    float dz = float(node.centerDetail.y - select.player.y);
     return sqrt(dx * dx + dz * dz);
 }
 
@@ -136,7 +136,7 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         int nodeIndex = stack[--sp];
         SceneNode node = getSceneNode(nodeIndex);
         float dx = float(node.centerDetail.x - select.player.x);
-        float dz = float(node.centerDetail.y - select.player.z);
+        float dz = float(node.centerDetail.y - select.player.y);
         float dist = max(sqrt(dx * dx + dz * dz), 0.0001);
         int rawDetail = int(log(dist / select.drop.x) / select.drop.y);
         int expectedDetail = min(max(rawDetail, select.params1.x), select.params1.y) + select.params1.z;
