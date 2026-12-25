@@ -52,7 +52,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
@@ -137,6 +140,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean GPU_MESH_ENABLED = !"false".equals(System.getProperty("rawvk.gpuMesh", "true"));
 	/** VK_EXT_mesh_shader terrain draw path; -Drawvk.meshShader=false keeps the indexed vertex path. */
 	private static final boolean MESH_SHADER_ENABLED = !"false".equals(System.getProperty("rawvk.meshShader", "true"));
+	/** Incremental GPU scene updates; -Drawvk.incrementalScene=false rebuilds the full scene on every change. */
+	private static final boolean INCREMENTAL_SCENE_ENABLED = !"false".equals(System.getProperty("rawvk.incrementalScene", "true"));
+	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
 	private static final int MAX_ITEMS = 65536;
@@ -145,6 +151,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int SCENE_SLOTS = 4;
 	private static final int SCENE_NODE_BYTES = 96;
 	private static final int SCENE_WRAPPER_BYTES = 16;
+	private static final int SCENE_NODE_WORDS = 24;
+	private static final int SCENE_WRAPPER_WORDS = 4;
 	private static final int SELECT_PUSH_DATA_BYTES = 168;
 	private static final int CULL_PUSH_DATA_BYTES = 232;
 	private static final int HZB_PUSH_DATA_BYTES = 48;
@@ -232,6 +240,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	/** set by LodRenderSection mixins whenever a section's uploaded buffers appear, change, or are closed. */
 	private static volatile boolean SCENE_DIRTY = true;
 	public static void markSceneDirty() { SCENE_DIRTY = true; }
+	/** queues one section pos for an incremental GPU scene update (called from any thread). */
+	public static void markSectionChanged(long pos) { SCENE_EVENTS.add(Long.valueOf(pos)); }
 
 	private int frameIndexMod8 = 0;
 	private int frameCounter = 0;
@@ -286,6 +296,32 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private final int[] sceneRoots = new int[16];
 	private long sceneIndexBuffer = 0L;
 	private boolean useGpuLodThisFrame = false;
+	// canonical host scene state for incremental updates (stable node slots + wrapper ranges)
+	private static final ConcurrentLinkedQueue<Long> SCENE_EVENTS = new ConcurrentLinkedQueue<>();
+	private final int[] sceneNodeWords = new int[MAX_SCENE_NODES * SCENE_NODE_WORDS];
+	private final long[] sceneNodePositions = new long[MAX_SCENE_NODES];
+	private final boolean[] sceneNodeAllocated = new boolean[MAX_SCENE_NODES];
+	private final HashMap<Long, Integer> sceneNodeByPos = new HashMap<>();
+	private final int[] sceneNodeFree = new int[MAX_SCENE_NODES];
+	private int sceneNodeFreeCount = 0;
+	private int sceneNodeHighWater = 0;
+	private int sceneNodeUsedCount = 0;
+	private final int[][] sceneWrapperWords = {
+			new int[MAX_RECORD_SLOTS * SCENE_WRAPPER_WORDS],
+			new int[MAX_RECORD_SLOTS * SCENE_WRAPPER_WORDS],
+			new int[MAX_RECORD_SLOTS * SCENE_WRAPPER_WORDS] };
+	private final int[] sceneWrapperBump = new int[3];
+	@SuppressWarnings("unchecked")
+	private final ArrayList<int[]>[] sceneWrapperFree = new ArrayList[] { new ArrayList<>(), new ArrayList<>(), new ArrayList<>() };
+	private final int[] sceneNodeScratch = new int[SCENE_NODE_WORDS];
+	private long sceneFullRebuilds = 0L;
+	private long sceneIncrementalUpdates = 0L;
+	private long sceneEventsApplied = 0L;
+	private int sceneHzbFrames = 0;
+	private int sceneTreeCenterX = Integer.MIN_VALUE;
+	private int sceneTreeCenterZ = Integer.MIN_VALUE;
+	private int sceneTreeDiameter = -1;
+	private int sceneTreeRootDetail = -1;
 
 	// persistent descriptor caches (device-local descriptor heap)
 	private RawVkDescriptorCache.StorageSlot modelTableSlot = null;
@@ -486,6 +522,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 		}
 		SCENE_DIRTY = true;
+		SCENE_EVENTS.clear();
+		this.resetSceneCanonical();
 		this.sceneUsable = false;
 		this.sceneRebuiltOnce = false;
 		this.useGpuLodThisFrame = false;
@@ -1020,6 +1058,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				}
 				if (this.frameCounter % 30L == 0L)
 				{
+					this.recordTextureCache.markUsed(this.collectSceneRecordHandles(), this.frameCounter);
 					this.recordTextureCache.prune(this.resourceHeap, this.frameCounter);
 				}
 				this.frameItemCount = 0;
@@ -1028,6 +1067,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.timestampSlot = this.timestamps != null ? this.timestamps.beginFrame(this.frameCounter) : -1;
 				this.timestampSlotReset = false;
 				this.prepareGpuLodSelection(renderEventParam);
+				if (VALIDATE_SCENE && this.frameCounter > 0 && this.frameCounter % 60L == 0L && this.sceneUsable)
+				{
+					this.validateSceneCanonical(((RenderParam) (apiRenderEventParam)).renderBufferHandler.lodQuadTree);
+				}
+				this.logSceneStatsIfDue();
 			}
 
 			IProfilerWrapper profiler = renderEventParam.profiler;
@@ -1520,6 +1564,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				this.meshSections.remove(closeEvent.pos);
 				this.retireMeshSlot(entry.slot);
+				markSectionChanged(closeEvent.pos);
 				dirty = true;
 			}
 		}
@@ -1576,13 +1621,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.retireMeshSlot(old.slot);
 			}
 			this.addFrameJob(job, slot, job.inputBaseWord);
+			markSectionChanged(job.pos);
 			dirty = true;
 		}
 		this.ensureMeshOverflowCapacity();
-		if (dirty)
-		{
-			markSceneDirty();
-		}
 	}
 
 	private void addFrameJob(RawVkGpuMesher.GpuMeshJob job, int slot, int baseWord)
@@ -1844,9 +1886,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			return;
 		}
+		if (!this.treeSignatureMatches(tree))
+		{
+			// Quad tree recentering / render-distance changes alter in-bounds status and root layout
+			// without firing section events; force a full scene rebuild so childrenCover stays valid.
+			SCENE_DIRTY = true;
+		}
 		if (SCENE_DIRTY)
 		{
 			SCENE_DIRTY = false;
+			SCENE_EVENTS.clear();
 			this.sceneUsable = false;
 			try
 			{
@@ -1856,6 +1905,36 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				this.sceneUsable = false;
 				LOGGER.warn("[rawvk] GPU LOD scene rebuild failed, falling back to CPU render list: " + t.getMessage());
+			}
+		}
+		else if (!SCENE_EVENTS.isEmpty())
+		{
+			try
+			{
+				if (!INCREMENTAL_SCENE_ENABLED || !this.sceneUsable)
+				{
+					SCENE_EVENTS.clear();
+					this.rebuildGpuScene(renderParams, tree);
+				}
+				else
+				{
+					this.applySceneEvents(tree);
+				}
+			}
+			catch (Throwable t)
+			{
+				LOGGER.warn("[rawvk] incremental GPU scene update failed, rebuilding scene: " + t.getMessage());
+				SCENE_EVENTS.clear();
+				this.sceneUsable = false;
+				try
+				{
+					this.rebuildGpuScene(renderParams, tree);
+				}
+				catch (Throwable rebuildError)
+				{
+					this.sceneUsable = false;
+					LOGGER.warn("[rawvk] GPU LOD scene rebuild failed, falling back to CPU render list: " + rebuildError.getMessage());
+				}
 			}
 		}
 		if (!this.sceneUsable)
@@ -1903,6 +1982,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private void rebuildGpuScene(RenderParam renderParams, LodQuadTree tree)
 	{
 		SceneCollector collector = new SceneCollector(tree, this.meshSections);
+		int[] rootSlots = new int[16];
 		int rootCount = 0;
 		var rootPositions = tree.rootNodePosIterator();
 		while (rootPositions.hasNext())
@@ -1924,7 +2004,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				{
 					throw new IllegalStateException("too many GPU LOD scene roots (>16)");
 				}
-				this.sceneRoots[rootCount++] = rootIndex;
+				rootSlots[rootCount++] = rootIndex;
 			}
 		}
 		if (collector.overflow)
@@ -1932,12 +2012,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			throw new IllegalStateException(collector.overflowReason);
 		}
 
-		this.sceneVersion++;
 		// geometry changed: the previous frame's HZB may no longer match the opaque scene
 		this.hzbBuiltFrame = -1;
-		int slot = Math.floorMod(this.sceneVersion, SCENE_SLOTS);
 		VkDevice vk = this.deviceRef.vkDevice();
-		writeInts(this.sceneNodeBuffers[slot], collector.nodeInts, collector.nodeCount * 24);
 		for (int pass = 0; pass < 3; pass++)
 		{
 			int count = collector.wrapperCount[pass];
@@ -1952,13 +2029,32 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					collector.wrapperInts[pass][i * 4 + 1] = handle;
 				}
 			}
-			writeInts(this.sceneWrapperBuffers[slot][pass], collector.wrapperInts[pass], count * 4);
 		}
-		this.currentSceneSlot = slot;
-		this.sceneNodeCount = collector.nodeCount;
+		this.resetSceneCanonical();
+		for (int i = 0; i < collector.nodeCount; i++)
+		{
+			long pos = collector.nodePositions[i];
+			this.sceneNodePositions[i] = pos;
+			this.sceneNodeByPos.put(Long.valueOf(pos), Integer.valueOf(i));
+			this.sceneNodeAllocated[i] = true;
+			System.arraycopy(collector.nodeInts, i * SCENE_NODE_WORDS, this.sceneNodeWords, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
+		}
+		this.sceneNodeHighWater = collector.nodeCount;
+		this.sceneNodeUsedCount = collector.nodeCount;
+		this.sceneNodeFreeCount = 0;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int count = collector.wrapperCount[pass];
+			this.sceneWrapperBump[pass] = count;
+			System.arraycopy(collector.wrapperInts[pass], 0, this.sceneWrapperWords[pass], 0, count * SCENE_WRAPPER_WORDS);
+		}
 		this.sceneRootCount = rootCount;
+		System.arraycopy(rootSlots, 0, this.sceneRoots, 0, rootCount);
 		this.sceneIndexBuffer = collector.indexBuffer != 0L ? collector.indexBuffer : blazeGlobalIndexBuffer();
 		this.sceneUsable = true;
+		this.sceneFullRebuilds++;
+		this.updateTreeSignature(tree);
+		this.publishSceneSlot();
 		if (!this.sceneRebuiltOnce && collector.nodeCount > 0)
 		{
 			this.sceneRebuiltOnce = true;
@@ -1967,15 +2063,703 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private static void writeInts(RawVkHostBuffer buffer, int[] values, int count)
+
+	// ==================== incremental GPU scene updates ====================
+
+	private void resetSceneCanonical()
 	{
-		if (count <= 0)
+		this.sceneNodeByPos.clear();
+		Arrays.fill(this.sceneNodeAllocated, false);
+		this.sceneNodeFreeCount = 0;
+		this.sceneNodeHighWater = 0;
+		this.sceneNodeUsedCount = 0;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			this.sceneWrapperBump[pass] = 0;
+			this.sceneWrapperFree[pass].clear();
+		}
+		this.sceneRootCount = 0;
+		Arrays.fill(this.sceneRoots, 0);
+		this.sceneNodeCount = 0;
+		this.sceneIndexBuffer = 0L;
+		this.sceneTreeCenterX = Integer.MIN_VALUE;
+		this.sceneTreeCenterZ = Integer.MIN_VALUE;
+		this.sceneTreeDiameter = -1;
+		this.sceneTreeRootDetail = -1;
+	}
+
+	private boolean treeSignatureMatches(LodQuadTree tree)
+	{
+		DhBlockPos2D center = tree.getCenterBlockPos();
+		return center.x == this.sceneTreeCenterX && center.z == this.sceneTreeCenterZ
+				&& tree.diameterInBlocks() == this.sceneTreeDiameter
+				&& tree.treeRootDetailLevel == this.sceneTreeRootDetail;
+	}
+
+	private void updateTreeSignature(LodQuadTree tree)
+	{
+		DhBlockPos2D center = tree.getCenterBlockPos();
+		this.sceneTreeCenterX = center.x;
+		this.sceneTreeCenterZ = center.z;
+		this.sceneTreeDiameter = tree.diameterInBlocks();
+		this.sceneTreeRootDetail = tree.treeRootDetailLevel;
+	}
+
+	private void publishSceneSlot()
+	{
+		this.sceneVersion++;
+		int slot = Math.floorMod(this.sceneVersion, SCENE_SLOTS);
+		for (int i = 0; i < this.sceneNodeHighWater; i++)
+		{
+			if (this.sceneNodeAllocated[i])
+			{
+				writeWords(this.sceneNodeBuffers[slot], this.sceneNodeWords, i * SCENE_NODE_WORDS, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
+			}
+		}
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int count = this.sceneWrapperBump[pass];
+			if (count > 0)
+			{
+				writeWords(this.sceneWrapperBuffers[slot][pass], this.sceneWrapperWords[pass], 0, 0, count * SCENE_WRAPPER_WORDS);
+			}
+		}
+		this.currentSceneSlot = slot;
+		this.sceneNodeCount = this.sceneNodeUsedCount;
+	}
+
+	private void applySceneEvents(LodQuadTree tree)
+	{
+		HashSet<Long> seen = new HashSet<>();
+		boolean changed = false;
+		Long eventPos;
+		while ((eventPos = SCENE_EVENTS.poll()) != null)
+		{
+			if (!seen.add(eventPos))
+			{
+				continue;
+			}
+			if (this.refreshSceneNode(tree, eventPos.longValue(), true))
+			{
+				changed = true;
+			}
+			this.sceneEventsApplied++;
+		}
+		if (changed)
+		{
+			// Selection/geometry changes can make the previous frame's depth pyramid stale
+			// (e.g. parent fallback switching to children); keep HZB conservative and rebuild it.
+			this.hzbBuiltFrame = -1;
+			this.publishSceneSlot();
+			this.sceneIncrementalUpdates++;
+		}
+	}
+
+	private boolean refreshSceneNode(LodQuadTree tree, long startPos, boolean recomputeWrappers)
+	{
+		boolean changed = false;
+		long pos = startPos;
+		boolean wrappers = recomputeWrappers;
+		for (int depth = 0; depth < 64; depth++)
+		{
+			changed |= this.refreshSingleSceneNode(tree, pos, wrappers);
+			long parentPos = DhSectionPos.getParentPos(pos);
+			if (tree.tryGetNode(parentPos) == null && !this.sceneNodeByPos.containsKey(Long.valueOf(parentPos)))
+			{
+				break;
+			}
+			pos = parentPos;
+			wrappers = false;
+		}
+		return changed;
+	}
+
+	private boolean refreshSingleSceneNode(LodQuadTree tree, long pos, boolean recomputeWrappers)
+	{
+		Integer slotObj = this.sceneNodeByPos.get(Long.valueOf(pos));
+		int slot = slotObj != null ? slotObj.intValue() : -1;
+		QuadNode<LodRenderSection> quadNode = tree.tryGetNode(pos);
+		LodRenderSection section = quadNode != null ? quadNode.value : null;
+		LodBufferContainer container = section != null ? section.renderBufferContainer : null;
+		boolean hasContainer = container != null && container.buffersUploaded;
+
+		int[] childSlots = { -1, -1, -1, -1 };
+		boolean hasAnyChild = false;
+		boolean childrenCover = true;
+		for (int i = 0; i < 4; i++)
+		{
+			long childPos = DhSectionPos.getChildByIndex(pos, i);
+			Integer csObj = this.sceneNodeByPos.get(Long.valueOf(childPos));
+			int cs = csObj != null ? csObj.intValue() : -1;
+			childSlots[i] = cs;
+			if (cs >= 0)
+			{
+				hasAnyChild = true;
+				if (!this.sceneNodeCoverable(cs))
+				{
+					childrenCover = false;
+				}
+			}
+			else if (tree.isSectionPosInBounds(childPos))
+			{
+				childrenCover = false;
+			}
+		}
+		boolean exists = hasContainer || hasAnyChild;
+		if (!exists)
+		{
+			if (slot >= 0)
+			{
+				this.removeSceneNodeSlot(slot);
+				return true;
+			}
+			return false;
+		}
+		boolean created = slot < 0;
+		if (created)
+		{
+			slot = this.allocSceneNodeSlot(pos);
+		}
+		int base = slot * SCENE_NODE_WORDS;
+		int[] w = this.sceneNodeScratch;
+		w[0] = DhSectionPos.getCenterBlockPosX(pos);
+		w[1] = DhSectionPos.getCenterBlockPosZ(pos);
+		w[2] = DhSectionPos.getBlockWidth(pos);
+		w[3] = DhSectionPos.getDetailLevel(pos);
+		w[4] = DhSectionPos.getMinCornerBlockX(pos);
+		w[5] = DhSectionPos.getMinCornerBlockZ(pos);
+		w[6] = 0;
+		w[7] = (hasContainer ? 1 : 0) | (childrenCover ? 2 : 0);
+		w[8] = childSlots[0];
+		w[9] = childSlots[1];
+		w[10] = childSlots[2];
+		w[11] = childSlots[3];
+
+		int oldFirst0 = -1;
+		int oldFirst1 = -1;
+		int oldFirst2 = -1;
+		int oldCount0 = 0;
+		int oldCount1 = 0;
+		int oldCount2 = 0;
+		if (!created)
+		{
+			oldFirst0 = this.sceneNodeWords[base + 12];
+			oldCount0 = this.sceneNodeWords[base + 13];
+			oldFirst1 = this.sceneNodeWords[base + 16];
+			oldCount1 = this.sceneNodeWords[base + 17];
+			oldFirst2 = this.sceneNodeWords[base + 20];
+			oldCount2 = this.sceneNodeWords[base + 21];
+		}
+		boolean doWrappers = created || recomputeWrappers;
+		if (doWrappers)
+		{
+			if (!created)
+			{
+				if (oldCount0 > 0) this.freeWrapperRange(0, oldFirst0, oldCount0);
+				if (oldCount1 > 0) this.freeWrapperRange(1, oldFirst1, oldCount1);
+				if (oldCount2 > 0) this.freeWrapperRange(2, oldFirst2, oldCount2);
+			}
+			SectionMeshEntry meshEntry = hasContainer ? this.meshSections.get(Long.valueOf(pos)) : null;
+			for (int pass = 0; pass < 3; pass++)
+			{
+				int count = 0;
+				IDhApiVertexBufferWrapper[] wrapperList = null;
+				if (hasContainer)
+				{
+					if (meshEntry != null)
+					{
+						count = (pass == 0 || (pass == 1 ? meshEntry.hasNoSsao : true)) ? 1 : 0;
+					}
+					else
+					{
+						wrapperList = pass == 0 ? container.getVboOpaqueWrappers()
+								: (pass == 1 ? container.getVboWithoutSsaoWrappers() : container.getVboTransparentWrappers());
+						if (wrapperList != null)
+						{
+							for (int i = 0; i < wrapperList.length; i++)
+							{
+								if (this.isValidCpuWrapper(wrapperList[i]))
+								{
+									count++;
+								}
+							}
+						}
+					}
+				}
+				int first = count > 0 ? this.allocWrapperRange(pass, count) : -1;
+				if (count > 0)
+				{
+					if (meshEntry != null)
+					{
+						int passOffset = pass == 0 ? RawVkGpuMesher.OPAQUE_OFFSET
+								: (pass == 1 ? RawVkGpuMesher.NOSSAO_OFFSET : RawVkGpuMesher.TRANSPARENT_OFFSET);
+						int ws = first * SCENE_WRAPPER_WORDS;
+						this.sceneWrapperWords[pass][ws] = 0x80000000 | meshEntry.slot;
+						this.sceneWrapperWords[pass][ws + 1] = meshEntry.slot * MESH_SLOT_RECORDS + passOffset;
+						this.sceneWrapperWords[pass][ws + 2] = 0;
+						this.sceneWrapperWords[pass][ws + 3] = 0;
+					}
+					else
+					{
+						VkDevice vk = this.deviceRef.vkDevice();
+						int cursor = 0;
+						for (int i = 0; i < wrapperList.length; i++)
+						{
+							if (!(wrapperList[i] instanceof BlazeVertexBufferWrapper wrapper) || !this.isValidCpuWrapper(wrapper))
+							{
+								continue;
+							}
+							GpuBuffer indexObject = wrapper.getIndexGpuBuffer();
+							long indexBuffer = ((VulkanGpuBuffer) indexObject).vkBuffer();
+							if (this.sceneIndexBuffer == 0L)
+							{
+								this.sceneIndexBuffer = indexBuffer;
+							}
+							else if (this.sceneIndexBuffer != indexBuffer)
+							{
+								throw new IllegalStateException("terrain buffers use different index buffers (single IBO expected)");
+							}
+							BlazeTextureWrapper recordTexture = wrapper.recordTexture;
+							VulkanGpuTextureView recordView = (VulkanGpuTextureView) recordTexture.getTextureView();
+							int handle = this.recordTextureCache.handle(this.resourceHeap, vk, recordTexture, recordView, this.frameCounter);
+							int ws = (first + cursor) * SCENE_WRAPPER_WORDS;
+							this.sceneWrapperWords[pass][ws] = wrapper.indexCount;
+							this.sceneWrapperWords[pass][ws + 1] = handle;
+							this.sceneWrapperWords[pass][ws + 2] = 0;
+							this.sceneWrapperWords[pass][ws + 3] = 0;
+							cursor++;
+						}
+						if (cursor != count)
+						{
+							throw new IllegalStateException("inconsistent CPU wrapper count");
+						}
+					}
+				}
+				w[12 + pass * 4] = first;
+				w[13 + pass * 4] = count;
+				w[14 + pass * 4] = 0;
+				w[15 + pass * 4] = 0;
+			}
+		}
+		else
+		{
+			w[12] = oldFirst0; w[13] = oldCount0; w[14] = 0; w[15] = 0;
+			w[16] = oldFirst1; w[17] = oldCount1; w[18] = 0; w[19] = 0;
+			w[20] = oldFirst2; w[21] = oldCount2; w[22] = 0; w[23] = 0;
+		}
+		// recomputeWrappers may change wrapper-table words while the node's own words stay identical
+		// (e.g. a section remeshed into a new GPU mesh slot with the same wrapper range).
+		boolean changed = created || recomputeWrappers;
+		if (!created)
+		{
+			for (int i = 0; i < SCENE_NODE_WORDS; i++)
+			{
+				if (this.sceneNodeWords[base + i] != w[i])
+				{
+					changed = true;
+					break;
+				}
+			}
+		}
+		if (changed)
+		{
+			System.arraycopy(w, 0, this.sceneNodeWords, base, SCENE_NODE_WORDS);
+		}
+		boolean isRoot = tree.tryGetNode(DhSectionPos.getParentPos(pos)) == null;
+		this.setSceneRoot(slot, isRoot);
+		return changed;
+	}
+
+	private boolean isValidCpuWrapper(IDhApiVertexBufferWrapper apiWrapper)
+	{
+		if (!(apiWrapper instanceof BlazeVertexBufferWrapper wrapper))
+		{
+			return false;
+		}
+		if (!wrapper.uploaded || wrapper.vertexCount == 0 || wrapper.indexCount <= 0)
+		{
+			return false;
+		}
+		BlazeTextureWrapper recordTexture = wrapper.recordTexture;
+		if (recordTexture == null || recordTexture.getTexture() == null || recordTexture.getTexture().isClosed())
+		{
+			return false;
+		}
+		if (!(recordTexture.getTextureView() instanceof VulkanGpuTextureView))
+		{
+			return false;
+		}
+		GpuBuffer indexObject = wrapper.getIndexGpuBuffer();
+		return indexObject instanceof VulkanGpuBuffer && !indexObject.isClosed();
+	}
+
+	private boolean sceneNodeCoverable(int slot)
+	{
+		return (this.sceneNodeWords[slot * SCENE_NODE_WORDS + 7] & 3) != 0;
+	}
+
+	private boolean sceneNodeHasWrappers(int slot)
+	{
+		int base = slot * SCENE_NODE_WORDS;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			if (this.sceneNodeWords[base + 12 + pass * 4 + 1] > 0)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private int allocSceneNodeSlot(long pos)
+	{
+		int slot;
+		if (this.sceneNodeFreeCount > 0)
+		{
+			slot = this.sceneNodeFree[--this.sceneNodeFreeCount];
+		}
+		else
+		{
+			if (this.sceneNodeHighWater >= MAX_SCENE_NODES)
+			{
+				throw new IllegalStateException("too many GPU LOD scene nodes (> " + MAX_SCENE_NODES + ")");
+			}
+			slot = this.sceneNodeHighWater++;
+		}
+		this.sceneNodeAllocated[slot] = true;
+		this.sceneNodePositions[slot] = pos;
+		this.sceneNodeByPos.put(Long.valueOf(pos), Integer.valueOf(slot));
+		this.sceneNodeUsedCount++;
+		return slot;
+	}
+
+	private void removeSceneNodeSlot(int slot)
+	{
+		int base = slot * SCENE_NODE_WORDS;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int count = this.sceneNodeWords[base + 12 + pass * 4 + 1];
+			int first = this.sceneNodeWords[base + 12 + pass * 4];
+			if (count > 0)
+			{
+				this.freeWrapperRange(pass, first, count);
+			}
+		}
+		long pos = this.sceneNodePositions[slot];
+		this.sceneNodeByPos.remove(Long.valueOf(pos));
+		this.sceneNodeAllocated[slot] = false;
+		this.sceneNodeUsedCount--;
+		this.sceneNodeFree[this.sceneNodeFreeCount++] = slot;
+		Arrays.fill(this.sceneNodeWords, base, base + SCENE_NODE_WORDS, 0);
+		for (int i = 0; i < this.sceneRootCount; i++)
+		{
+			if (this.sceneRoots[i] == slot)
+			{
+				this.sceneRoots[i] = this.sceneRoots[--this.sceneRootCount];
+				break;
+			}
+		}
+	}
+
+	private void setSceneRoot(int slot, boolean isRoot)
+	{
+		int index = -1;
+		for (int i = 0; i < this.sceneRootCount; i++)
+		{
+			if (this.sceneRoots[i] == slot)
+			{
+				index = i;
+				break;
+			}
+		}
+		if (isRoot)
+		{
+			if (index < 0)
+			{
+				if (this.sceneRootCount >= 16)
+				{
+					throw new IllegalStateException("too many GPU LOD scene roots (>16)");
+				}
+				this.sceneRoots[this.sceneRootCount++] = slot;
+			}
+		}
+		else if (index >= 0)
+		{
+			this.sceneRoots[index] = this.sceneRoots[--this.sceneRootCount];
+		}
+	}
+
+	private int allocWrapperRange(int pass, int count)
+	{
+		ArrayList<int[]> free = this.sceneWrapperFree[pass];
+		for (int i = 0; i < free.size(); i++)
+		{
+			int[] range = free.get(i);
+			if (range[1] >= count)
+			{
+				int start = range[0];
+				if (range[1] == count)
+				{
+					free.remove(i);
+				}
+				else
+				{
+					range[0] += count;
+					range[1] -= count;
+				}
+				return start;
+			}
+		}
+		if (this.sceneWrapperBump[pass] + count > MAX_RECORD_SLOTS)
+		{
+			throw new IllegalStateException("too many terrain wrappers for pass " + pass + " (> " + MAX_RECORD_SLOTS + ")");
+		}
+		int start = this.sceneWrapperBump[pass];
+		this.sceneWrapperBump[pass] += count;
+		return start;
+	}
+
+	private void freeWrapperRange(int pass, int start, int count)
+	{
+		if (start < 0 || count <= 0)
+		{
+			return;
+		}
+		ArrayList<int[]> list = this.sceneWrapperFree[pass];
+		int i = 0;
+		while (i < list.size() && list.get(i)[0] < start)
+		{
+			i++;
+		}
+		list.add(i, new int[] { start, count });
+		if (i + 1 < list.size())
+		{
+			int[] cur = list.get(i);
+			int[] next = list.get(i + 1);
+			if (cur[0] + cur[1] == next[0])
+			{
+				cur[1] += next[1];
+				list.remove(i + 1);
+			}
+		}
+		if (i > 0)
+		{
+			int[] prev = list.get(i - 1);
+			int[] cur = list.get(i);
+			if (prev[0] + prev[1] == cur[0])
+			{
+				prev[1] += cur[1];
+				list.remove(i);
+			}
+		}
+		// reclaim trailing free ranges so bump and the free list never overlap
+		while (!list.isEmpty())
+		{
+			int[] last = list.get(list.size() - 1);
+			if (last[0] + last[1] == this.sceneWrapperBump[pass])
+			{
+				this.sceneWrapperBump[pass] = last[0];
+				list.remove(list.size() - 1);
+			}
+			else
+			{
+				break;
+			}
+		}
+	}
+
+
+	private void validateSceneCanonical(LodQuadTree tree)
+	{
+		if (tree == null) return;
+		SceneCollector collector = new SceneCollector(tree, this.meshSections);
+		int collectorRootCount = 0;
+		int[] collectorRoots = new int[16];
+		var rootPositions = tree.rootNodePosIterator();
+		while (rootPositions.hasNext())
+		{
+			long rootPos = rootPositions.nextLong();
+			QuadNode<LodRenderSection> root = tree.tryGetNode(rootPos);
+			if (root == null) continue;
+			int rootIndex = collector.collect(root);
+			if (collector.overflow)
+			{
+				LOGGER.warn("[rawvk] scene validate: collector overflow: " + collector.overflowReason);
+				return;
+			}
+			if (rootIndex >= 0 && collectorRootCount < 16) collectorRoots[collectorRootCount++] = rootIndex;
+		}
+		int positionMismatches = 0;
+		int wordMismatches = 0;
+		int countMismatches = 0;
+		int wrapperMismatches = 0;
+		int logged = 0;
+		HashSet<Long> collectorPositions = new HashSet<>();
+		for (int i = 0; i < collector.nodeCount; i++)
+		{
+			long pos = collector.nodePositions[i];
+			collectorPositions.add(Long.valueOf(pos));
+			Integer slotObj = this.sceneNodeByPos.get(Long.valueOf(pos));
+			if (slotObj == null)
+			{
+				positionMismatches++;
+				if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: node missing pos=" + DhSectionPos.toString(pos));
+				continue;
+			}
+			int slot = slotObj.intValue();
+			int cb = i * SCENE_NODE_WORDS;
+			int sb = slot * SCENE_NODE_WORDS;
+			for (int w = 0; w < 8; w++)
+			{
+				if (collector.nodeInts[cb + w] != this.sceneNodeWords[sb + w])
+				{
+					wordMismatches++;
+					if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: word mismatch pos=" + DhSectionPos.toString(pos) + " w=" + w + " expected=" + collector.nodeInts[cb + w] + " actual=" + this.sceneNodeWords[sb + w]);
+					break;
+				}
+			}
+			for (int c = 0; c < 4; c++)
+			{
+				int expectedChild = collector.nodeInts[cb + 8 + c];
+				int actualChild = this.sceneNodeWords[sb + 8 + c];
+				long expectedChildPos = expectedChild >= 0 ? collector.nodePositions[expectedChild] : 0L;
+				long actualChildPos = actualChild >= 0 ? this.sceneNodePositions[actualChild] : 0L;
+				if (expectedChildPos != actualChildPos)
+				{
+					wordMismatches++;
+					if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: child mismatch pos=" + DhSectionPos.toString(pos) + " c=" + c + " expectedPos=" + DhSectionPos.toString(expectedChildPos) + " actualPos=" + DhSectionPos.toString(actualChildPos));
+					break;
+				}
+			}
+			for (int pass = 0; pass < 3; pass++)
+			{
+				int expectedCount = collector.nodeInts[cb + 13 + pass * 4];
+				int actualCount = this.sceneNodeWords[sb + 13 + pass * 4];
+				if (expectedCount != actualCount)
+				{
+					countMismatches++;
+					if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: wrapper count mismatch pos=" + DhSectionPos.toString(pos) + " pass=" + pass + " expected=" + expectedCount + " actual=" + actualCount);
+				}
+				else
+				{
+					int expectedFirst = collector.nodeInts[cb + 12 + pass * 4];
+					int actualFirst = this.sceneNodeWords[sb + 12 + pass * 4];
+					for (int k = 0; k < expectedCount; k++)
+					{
+						int ew = collector.wrapperInts[pass][(expectedFirst + k) * SCENE_WRAPPER_WORDS];
+						int aw = this.sceneWrapperWords[pass][(actualFirst + k) * SCENE_WRAPPER_WORDS];
+						int ew1 = collector.wrapperInts[pass][(expectedFirst + k) * SCENE_WRAPPER_WORDS + 1];
+						int aw1 = this.sceneWrapperWords[pass][(actualFirst + k) * SCENE_WRAPPER_WORDS + 1];
+						if (ew != aw || ((ew & 0x80000000) != 0 && ew1 != aw1))
+						{
+							wrapperMismatches++;
+							if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: wrapper mismatch pos=" + DhSectionPos.toString(pos) + " pass=" + pass + " expected=" + ew + " actual=" + aw);
+						}
+					}
+				}
+			}
+		}
+		int extraNodes = 0;
+		for (Long posObj : this.sceneNodeByPos.keySet())
+		{
+			if (!collectorPositions.contains(posObj)) extraNodes++;
+		}
+		int rootMismatches = 0;
+		if (collectorRootCount != this.sceneRootCount) rootMismatches = Math.abs(collectorRootCount - this.sceneRootCount);
+		else
+		{
+			HashSet<Long> actualRootPositions = new HashSet<>();
+			for (int i = 0; i < this.sceneRootCount; i++) actualRootPositions.add(Long.valueOf(this.sceneNodePositions[this.sceneRoots[i]]));
+			for (int i = 0; i < collectorRootCount; i++)
+			{
+				if (!actualRootPositions.contains(Long.valueOf(collector.nodePositions[collectorRoots[i]]))) rootMismatches++;
+			}
+		}
+		LOGGER.info("[rawvk] scene validate: collectorNodes=" + collector.nodeCount + " canonicalNodes=" + this.sceneNodeUsedCount
+				+ " missing=" + positionMismatches + " extra=" + extraNodes + " wordMismatches=" + wordMismatches
+				+ " countMismatches=" + countMismatches + " wrapperMismatches=" + wrapperMismatches
+				+ " roots expected=" + collectorRootCount + " actual=" + this.sceneRootCount + " rootMismatches=" + rootMismatches);
+		int gpuNodeMismatches = 0;
+		int gpuWrapperMismatches = 0;
+		long nodePtr = this.sceneNodeBuffers[this.currentSceneSlot].mappedPointer();
+		for (int i = 0; i < this.sceneNodeHighWater; i++)
+		{
+			if (!this.sceneNodeAllocated[i]) continue;
+			for (int w = 0; w < SCENE_NODE_WORDS; w++)
+			{
+				int gpuWord = MemoryUtil.memGetInt(nodePtr + (long) (i * SCENE_NODE_WORDS + w) * 4L);
+				if (gpuWord != this.sceneNodeWords[i * SCENE_NODE_WORDS + w])
+				{
+					gpuNodeMismatches++;
+					if (logged++ < 10) LOGGER.warn("[rawvk] scene validate: GPU node mismatch slot=" + i + " w=" + w + " canonical=" + this.sceneNodeWords[i * SCENE_NODE_WORDS + w] + " gpu=" + gpuWord);
+					break;
+				}
+			}
+		}
+		for (int pass = 0; pass < 3; pass++)
+		{
+			long wrapPtr = this.sceneWrapperBuffers[this.currentSceneSlot][pass].mappedPointer();
+			for (int w = 0; w < this.sceneWrapperBump[pass] * SCENE_WRAPPER_WORDS; w++)
+			{
+				int gpuWord = MemoryUtil.memGetInt(wrapPtr + (long) w * 4L);
+				if (gpuWord != this.sceneWrapperWords[pass][w])
+				{
+					gpuWrapperMismatches++;
+					if (logged++ < 10) LOGGER.warn("[rawvk] scene validate: GPU wrapper mismatch pass=" + pass + " w=" + w + " canonical=" + this.sceneWrapperWords[pass][w] + " gpu=" + gpuWord);
+					break;
+				}
+			}
+		}
+		LOGGER.info("[rawvk] scene validate: gpuSlot=" + this.currentSceneSlot + " gpuNodeMismatches=" + gpuNodeMismatches
+				+ " gpuWrapperMismatches=" + gpuWrapperMismatches);
+	}
+
+
+
+	/** Descriptor handles for CPU record textures currently referenced by the canonical scene. */
+	private HashSet<Integer> collectSceneRecordHandles()
+	{
+		HashSet<Integer> handles = new HashSet<>();
+		for (int pass = 0; pass < 3; pass++)
+		{
+			int words = this.sceneWrapperBump[pass] * SCENE_WRAPPER_WORDS;
+			int[] table = this.sceneWrapperWords[pass];
+			for (int i = 0; i + 1 < words; i += SCENE_WRAPPER_WORDS)
+			{
+				int selector = table[i];
+				if ((selector & 0x80000000) == 0)
+				{
+					handles.add(Integer.valueOf(table[i + 1]));
+				}
+			}
+		}
+		return handles;
+	}
+
+	private void logSceneStatsIfDue()
+	{
+		if (this.frameCounter > 0 && this.frameCounter % 240L == 0L)
+		{
+			LOGGER.info("[rawvk] scene stats: nodes=" + this.sceneNodeCount + " roots=" + this.sceneRootCount
+					+ " wrappers=" + this.sceneWrapperBump[0] + "/" + this.sceneWrapperBump[1] + "/" + this.sceneWrapperBump[2]
+					+ " events=" + this.sceneEventsApplied + " incremental=" + this.sceneIncrementalUpdates
+					+ " fullRebuilds=" + this.sceneFullRebuilds + " hzbOpaque=" + this.sceneHzbFrames + "/240"
+					+ " meshPending=" + RawVkGpuMesher.PENDING.size());
+			this.sceneHzbFrames = 0;
+		}
+	}
+
+	private static void writeWords(RawVkHostBuffer buffer, int[] values, int srcWord, int dstWord, int wordCount)
+	{
+		if (wordCount <= 0)
 		{
 			return;
 		}
 		IntBuffer view = MemoryUtil.memByteBuffer(buffer.mappedPointer(), (int) buffer.size()).order(ByteOrder.nativeOrder()).asIntBuffer();
-		view.put(values, 0, count);
+		view.position(dstWord);
+		view.put(values, srcWord, wordCount);
 	}
+
 
 	/** The shared DH index buffer (one repeating 0,1,2,2,3,0 quad pattern); null until Blaze created it. */
 	private static long blazeGlobalIndexBuffer()
@@ -1999,6 +2783,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		final LodQuadTree tree;
 		final HashMap<Long, SectionMeshEntry> meshSections;
 		final int[] nodeInts = new int[MAX_SCENE_NODES * 24];
+		final long[] nodePositions = new long[MAX_SCENE_NODES];
 		int nodeCount = 0;
 		final int[][] wrapperInts = {
 				new int[MAX_RECORD_SLOTS * 4], new int[MAX_RECORD_SLOTS * 4], new int[MAX_RECORD_SLOTS * 4] };
@@ -2074,6 +2859,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 			int nodeIndex = this.nodeCount++;
 			long pos = quadNode.sectionPos;
+			this.nodePositions[nodeIndex] = pos;
 			int out = nodeIndex * 24;
 			this.nodeInts[out] = DhSectionPos.getCenterBlockPosX(pos);
 			this.nodeInts[out + 1] = DhSectionPos.getCenterBlockPosZ(pos);
@@ -2222,6 +3008,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				hzbUsable = this.hzbBuiltFrame == (int) this.frameCounter;
 			}
+		}
+		if (hzbUsable && this.cullPassIndex == 0)
+		{
+			this.sceneHzbFrames++;
 		}
 		RawVkPushData.putHandle(push, 208, hzbUsable ? this.hzbHandle : 0);
 		push.putInt(216, Math.max(1, this.currentWidth));
@@ -2539,6 +3329,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.sceneNodeCount = 0;
 		this.sceneRootCount = 0;
 		this.sceneIndexBuffer = 0L;
+		SCENE_EVENTS.clear();
+		this.resetSceneCanonical();
 		this.meshSlabCount = 0;
 		this.meshSlabTableHandle = -1;
 		java.util.Arrays.fill(this.meshOverflowBuffers, null);
