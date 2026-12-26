@@ -57,7 +57,7 @@ public final class RawVkGpuMesher
 	public static final int PAGE_SHIFT = 11;
 	public static final int OPAQUE_PAGES = 28;
 	public static final int NOSSAO_PAGES = 10;
-	public static final int TRANSPARENT_PAGES = 4;
+	public static final int TRANSPARENT_PAGES = 8;
 	public static final int SLOT_PAGES = OPAQUE_PAGES + NOSSAO_PAGES + TRANSPARENT_PAGES;
 	public static final int OPAQUE_MAX_RECORDS = OPAQUE_PAGES * PAGE_RECORDS;
 	public static final int NOSSAO_MAX_RECORDS = NOSSAO_PAGES * PAGE_RECORDS;

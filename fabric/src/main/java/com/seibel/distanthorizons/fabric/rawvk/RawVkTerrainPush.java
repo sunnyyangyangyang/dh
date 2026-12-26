@@ -1,6 +1,7 @@
 package com.seibel.distanthorizons.fabric.rawvk;
 
 import com.seibel.distanthorizons.core.config.Config;
+import com.seibel.distanthorizons.core.api.internal.ClientApi;
 import com.seibel.distanthorizons.core.render.RenderParam;
 import com.seibel.distanthorizons.core.util.RenderUtil;
 import com.seibel.distanthorizons.core.util.math.DhMat4f;
@@ -58,6 +59,15 @@ final class RawVkTerrainPush
 		float dhNearClipDistance = RenderUtil.getNearClipPlaneInBlocks();
 		if (!Config.Client.Advanced.Debugging.lodOnlyMode.get())
 		{
+			// Moving fast: shrink the near clip much more aggressively than the shared
+			// 100 b/s / 2s-rolling-average curve so LODs keep covering the area while
+			// vanilla chunks are still loading/generating (seamless flying transition).
+			double speed = ClientApi.INSTANCE.getAvgCameraSpeed();
+			if (speed > 5.0)
+			{
+				float t = (float) Math.min(1.0, (speed - 5.0) / 10.0);
+				dhNearClipDistance *= 1.0f - 0.95f * t;
+			}
 			dhNearClipDistance += 16f;
 		}
 		buffer.putFloat(base + 0, dhNearClipDistance);
