@@ -48,11 +48,12 @@ public final class RawVkDebugDump
 	private static final int TEMPLATE_SETTLE_TICKS = secondsProperty("rawvk.templateSettleSeconds", "15");
 	private static final int TEMPLATE_FLIGHT_TICKS = secondsProperty("rawvk.templateFlightSeconds", "10");
 	private static final int TEMPLATE_ZOOM_TICKS = secondsProperty("rawvk.templateZoomSeconds", "5");
+	private static final int TEMPLATE_TURN_TICKS = secondsProperty("rawvk.templateTurnSeconds", "1");
 	private static final int TEMPLATE_TAIL_TICKS = 40;
 	private static final String[] TEMPLATE_ZOOM_DIRS = { "forward", "left", "right", "back" };
 	private static final float[] TEMPLATE_ZOOM_YAW_OFFSETS = { 0.0f, -90.0f, 90.0f, 180.0f };
 	private static final float LOCK_YAW = Float.parseFloat(System.getProperty("rawvk.lockYaw", "0"));
-	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", "15"));
+	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", TEMPLATE_FLY_ZOOM ? "7" : "15"));
 	/** optional fixed camera position "x,y,z" for parity runs (-Drawvk.lockPos=...) */
 	private static final double[] LOCK_POS = parseLockPos(System.getProperty("rawvk.lockPos"));
 	/** optional forward flight speed in blocks per client tick (-Drawvk.lockFlySpeed=...), for moving-load tests */
@@ -279,7 +280,7 @@ public final class RawVkDebugDump
 		int tick = templateTicks++;
 		int settleEnd = TEMPLATE_SETTLE_TICKS;
 		int flightEnd = settleEnd + TEMPLATE_FLIGHT_TICKS;
-		int zoomEnd = flightEnd + TEMPLATE_ZOOM_TICKS * TEMPLATE_ZOOM_DIRS.length;
+		int zoomEnd = flightEnd + (TEMPLATE_TURN_TICKS + TEMPLATE_ZOOM_TICKS) * TEMPLATE_ZOOM_DIRS.length;
 		
 		if (tick < settleEnd)
 		{
@@ -318,21 +319,46 @@ public final class RawVkDebugDump
 		}
 		if (tick < zoomEnd)
 		{
-			int zoomTick = tick - flightEnd;
-			int dir = Math.min(zoomTick / Math.max(1, TEMPLATE_ZOOM_TICKS), TEMPLATE_ZOOM_DIRS.length - 1);
-			float yaw = LOCK_YAW + TEMPLATE_ZOOM_YAW_OFFSETS[dir];
+			int cycleTicks = Math.max(1, TEMPLATE_TURN_TICKS + TEMPLATE_ZOOM_TICKS);
+			int rel = tick - flightEnd;
+			int dir = Math.min(rel / cycleTicks, TEMPLATE_ZOOM_DIRS.length - 1);
+			int inCycle = rel % cycleTicks;
+			float targetYaw = LOCK_YAW + TEMPLATE_ZOOM_YAW_OFFSETS[dir];
+			float startYaw = dir == 0 ? LOCK_YAW : LOCK_YAW + TEMPLATE_ZOOM_YAW_OFFSETS[dir - 1];
+			if (inCycle < TEMPLATE_TURN_TICKS)
+			{
+				// scope closed while turning to the next direction
+				if (templateLogPhase != 10 || templateLogDir != dir)
+				{
+					templateLogPhase = 10;
+					templateLogDir = dir;
+					LOGGER.info("[rawvk] template turn dir=" + TEMPLATE_ZOOM_DIRS[dir] + " yaw=" + targetYaw + " ticks=" + TEMPLATE_TURN_TICKS);
+				}
+				mc.options.keyUse.setDown(false);
+				if (player.isUsingItem() || player.isScoping())
+				{
+					player.stopUsingItem();
+				}
+				float alpha = (inCycle + 1) / (float) Math.max(1, TEMPLATE_TURN_TICKS);
+				lockPlayer(player, startYaw + (targetYaw - startYaw) * alpha);
+				return;
+			}
 			if (templateLogPhase != 2 || templateLogDir != dir)
 			{
 				templateLogPhase = 2;
 				templateLogDir = dir;
-				LOGGER.info("[rawvk] template zoom dir=" + TEMPLATE_ZOOM_DIRS[dir] + " yaw=" + yaw + " ticks=" + TEMPLATE_ZOOM_TICKS);
+				LOGGER.info("[rawvk] template zoom dir=" + TEMPLATE_ZOOM_DIRS[dir] + " yaw=" + targetYaw + " ticks=" + TEMPLATE_ZOOM_TICKS);
 			}
 			giveSpyglass(mc, player);
 			mc.options.keyUse.setDown(true);
-			lockPlayer(player, yaw);
+			lockPlayer(player, targetYaw);
 			return;
 		}
 		mc.options.keyUse.setDown(false);
+		if (player.isUsingItem() || player.isScoping())
+		{
+			player.stopUsingItem();
+		}
 		if (!templateCompleteLogged)
 		{
 			templateCompleteLogged = true;

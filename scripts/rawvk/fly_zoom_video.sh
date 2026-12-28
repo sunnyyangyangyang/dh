@@ -18,8 +18,9 @@ SPEED="${RAWVK_TOUR_SPEED:-6.0}"
 SETTLE="${RAWVK_TOUR_SETTLE:-15}"
 FLIGHT="${RAWVK_TOUR_FLIGHT:-10}"
 ZOOM="${RAWVK_TOUR_ZOOM:-5}"
+TURN="${RAWVK_TOUR_TURN:-1}"
 YAW="${RAWVK_TOUR_YAW:-0}"
-PITCH="${RAWVK_TOUR_PITCH:-15}"
+PITCH="${RAWVK_TOUR_PITCH:-7}"
 POS="${RAWVK_TOUR_POS:-3608.5834744806984,194.34434181485008,-1331.0425047294098}"
 export JAVA_HOME GRADLE_USER_HOME
 mkdir -p "$OUT"
@@ -38,7 +39,7 @@ if [ -n "$orig_pause" ]; then
   sed -i 's/^pauseOnLostFocus:.*/pauseOnLostFocus:false/' "$OPTIONS"
 fi
 
-echo "rawvk flyZoom tour: pos=$POS yaw=$YAW pitch=$PITCH speed=$SPEED settle=${SETTLE}s flight=${FLIGHT}s zoom=${ZOOM}s fps=$FPS"
+echo "rawvk flyZoom tour: pos=$POS yaw=$YAW pitch=$PITCH speed=$SPEED settle=${SETTLE}s flight=${FLIGHT}s turn=${TURN}s zoom=${ZOOM}s fps=$FPS"
 ./gradlew :fabric:runClient \
   -PdhSlangc="$SLANGC" \
   -Drawvk.testTemplate=flyZoom \
@@ -48,6 +49,7 @@ echo "rawvk flyZoom tour: pos=$POS yaw=$YAW pitch=$PITCH speed=$SPEED settle=${S
   -Drawvk.templateSettleSeconds="$SETTLE" \
   -Drawvk.templateFlightSeconds="$FLIGHT" \
   -Drawvk.templateZoomSeconds="$ZOOM" \
+  -Drawvk.templateTurnSeconds="$TURN" \
   -Drawvk.recordVideoDir="$FRAMES" -Drawvk.recordVideoFps="$FPS" \
   -Drawvk.autoExit=true \
   --args='--quickPlaySingleplayer testworld' --console=plain > "$LOG" 2>&1
