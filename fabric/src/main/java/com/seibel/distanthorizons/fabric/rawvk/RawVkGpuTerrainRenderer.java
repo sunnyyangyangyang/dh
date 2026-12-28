@@ -146,6 +146,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
 	/** Optional HZB cull statistics (atomic counters in count buffer words 6..14); -Drawvk.hzbStats=true. */
 	private static final boolean HZB_STATS = Boolean.getBoolean("rawvk.hzbStats");
+	/** Long-flight investigation debug dumps; -Drawvk.flightDebug=true. */
+	private static final boolean FLIGHT_DEBUG = Boolean.getBoolean("rawvk.flightDebug");
 	/** Bound the GPU transparent indirect draw by the select count instead of zeroing trailing commands; -Drawvk.transIndirectCount=false restores the old path. */
 	private static final boolean TRANS_INDIRECT_COUNT = !"false".equals(System.getProperty("rawvk.transIndirectCount", "true"));
 	/** Bitonic-sort transparent draw items far->near after the parallel select; -Drawvk.transSelectSort=false skips the sort. */
@@ -341,6 +343,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int sceneTreeCenterZ = Integer.MIN_VALUE;
 	private int sceneTreeDiameter = -1;
 	private int sceneTreeRootDetail = -1;
+	private int flightGpuCaptureFrame = -1;
+	private int flightGpuCaptureSlot = -1;
+	private String flightGpuDumpPath = null;
 
 	// persistent descriptor caches (device-local descriptor heap)
 	private RawVkDescriptorCache.StorageSlot modelTableSlot = null;
@@ -452,6 +457,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private double sceneDropOffLogBase = 1.0;
 	private int sceneMaxLeafDetail = 0;
 	private int sceneMinRootDetail = 0;
+	private LodQuadTree flightDebugTree;
+	private int lastWorldMinY = 0;
+	private int lastWorldMaxY = 0;
 
 	private RawVkGpuTerrainRenderer() { }
 
@@ -1071,6 +1079,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				this.frameCounter++;
 				this.frameSlotIndex = Math.floorMod(this.frameCounter, FRAME_SLOTS);
+				if (FLIGHT_DEBUG && this.flightGpuCaptureFrame >= 0 && this.frameCounter >= this.flightGpuCaptureFrame + 3)
+				{
+					this.dumpFlightGpuFrame(this.flightGpuCaptureSlot, this.flightGpuCaptureFrame, this.flightGpuDumpPath);
+					this.flightGpuCaptureFrame = -1;
+					this.flightGpuDumpPath = null;
+				}
 				if (HZB_STATS)
 				{
 					long countPtr = this.countBuffers[this.frameSlotIndex].mappedPointer();
@@ -1239,6 +1253,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 				int worldMinY = renderEventParam.clientLevelWrapper.getMinHeight();
 				int worldMaxY = renderEventParam.clientLevelWrapper.getMaxHeight();
+				this.lastWorldMinY = worldMinY;
+				this.lastWorldMaxY = worldMaxY;
 				int passBase;
 				int passCount;
 				long drawIndexBuffer;
@@ -2067,6 +2083,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			return;
 		}
+		this.flightDebugTree = tree;
 		if (!this.treeSignatureMatches(tree))
 		{
 			// Quad tree recentering / render-distance changes alter in-bounds status and root layout
@@ -2988,6 +3005,248 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
+
+	private boolean debugSceneNodeSelected(int slot)
+	{
+		int cur = slot;
+		int guard = 0;
+		boolean first = true;
+		while (true)
+		{
+			if (cur < 0 || cur >= MAX_SCENE_NODES || !this.sceneNodeAllocated[cur]) { return false; }
+			int b = cur * SCENE_NODE_WORDS;
+			int detail = this.sceneNodeWords[b + 3];
+			int flags = this.sceneNodeWords[b + 7];
+			boolean has = (flags & 1) != 0;
+			boolean cover = (flags & 2) != 0;
+			int expected = this.flightExpectedDetail(this.sceneNodeWords[b], this.sceneNodeWords[b + 1]);
+			if (first)
+			{
+				boolean selects = (detail <= expected) ? has : (!cover && has);
+				if (!selects) { return false; }
+				first = false;
+			}
+			else
+			{
+				boolean descends = (detail <= expected) ? !has : (cover || !has);
+				if (!descends) { return false; }
+			}
+			cur = this.sceneNodeWords[b + 6];
+			if (cur < 0) { return true; }
+			if (++guard >= 64) { return false; }
+		}
+	}
+
+	private boolean debugFrustumVisible(int b, int minY, int maxY)
+	{
+		int width = this.sceneNodeWords[b + 2];
+		int x0 = this.sceneNodeWords[b + 4];
+		int z0 = this.sceneNodeWords[b + 5];
+		int x1 = x0 + width;
+		int z1 = z0 + width;
+		for (int p = 0; p < 6; p++)
+		{
+			float nx = FRUSTUM_PLANES[p * 4];
+			float ny = FRUSTUM_PLANES[p * 4 + 1];
+			float nz = FRUSTUM_PLANES[p * 4 + 2];
+			float pw = FRUSTUM_PLANES[p * 4 + 3];
+			float cx = nx >= 0.0f ? (float)x1 : (float)x0;
+			float cy = ny >= 0.0f ? (float)maxY : (float)minY;
+			float cz = nz >= 0.0f ? (float)z1 : (float)z0;
+			if (nx * cx + ny * cy + nz * cz + pw < 0.0f) { return false; }
+		}
+		return true;
+	}
+
+	private int flightExpectedDetail(int centerX, int centerZ)
+	{
+		double dx = (double)(centerX - this.selectionPosX);
+		double dz = (double)(centerZ - this.selectionPosZ);
+		double dist = Math.max(Math.sqrt(dx * dx + dz * dz), 0.0001);
+		int rawDetail = (int)(Math.log(dist / this.sceneDropOffUnit) / this.sceneDropOffLogBase);
+		int clamped = Math.min(Math.max(rawDetail, this.sceneMaxLeafDetail), this.sceneMinRootDetail);
+		return clamped + DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL;
+	}
+
+	/** Debug-only: dumps the canonical scene plus tree sections that are hidden placeholders or missing at their expected detail. */
+	public void dumpFlightDebug(String filePath)
+	{
+		if (!FLIGHT_DEBUG)
+		{
+			return;
+		}
+		LodQuadTree tree = this.flightDebugTree;
+		if (tree == null)
+		{
+			return;
+		}
+		try
+		{
+			// Compare the current canonical scene against a fresh collector right at the capture frame.
+			this.validateSceneCanonical(tree);
+			java.io.File file = new java.io.File(filePath);
+			java.io.File parent = file.getParentFile();
+			if (parent != null) { parent.mkdirs(); }
+			try (java.io.PrintWriter out = new java.io.PrintWriter(file))
+			{
+				out.println("frame=" + this.frameCounter + " selPos=" + this.selectionPosX + "," + this.selectionPosZ
+						+ " dropUnit=" + this.sceneDropOffUnit + " dropLogBase=" + this.sceneDropOffLogBase
+						+ " maxLeaf=" + this.sceneMaxLeafDetail + " minRoot=" + this.sceneMinRootDetail
+						+ " directFineLoad=" + System.getProperty("rawvk.directFineLoad", "true")
+						+ " meshPending=" + RawVkGpuMesher.PENDING.size()
+						+ " latest=" + RawVkGpuMesher.latestCount()
+						+ " sceneNodes=" + this.sceneNodeUsedCount + " roots=" + this.sceneRootCount
+						+ " highWater=" + this.sceneNodeHighWater + " free=" + this.sceneNodeFreeCount
+						+ " treeCenter=" + tree.getCenterBlockPos().x + "," + tree.getCenterBlockPos().z
+						+ " diameter=" + tree.diameterInBlocks() + " rootDetail=" + tree.treeRootDetailLevel);
+				int selectedOpaqueCount = 0;
+				int frustumCulledCount = 0;
+				int badPageCount = 0;
+				for (int i = 0; i < this.sceneNodeHighWater; i++)
+				{
+					if (!this.sceneNodeAllocated[i]) { continue; }
+					int b = i * SCENE_NODE_WORDS;
+					StringBuilder sceneLine = new StringBuilder();
+					sceneLine.append("SCENE idx=").append(i)
+							.append(" cx=").append(this.sceneNodeWords[b]).append(" cz=").append(this.sceneNodeWords[b + 1])
+							.append(" w=").append(this.sceneNodeWords[b + 2]).append(" d=").append(this.sceneNodeWords[b + 3])
+							.append(" flags=").append(this.sceneNodeWords[b + 7])
+							.append(" wc=").append(this.sceneNodeWords[b + 13]).append(',')
+							.append(this.sceneNodeWords[b + 17]).append(',').append(this.sceneNodeWords[b + 21]);
+					sceneLine.append(" parent=").append(this.sceneNodeWords[b + 6]).append(" children=");
+					for (int c = 0; c < 4; c++)
+					{
+						int ci = this.sceneNodeWords[b + 8 + c];
+						if (c > 0) { sceneLine.append(','); }
+						if (ci >= 0 && ci < MAX_SCENE_NODES && this.sceneNodeAllocated[ci])
+						{
+							int cb = ci * SCENE_NODE_WORDS;
+							sceneLine.append('(').append(this.sceneNodeWords[cb]).append(',').append(this.sceneNodeWords[cb + 1]).append(')');
+						}
+						else
+						{
+							sceneLine.append(ci >= 0 ? ("stale" + ci) : "-");
+						}
+					}
+					SectionMeshEntry meshEntry = this.meshSections.get(Long.valueOf(this.sceneNodePositions[i]));
+					if (meshEntry != null && this.meshCountsBuffer != null)
+					{
+						long base = this.meshCountsBuffer.mappedPointer() + (long)meshEntry.slot * RawVkGpuMesher.SLOT_COUNTER_WORDS * 4L;
+						sceneLine.append(" slot=").append(meshEntry.slot).append(" meshes=");
+						for (int pass = 0; pass < 3; pass++)
+						{
+							int count = MemoryUtil.memGetInt(base + (long)pass * 4L);
+							int minY = MemoryUtil.memGetInt(base + (long)(RawVkGpuMesher.SLOT_MIN_Y_WORD + pass) * 4L);
+							int maxY = MemoryUtil.memGetInt(base + (long)(RawVkGpuMesher.SLOT_MAX_Y_WORD + pass) * 4L);
+							if (pass > 0) { sceneLine.append('|'); }
+							sceneLine.append(count).append(',').append(minY).append(',').append(maxY);
+						}
+						if (this.sceneNodeWords[b + 13] > 0 && this.debugSceneNodeSelected(i))
+						{
+							int count0 = MemoryUtil.memGetInt(base);
+							if (count0 > 0)
+							{
+								selectedOpaqueCount++;
+								int minY0 = MemoryUtil.memGetInt(base + (long)RawVkGpuMesher.SLOT_MIN_Y_WORD * 4L);
+								int maxY0 = MemoryUtil.memGetInt(base + (long)RawVkGpuMesher.SLOT_MAX_Y_WORD * 4L);
+								boolean validBounds = minY0 != Integer.MAX_VALUE && minY0 <= maxY0;
+								int aMinY = validBounds ? this.lastWorldMinY + minY0 : this.lastWorldMinY;
+								int aMaxY = validBounds ? this.lastWorldMinY + maxY0 : this.lastWorldMaxY;
+								if (!this.debugFrustumVisible(b, aMinY, aMaxY))
+								{
+									frustumCulledCount++;
+									if (frustumCulledCount <= 2000)
+									{
+										out.println("FRUSTUM_CULLED idx=" + i + " cx=" + this.sceneNodeWords[b] + " cz=" + this.sceneNodeWords[b + 1]
+												+ " w=" + this.sceneNodeWords[b + 2] + " d=" + this.sceneNodeWords[b + 3]
+												+ " slot=" + meshEntry.slot + " y=" + aMinY + ".." + aMaxY);
+									}
+								}
+								int used = Math.min(count0, RawVkGpuMesher.OPAQUE_MAX_RECORDS);
+								int pages = (used + RawVkGpuMesher.PAGE_RECORDS - 1) >> RawVkGpuMesher.PAGE_SHIFT;
+								long ptBase = this.meshCountsBuffer.mappedPointer()
+										+ (long)(MESH_PAGE_TABLE_BASE_WORD + meshEntry.slot * MESH_SLOT_PAGES + MESH_PASS_PAGE_OFFSET[0]) * 4L;
+								for (int p = 0; p < pages; p++)
+								{
+									int pageId = MemoryUtil.memGetInt(ptBase + (long)p * 4L);
+									if (pageId < 0 || pageId >= RawVkGpuMesher.MAX_PAGES)
+									{
+										badPageCount++;
+										if (badPageCount <= 20)
+										{
+											out.println("BAD_PAGE idx=" + i + " cx=" + this.sceneNodeWords[b] + " cz=" + this.sceneNodeWords[b + 1]
+													+ " d=" + this.sceneNodeWords[b + 3] + " slot=" + meshEntry.slot
+													+ " page=" + p + " id=" + pageId + " pages=" + pages);
+										}
+										break;
+									}
+								}
+							}
+						}
+					}
+					out.println(sceneLine);
+				}
+				int total = 0;
+				int hiddenCount = 0;
+				int missingCount = 0;
+				java.util.Iterator<QuadNode<LodRenderSection>> iterator = tree.nodeIterator();
+				while (iterator.hasNext())
+				{
+					QuadNode<LodRenderSection> node = iterator.next();
+					LodRenderSection section = node != null ? node.value : null;
+					if (section == null) { continue; }
+					long pos = node.sectionPos;
+					if (!tree.isSectionPosInBounds(pos)) { continue; }
+					total++;
+					LodBufferContainer container = section.renderBufferContainer;
+					boolean hasContainer = container != null && container.buffersUploaded;
+					boolean hidden = hasContainer && !this.meshSections.containsKey(Long.valueOf(pos)) && RawVkGpuMesher.hasPendingMeshJob(pos);
+					int cx = DhSectionPos.getCenterBlockPosX(pos);
+					int cz = DhSectionPos.getCenterBlockPosZ(pos);
+					int detail = DhSectionPos.getDetailLevel(pos);
+					int expected = this.flightExpectedDetail(cx, cz);
+					if (hidden)
+					{
+						hiddenCount++;
+						out.println("HIDDEN cx=" + cx + " cz=" + cz + " w=" + DhSectionPos.getBlockWidth(pos)
+								+ " d=" + detail + " expected=" + expected);
+					}
+					if ((!hasContainer || hidden) && detail <= expected && detail >= expected - 1)
+					{
+						missingCount++;
+						StringBuilder chain = new StringBuilder();
+						long parentPos = DhSectionPos.getParentPos(pos);
+						for (int k = 0; k < 6; k++)
+						{
+							QuadNode<LodRenderSection> parentNode = tree.tryGetNode(parentPos);
+							String state = "-";
+							if (parentNode != null && parentNode.value != null)
+							{
+								LodBufferContainer parentContainer = parentNode.value.renderBufferContainer;
+								boolean parentHasContainer = parentContainer != null && parentContainer.buffersUploaded;
+								boolean parentHidden = parentHasContainer && !this.meshSections.containsKey(Long.valueOf(parentPos)) && RawVkGpuMesher.hasPendingMeshJob(parentPos);
+								state = parentHidden ? "H" : (parentHasContainer ? "C" : "N");
+							}
+							chain.append(' ').append(state).append('@').append(DhSectionPos.getDetailLevel(parentPos));
+							parentPos = DhSectionPos.getParentPos(parentPos);
+						}
+						out.println("MISS cx=" + cx + " cz=" + cz + " w=" + DhSectionPos.getBlockWidth(pos)
+								+ " d=" + detail + " expected=" + expected + " hasContainer=" + hasContainer
+								+ " hidden=" + hidden + " canRender=" + section.canRender()
+								+ " uploadInProgress=" + section.gpuUploadInProgress()
+								+ " chain=" + chain);
+					}
+				}
+				out.println("SUMMARY treeNodes=" + total + " hiddenPlaceholders=" + hiddenCount + " missingExpected=" + missingCount);
+				out.println("CHECK selectedOpaque=" + selectedOpaqueCount + " frustumCulled=" + frustumCulledCount + " badPages=" + badPageCount);
+			}
+		}
+		catch (Throwable t)
+		{
+			LOGGER.warn("[rawvk] flight debug dump failed: " + t);
+		}
+	}
+
 	private static void writeWords(RawVkHostBuffer buffer, int[] values, int srcWord, int dstWord, int wordCount)
 	{
 		if (wordCount <= 0)
@@ -3214,6 +3473,74 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				this.nodeInts[out + 15 + pass * 4] = 0;
 			}
 			return nodeIndex;
+		}
+	}
+
+	/** Debug-only: requests a readback of the select/cull buffers of this frame, written from frame +3. */
+	public void requestFlightGpuDump(String path)
+	{
+		if (!FLIGHT_DEBUG) { return; }
+		this.flightGpuCaptureFrame = this.frameCounter;
+		this.flightGpuCaptureSlot = this.frameSlotIndex;
+		this.flightGpuDumpPath = path;
+	}
+
+	private void dumpFlightGpuFrame(int slot, int captureFrame, String path)
+	{
+		try (java.io.PrintWriter out = new java.io.PrintWriter(new java.io.File(path)))
+		{
+			RawVkHostBuffer countBuf = this.countBuffers[slot];
+			long cp = countBuf.mappedPointer();
+			int c0 = MemoryUtil.memGetInt(cp);
+			int c1 = MemoryUtil.memGetInt(cp + 4L);
+			int c2 = MemoryUtil.memGetInt(cp + 8L);
+			int s0 = MemoryUtil.memGetInt(cp + 12L);
+			int s1 = MemoryUtil.memGetInt(cp + 16L);
+			int s2 = MemoryUtil.memGetInt(cp + 20L);
+			out.println("frame=" + captureFrame + " slot=" + slot + " compactCounts=" + c0 + "," + c1 + "," + c2
+					+ " selectCounts=" + s0 + "," + s1 + "," + s2);
+			int[] selCounts = { s0, s1, s2 };
+			int[] compactCounts = { c0, c1, c2 };
+			long itemPtr = this.itemBuffers[slot].mappedPointer();
+			long indPtr = this.indirectBuffers[slot].mappedPointer();
+			for (int pass = 0; pass < 3; pass++)
+			{
+				int base = pass * GPU_MAX_ITEMS_PER_PASS;
+				int cnt = Math.min(Math.max(selCounts[pass], 0), GPU_MAX_ITEMS_PER_PASS);
+				for (int i = 0; i < cnt; i++)
+				{
+					long a = itemPtr + (long)(base + i) * DRAW_ITEM_BYTES;
+					int m0 = MemoryUtil.memGetInt(a);
+					int m1 = MemoryUtil.memGetInt(a + 4L);
+					int m2 = MemoryUtil.memGetInt(a + 8L);
+					int m3 = MemoryUtil.memGetInt(a + 12L);
+					int m4 = MemoryUtil.memGetInt(a + 16L);
+					int m5 = MemoryUtil.memGetInt(a + 20L);
+					int m6 = MemoryUtil.memGetInt(a + 24L);
+					int m7 = MemoryUtil.memGetInt(a + 28L);
+					int m8 = MemoryUtil.memGetInt(a + 32L);
+					int m9 = MemoryUtil.memGetInt(a + 36L);
+					int m10 = MemoryUtil.memGetInt(a + 40L);
+					int m11 = MemoryUtil.memGetInt(a + 44L);
+					out.println("ITEM pass=" + pass + " i=" + i + " min=" + m4 + "," + m5 + "," + m6
+							+ " max=" + m8 + "," + m9 + "," + m10 + " quads=" + (m7 / 6) + " w0=" + m0 + " w1=" + m1 + " w2=" + m2 + " w3=" + m3);
+				}
+				int indCnt = (pass < 2) ? Math.min(Math.max(compactCounts[pass], 0), cnt) : cnt;
+				for (int j = 0; j < indCnt; j++)
+				{
+					long a = indPtr + (long)(base + j) * INDIRECT_STRIDE;
+					int w0 = MemoryUtil.memGetInt(a);
+					int w1 = MemoryUtil.memGetInt(a + 4L);
+					int w2 = MemoryUtil.memGetInt(a + 8L);
+					int w3 = MemoryUtil.memGetInt(a + 12L);
+					int w4 = MemoryUtil.memGetInt(a + 16L);
+					out.println("IND pass=" + pass + " j=" + j + " w=" + w0 + "," + w1 + "," + w2 + "," + w3 + "," + w4);
+				}
+			}
+		}
+		catch (Throwable t)
+		{
+			LOGGER.warn("[rawvk] flight gpu dump failed: " + t);
 		}
 	}
 

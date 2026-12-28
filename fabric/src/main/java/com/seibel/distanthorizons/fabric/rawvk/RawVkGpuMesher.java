@@ -692,6 +692,7 @@ public final class RawVkGpuMesher
 	}
 
 	static GpuMeshJob latest(long pos) { return LATEST.get(pos); }
+	static int latestCount() { return LATEST.size(); }
 	/** True when a GPU mesh job for pos is queued or not yet registered in the renderer slot map. */
 	public static boolean hasPendingMeshJob(long pos) { return LATEST.containsKey(Long.valueOf(pos)); }
 	static void removeLatest(long pos, long sequence)
