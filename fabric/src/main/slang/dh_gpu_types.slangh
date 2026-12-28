@@ -11,8 +11,8 @@ static const int MESH_OPAQUE_MAX_RECORDS = 65536;
 static const int MESH_NOSSAO_MAX_RECORDS = 57344;
 static const int MESH_TRANSPARENT_MAX_RECORDS = 16384;
 static const int SLAB_RECORDS = 720896;
-static const int MESH_PAGE_TABLE_BASE_WORD = 32776;
-static const int MESH_LOST_WORD = 32768;
+static const int MESH_PAGE_TABLE_BASE_WORD = 131080; // MAX_SLOTS(8192) * 16 + 8
+static const int MESH_LOST_WORD = 131072;            // MAX_SLOTS(8192) * 16
 // DrawItem record selector encoding:
 //   bit31 set: primary slab arena, low bits = global slot record index
 //   neither: sampled-image descriptor handle for a CPU record texture

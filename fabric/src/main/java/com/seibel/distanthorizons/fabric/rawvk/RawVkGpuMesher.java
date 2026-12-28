@@ -65,10 +65,14 @@ public final class RawVkGpuMesher
 	public static final int OPAQUE_MAX_RECORDS = OPAQUE_PAGES * PAGE_RECORDS;
 	public static final int NOSSAO_MAX_RECORDS = NOSSAO_PAGES * PAGE_RECORDS;
 	public static final int TRANSPARENT_MAX_RECORDS = TRANSPARENT_PAGES * PAGE_RECORDS;
-	public static final int MAX_SLOTS = 2048;
+	// EXTREME horizontal quality at a 512-chunk radius loads 3k+ sections:
+	// 8192 slots and 128 lazy slabs (up to ~2.8 GiB record arena) avoid overflow.
+	// Keep MESH_PAGE_TABLE_BASE_WORD / MESH_LOST_WORD in dh_gpu_types.slangh and
+	// terrain_mesh.slang in sync with MAX_SLOTS * SLOT_COUNTER_WORDS.
+	public static final int MAX_SLOTS = 8192;
 	public static final int SLAB_RECORDS = 720896;
 	public static final int SLAB_PAGES = SLAB_RECORDS / PAGE_RECORDS;
-	public static final int MAX_SLABS = 44;
+	public static final int MAX_SLABS = 128;
 	public static final int MAX_PAGES = MAX_SLABS * SLAB_PAGES;
 	/** Per-slot layout: 3 pass counts, 3 spare, 3 pass minY, 3 pass maxY, 4 spare words. */
 	public static final int SLOT_COUNTER_WORDS = 16;

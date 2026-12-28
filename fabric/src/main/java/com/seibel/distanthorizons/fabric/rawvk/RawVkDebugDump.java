@@ -10,6 +10,7 @@ import com.seibel.distanthorizons.common.render.blaze.BlazeDhMetaRenderer;
 import com.seibel.distanthorizons.common.render.blaze.wrappers.texture.BlazeTextureWrapper;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
+import com.seibel.distanthorizons.core.render.CameraZoom;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
@@ -17,6 +18,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.util.Util;
 
 /**
@@ -41,6 +44,10 @@ public final class RawVkDebugDump
 	private static final double[] LOCK_POS = parseLockPos(System.getProperty("rawvk.lockPos"));
 	/** optional forward flight speed in blocks per client tick (-Drawvk.lockFlySpeed=...), for moving-load tests */
 	private static final double LOCK_FLY_SPEED = Double.parseDouble(System.getProperty("rawvk.lockFlySpeed", "0"));
+	/** -Drawvk.lockSpyglass=true: hold a spyglass while the view is locked (zoom tests) */
+	private static final boolean LOCK_SPYGLASS = Boolean.getBoolean("rawvk.lockSpyglass");
+	private static boolean lockSpyglassGiven = false;
+	private static boolean lockSpyglassActiveLogged = false;
 	private static int flyTicks = 0;
 	/** optional fixed time of day for parity runs (-Drawvk.lockTime=6000); disabled when unset */
 	private static final String LOCK_TIME_PROP = System.getProperty("rawvk.lockTime");
@@ -164,6 +171,41 @@ public final class RawVkDebugDump
 		player.setYRot(LOCK_YAW);
 		player.setXRot(LOCK_PITCH);
 		player.setYHeadRot(LOCK_YAW);
+		if (LOCK_SPYGLASS)
+		{
+			if (!lockSpyglassGiven)
+			{
+				lockSpyglassGiven = true;
+				if (mc.hasSingleplayerServer())
+				{
+					var server = mc.getSingleplayerServer();
+					if (server != null)
+					{
+						server.execute(() ->
+						{
+							try
+							{
+								server.getCommands().performPrefixedCommand(
+									server.createCommandSourceStack().withSuppressedOutput(),
+									"item replace entity @a weapon.mainhand with minecraft:spyglass");
+							}
+							catch (Throwable ignored) { }
+						});
+					}
+				}
+			}
+			if (player.getInventory().getSelectedItem().getItem() != Items.SPYGLASS)
+			{
+				player.getInventory().setSelectedItem(new ItemStack(Items.SPYGLASS));
+			}
+			// same as holding right click in-game
+			mc.options.keyUse.setDown(true);
+			if (!lockSpyglassActiveLogged && player.isScoping())
+			{
+				lockSpyglassActiveLogged = true;
+				LOGGER.info("[rawvk] lock spyglass active");
+			}
+		}
 	}
 
 	public static void tick()
@@ -216,7 +258,10 @@ public final class RawVkDebugDump
 		}
 		if (FLIGHT_DEBUG)
 		{
-			LOGGER.info("[rawvk] flight debug camera fov=" + Minecraft.getInstance().options.fov().get());
+				Minecraft debugMc = Minecraft.getInstance();
+			LOGGER.info("[rawvk] flight debug camera fov=" + debugMc.options.fov().get()
+				+ " scoping=" + (debugMc.player != null && debugMc.player.isScoping())
+				+ " zoomMag=" + CameraZoom.INSTANCE.magnification);
 			RawVkGpuTerrainRenderer.INSTANCE.dumpFlightDebug(new File(gameDir(), "rawvk-dump/flight-scene.txt").getPath());
 			RawVkGpuTerrainRenderer.INSTANCE.requestFlightGpuDump(new File(gameDir(), "rawvk-dump/flight-gpu.txt").getPath());
 		}
