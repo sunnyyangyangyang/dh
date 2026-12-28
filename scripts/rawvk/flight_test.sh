@@ -27,6 +27,7 @@ echo "rawvk flight test: speed=$SPEED blocks/tick frames=$FRAMES out=$OUT"
 
 mkdir -p "$OUT/dump"
 cp run/client/rawvk-dump/dh-color.rgba run/client/rawvk-dump/dh-depth.f32 run/client/rawvk-dump/dh-color.png "$OUT/dump/" 2>/dev/null || true
+cp run/client/screenshots/rawvk-mc.png "$OUT/dump/mc-screenshot.png" 2>/dev/null || true
 failed=0
 if ! python3 scripts/rawvk/check_vvl_log.py "$LOG" --allowlist scripts/rawvk/vvl-allowlist.txt --allow-fallback; then failed=1; fi
 if ! grep -q 'lock flight tick=' "$LOG"; then echo 'flight did not advance' >&2; failed=1; fi

@@ -55,8 +55,11 @@ public final class RawVkGpuMesher
 	// has settled. Pages come from lazily allocated slabs; empty slabs are released.
 	public static final int PAGE_RECORDS = 2048;
 	public static final int PAGE_SHIFT = 11;
-	public static final int OPAQUE_PAGES = 28;
-	public static final int NOSSAO_PAGES = 10;
+	// Observed per-section peaks on long flights: opaque 55262, noSSAO 46080 (before this bump),
+	// transparent 9778. Keep the shader constants in terrain_mesh.slang and dh_gpu_types.slangh
+	// in sync with these values (CPU and GPU index the same page table).
+	public static final int OPAQUE_PAGES = 32;
+	public static final int NOSSAO_PAGES = 28;
 	public static final int TRANSPARENT_PAGES = 8;
 	public static final int SLOT_PAGES = OPAQUE_PAGES + NOSSAO_PAGES + TRANSPARENT_PAGES;
 	public static final int OPAQUE_MAX_RECORDS = OPAQUE_PAGES * PAGE_RECORDS;
@@ -692,6 +695,7 @@ public final class RawVkGpuMesher
 	}
 
 	static GpuMeshJob latest(long pos) { return LATEST.get(pos); }
+	static int latestCount() { return LATEST.size(); }
 	/** True when a GPU mesh job for pos is queued or not yet registered in the renderer slot map. */
 	public static boolean hasPendingMeshJob(long pos) { return LATEST.containsKey(Long.valueOf(pos)); }
 	static void removeLatest(long pos, long sequence)

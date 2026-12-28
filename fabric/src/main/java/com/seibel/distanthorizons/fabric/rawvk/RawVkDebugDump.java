@@ -32,7 +32,8 @@ public final class RawVkDebugDump
 	private static final int DUMP_AT = Integer.getInteger("rawvk.dumpAt", -1);
 	private static final boolean AUTO_EXIT = Boolean.getBoolean("rawvk.autoExit");
  	/** opt-in: poll <gameDir>/rawvk.trigger each frame (default off to keep normal frames syscall-free) */
- 	private static final boolean TRIGGER_FILE = Boolean.getBoolean("rawvk.triggerFile");
+	private static final boolean TRIGGER_FILE = Boolean.getBoolean("rawvk.triggerFile");
+	private static final boolean FLIGHT_DEBUG = Boolean.getBoolean("rawvk.flightDebug");
 	private static final boolean LOCK_VIEW = Boolean.getBoolean("rawvk.lockView");
 	private static final float LOCK_YAW = Float.parseFloat(System.getProperty("rawvk.lockYaw", "0"));
 	private static final float LOCK_PITCH = Float.parseFloat(System.getProperty("rawvk.lockPitch", "15"));
@@ -212,6 +213,12 @@ public final class RawVkDebugDump
 			{
 				return;
 			}
+		}
+		if (FLIGHT_DEBUG)
+		{
+			LOGGER.info("[rawvk] flight debug camera fov=" + Minecraft.getInstance().options.fov().get());
+			RawVkGpuTerrainRenderer.INSTANCE.dumpFlightDebug(new File(gameDir(), "rawvk-dump/flight-scene.txt").getPath());
+			RawVkGpuTerrainRenderer.INSTANCE.requestFlightGpuDump(new File(gameDir(), "rawvk-dump/flight-gpu.txt").getPath());
 		}
 		if (!(colorWrapper.getTextureView() instanceof VulkanGpuTextureView colorView))
 		{
