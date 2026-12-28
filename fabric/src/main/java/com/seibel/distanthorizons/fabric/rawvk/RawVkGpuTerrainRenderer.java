@@ -157,6 +157,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int MAX_ITEMS = 65536;
 	private static final int GPU_MAX_ITEMS_PER_PASS = 16384;
 	private static final int MAX_SCENE_NODES = 16384;
+	// Root list is CPU-side validation metadata (terrain_select walks parent links, not roots);
+	// world load can transiently produce many roots before the quad tree settles.
+	private static final int MAX_SCENE_ROOTS = 64;
 	private static final int SCENE_SLOTS = 4;
 	private static final int SCENE_NODE_BYTES = 96;
 	private static final int SCENE_WRAPPER_BYTES = 16;
@@ -313,7 +316,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private boolean sceneRebuiltOnce = false;
 	private int sceneNodeCount = 0;
 	private int sceneRootCount = 0;
-	private final int[] sceneRoots = new int[16];
+	private final int[] sceneRoots = new int[MAX_SCENE_ROOTS];
 	private long sceneIndexBuffer = 0L;
 	private boolean useGpuLodThisFrame = false;
 	// canonical host scene state for incremental updates (stable node slots + wrapper ranges)
@@ -1300,6 +1303,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						// drop.zw unused by the shader; z carries the transparent sort enable flag
 						push.putFloat(0.0f);
 						push.putInt(0);
+						// terrain_select ignores the root list (ancestors come from parent links);
+						// the 16 push slots are kept so the push-constant layout stays unchanged.
 						for (int i = 0; i < 16; i++)
 						{
 							push.putInt(i < this.sceneRootCount ? this.sceneRoots[i] : 0);
@@ -2181,7 +2186,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private void rebuildGpuScene(RenderParam renderParams, LodQuadTree tree)
 	{
 		SceneCollector collector = new SceneCollector(tree, this.meshSections);
-		int[] rootSlots = new int[16];
+		int[] rootSlots = new int[MAX_SCENE_ROOTS];
 		int rootCount = 0;
 		var rootPositions = tree.rootNodePosIterator();
 		while (rootPositions.hasNext())
@@ -2199,9 +2204,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 			if (rootIndex >= 0)
 			{
-				if (rootCount >= 16)
+				if (rootCount >= MAX_SCENE_ROOTS)
 				{
-					throw new IllegalStateException("too many GPU LOD scene roots (>16)");
+					throw new IllegalStateException("too many GPU LOD scene roots (>" + MAX_SCENE_ROOTS + ")");
 				}
 				rootSlots[rootCount++] = rootIndex;
 			}
@@ -2694,9 +2699,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			if (index < 0)
 			{
-				if (this.sceneRootCount >= 16)
+				if (this.sceneRootCount >= MAX_SCENE_ROOTS)
 				{
-					throw new IllegalStateException("too many GPU LOD scene roots (>16)");
+					throw new IllegalStateException("too many GPU LOD scene roots (>" + MAX_SCENE_ROOTS + ")");
 				}
 				this.sceneRoots[this.sceneRootCount++] = slot;
 			}
@@ -2792,7 +2797,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (tree == null) return;
 		SceneCollector collector = new SceneCollector(tree, this.meshSections);
 		int collectorRootCount = 0;
-		int[] collectorRoots = new int[16];
+		int[] collectorRoots = new int[MAX_SCENE_ROOTS];
 		var rootPositions = tree.rootNodePosIterator();
 		while (rootPositions.hasNext())
 		{
@@ -2805,7 +2810,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				LOGGER.warn("[rawvk] scene validate: collector overflow: " + collector.overflowReason);
 				return;
 			}
-			if (rootIndex >= 0 && collectorRootCount < 16) collectorRoots[collectorRootCount++] = rootIndex;
+			if (rootIndex >= 0 && collectorRootCount < MAX_SCENE_ROOTS) collectorRoots[collectorRootCount++] = rootIndex;
 		}
 		int positionMismatches = 0;
 		int wordMismatches = 0;
