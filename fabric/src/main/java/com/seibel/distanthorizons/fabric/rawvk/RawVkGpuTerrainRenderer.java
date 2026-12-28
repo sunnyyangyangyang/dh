@@ -111,7 +111,7 @@ import org.lwjgl.vulkan.VkViewport;
  * Stage 4: GPU LOD selection. The CPU only maintains a GPU scene (the uploaded render-section
  * tree with per-pass wrapper ranges) when render sections appear/disappear; a single-thread
  * compute shader walks that tree each frame, picks the expected detail level by distance
- * (same formula as LodQuadTree.calcExpectedDetailLevel, non-zoomed), and emits the per-pass
+ * (same formula as LodQuadTree.calcExpectedDetailLevel, including the zoom detail cone), and emits the per-pass
  * draw items itself. The cull compute then reads the GPU-produced item count. The CPU render
  * list / per-frame item building is bypassed while this path is active.
  * Falls back to RawVkDhTerrainRenderer / Blaze on failure, and to the Stage 3 per-frame CPU
@@ -166,7 +166,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int SCENE_NODE_WORDS = 24;
 	private static final int[] SCENE_NODE_ZERO = new int[SCENE_NODE_WORDS];
 	private static final int SCENE_WRAPPER_WORDS = 4;
-	private static final int SELECT_PUSH_DATA_BYTES = 168;
+	private static final int SELECT_PUSH_DATA_BYTES = 184;
 	private static final int CULL_PUSH_DATA_BYTES = 232;
 	private static final int HZB_PUSH_DATA_BYTES = 48;
 	private static final int MESH_PUSH_DATA_BYTES = 40;
@@ -196,7 +196,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
 	private static final int MAX_RECORD_SLOTS = 4096;
-	private static final int HEAP_STORAGE_BUFFERS = 160;
+	// Static storage descriptors (~33) + one per mesh slab (MAX_SLABS) + retired-slab/model-table churn headroom.
+	private static final int HEAP_STORAGE_BUFFERS = RawVkGpuMesher.MAX_SLABS + 128;
 	// keep under the 1 MiB maxResourceHeapSize reported by RADV (3 passes * 4096 wrappers)
 	private static final int HEAP_SAMPLED_IMAGES = 3 * MAX_RECORD_SLOTS + 8;
 	private static final int HEAP_SAMPLERS = 16;
@@ -461,6 +462,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private double sceneDropOffLogBase = 1.0;
 	private int sceneMaxLeafDetail = 0;
 	private int sceneMinRootDetail = 0;
+	// zoom detail cone (CameraZoom), mirrored by terrain_select.slang's expectedDetailFor
+	private float sceneZoomMagnification = 1.0f;
+	private float sceneZoomConeTanHalfAngle = 0.0f;
+	private float sceneZoomLookDirX = 0.0f;
+	private float sceneZoomLookDirZ = 0.0f;
+	private float sceneZoomMaxViewDistance = Float.MAX_VALUE;
 	private LodQuadTree flightDebugTree;
 	private int lastWorldMinY = 0;
 	private int lastWorldMaxY = 0;
@@ -1300,20 +1307,23 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						push.putInt(this.sceneRootCount);
 						push.putFloat((float) this.sceneDropOffUnit);
 						push.putFloat((float) this.sceneDropOffLogBase);
-						// drop.zw unused by the shader; z carries the transparent sort enable flag
+						push.putFloat(this.sceneZoomMaxViewDistance);
 						push.putFloat(0.0f);
-						push.putInt(0);
+						push.putFloat(this.sceneZoomMagnification);
+						push.putFloat(this.sceneZoomConeTanHalfAngle);
+						push.putFloat(this.sceneZoomLookDirX);
+						push.putFloat(this.sceneZoomLookDirZ);
 						// terrain_select ignores the root list (ancestors come from parent links);
 						// the 16 push slots are kept so the push-constant layout stays unchanged.
 						for (int i = 0; i < 16; i++)
 						{
 							push.putInt(i < this.sceneRootCount ? this.sceneRoots[i] : 0);
 						}
-						RawVkPushData.putHandle(push, 128, hItems);
-						RawVkPushData.putHandle(push, 136, hVisibleCount);
-						RawVkPushData.putHandle(push, 144, hSceneNodes);
-						RawVkPushData.putHandle(push, 152, hSceneWrappers);
-						RawVkPushData.putHandle(push, 160, hMeshCounts);
+						RawVkPushData.putHandle(push, 144, hItems);
+						RawVkPushData.putHandle(push, 152, hVisibleCount);
+						RawVkPushData.putHandle(push, 160, hSceneNodes);
+						RawVkPushData.putHandle(push, 168, hSceneWrappers);
+						RawVkPushData.putHandle(push, 176, hMeshCounts);
 						push.position(SELECT_PUSH_DATA_BYTES);
 						push.flip();
 						RawVkPushData.push(cmd, push, stack);
@@ -1762,7 +1772,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					+ " lost=" + lost
 					+ " pagesAssigned=" + this.meshPageAssigned + " peakPages=" + this.meshPagePeakAssigned
 					+ " freePages=" + this.meshPageStackCount + " slabs=" + this.meshSlabCount
-					+ " recordMiB=" + (this.meshSlabCount * (RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES) / (1024L * 1024L))
+					+ " recordMiB=" + ((long) this.meshSlabCount * RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES / (1024L * 1024L))
 					+ " pageTableKB=" + ((long) RawVkGpuMesher.MESH_COUNTS_WORDS * 4L / 1024L));
 			String loadTiming = LodRenderSection.rawvkLoadTimingSummary();
 			if (loadTiming != null)
@@ -2075,11 +2085,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			return;
 		}
 		this.prepareGpuMesh();
-		if (CameraZoom.INSTANCE.magnification > CameraZoom.NOT_ZOOMED_MAGNIFICATION)
-		{
-			// zoomed cameras use a directional detail cone in the CPU quad tree; keep using that path
-			return;
-		}
+		CameraZoom zoom = CameraZoom.INSTANCE;
+		this.sceneZoomMagnification = (float) zoom.magnification;
+		this.sceneZoomConeTanHalfAngle = (float) zoom.coneTanHalfAngle;
+		this.sceneZoomLookDirX = (float) zoom.lookDirectionX;
+		this.sceneZoomLookDirZ = (float) zoom.lookDirectionZ;
+		this.sceneZoomMaxViewDistance = (float) zoom.maxViewDistanceInBlocks;
 		if (renderParams.renderBufferHandler == null)
 		{
 			return;
@@ -2826,7 +2837,32 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			if (slotObj == null)
 			{
 				positionMismatches++;
-				if (logged++ < 5) LOGGER.warn("[rawvk] scene validate: node missing pos=" + DhSectionPos.toString(pos));
+				if (logged++ < 5)
+				{
+					QuadNode<LodRenderSection> missNode = tree.tryGetNode(pos);
+					LodRenderSection missSection = missNode != null ? missNode.value : null;
+					LodBufferContainer missContainer = missSection != null ? missSection.renderBufferContainer : null;
+					boolean missHasContainer = missContainer != null && missContainer.buffersUploaded;
+					int missTreeKids = 0;
+					int missSceneKids = 0;
+					for (int k = 0; k < 4; k++)
+					{
+						long childPos = DhSectionPos.getChildByIndex(pos, k);
+						if (tree.tryGetNode(childPos) != null) missTreeKids++;
+						if (this.sceneNodeByPos.containsKey(Long.valueOf(childPos))) missSceneKids++;
+					}
+					long missParentPos = DhSectionPos.getParentPos(pos);
+					LOGGER.warn("[rawvk] scene validate: node missing pos=" + DhSectionPos.toString(pos)
+						+ " treeNode=" + (missNode != null) + " hasContainer=" + missHasContainer
+						+ " canRender=" + (missSection != null && missSection.canRender())
+						+ " uploadInProgress=" + (missSection != null && missSection.gpuUploadInProgress())
+						+ " uploadComplete=" + (missSection != null && missSection.gpuUploadComplete())
+						+ " meshEntry=" + this.meshSections.containsKey(Long.valueOf(pos))
+						+ " pendingJob=" + RawVkGpuMesher.hasPendingMeshJob(pos)
+						+ " treeKids=" + missTreeKids + " sceneKids=" + missSceneKids
+						+ " parentScene=" + this.sceneNodeByPos.containsKey(Long.valueOf(missParentPos))
+						+ " parentTree=" + (tree.tryGetNode(missParentPos) != null));
+				}
 				continue;
 			}
 			int slot = slotObj.intValue();
@@ -3030,7 +3066,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			int flags = this.sceneNodeWords[b + 7];
 			boolean has = (flags & 1) != 0;
 			boolean cover = (flags & 2) != 0;
-			int expected = this.flightExpectedDetail(this.sceneNodeWords[b], this.sceneNodeWords[b + 1]);
+			int expected = this.flightExpectedDetail(this.sceneNodeWords[b], this.sceneNodeWords[b + 1], this.sceneNodeWords[b + 2], detail);
 			if (first)
 			{
 				boolean selects = (detail <= expected) ? has : (!cover && has);
@@ -3069,11 +3105,24 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		return true;
 	}
 
-	private int flightExpectedDetail(int centerX, int centerZ)
+	private int flightExpectedDetail(int centerX, int centerZ, int width, int detail)
 	{
 		double dx = (double)(centerX - this.selectionPosX);
 		double dz = (double)(centerZ - this.selectionPosZ);
 		double dist = Math.max(Math.sqrt(dx * dx + dz * dz), 0.0001);
+		if (this.sceneZoomMagnification > 1.0f && detail < 12)
+		{
+			double radius = width * (Math.sqrt(2.0) / 2.0);
+			double along = dx * this.sceneZoomLookDirX + dz * this.sceneZoomLookDirZ;
+			double across = Math.abs(dx * this.sceneZoomLookDirZ - dz * this.sceneZoomLookDirX);
+			boolean inCone = along >= -radius
+					&& along - radius <= this.sceneZoomMaxViewDistance
+					&& across <= along * this.sceneZoomConeTanHalfAngle + radius;
+			if (inCone)
+			{
+				dist = Math.max(dist / this.sceneZoomMagnification, 0.0001);
+			}
+		}
 		int rawDetail = (int)(Math.log(dist / this.sceneDropOffUnit) / this.sceneDropOffLogBase);
 		int clamped = Math.min(Math.max(rawDetail, this.sceneMaxLeafDetail), this.sceneMinRootDetail);
 		return clamped + DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL;
@@ -3215,7 +3264,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					int cx = DhSectionPos.getCenterBlockPosX(pos);
 					int cz = DhSectionPos.getCenterBlockPosZ(pos);
 					int detail = DhSectionPos.getDetailLevel(pos);
-					int expected = this.flightExpectedDetail(cx, cz);
+					int expected = this.flightExpectedDetail(cx, cz, DhSectionPos.getBlockWidth(pos), detail);
 					if (hidden)
 					{
 						hiddenCount++;

@@ -57,14 +57,19 @@ final class RawVkModelTableMirror
 		if (words != null)
 		{
 			long bytes = Math.max(4096L, (long) words.length * 4L);
-			bytes = (bytes + 4095L) & ~4095L;
 			if (this.buffer == null || bytes > this.buffer.size())
 			{
+				// grow geometrically: each resize changes the buffer address/range and costs a new
+				// storage-buffer descriptor (retired for 5 frames), so doubling avoids hammering the heap
+				// during large loads when many block models are registered in quick succession
+				long newBytes = bytes;
 				if (this.buffer != null)
 				{
+					newBytes = Math.max(newBytes, this.buffer.size() * 2L);
 					this.retired.add(this.buffer);
 				}
-				this.buffer = RawVkHostBuffer.create(vk, physicalDevice, bytes, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+				newBytes = (newBytes + 4095L) & ~4095L;
+				this.buffer = RawVkHostBuffer.create(vk, physicalDevice, newBytes, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 			}
 			IntBuffer dst = MemoryUtil.memByteBuffer(this.buffer.mappedPointer(), (int) this.buffer.size())
 					.order(ByteOrder.nativeOrder()).asIntBuffer();

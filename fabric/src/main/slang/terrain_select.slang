@@ -6,13 +6,14 @@ static const int MESH_SLOT_MAX_Y_WORD = 9;
 
 // Push data block (vkCmdPushDataEXT); handles are descriptor-heap indices (see TerrainRoot).
 
-// 128-byte push constant block written by Java (matches RawVkGpuTerrainRenderer.SELECT_PUSH_CONSTANT_BYTES).
+// Push constant block written by Java (matches RawVkGpuTerrainRenderer.SELECT_PUSH_DATA_BYTES).
 struct SelectParams
 {
     int4 player;    // x = selection player block X, y = selection player block Z, z = worldMinY, w = worldMaxY
     int4 params0;   // x = nodeCount, y = passBase, z = countIndex, w = passIndex (0 opaque, 1 withoutSSAO, 2 transparent)
     int4 params1;   // x = maxLeafDetail, y = minRootDetail, z = sectionMinDetail, w = rootCount
-    float4 drop;    // x = detailDropOffDistanceUnit, y = detailDropOffLogBase, zw unused
+    float4 drop;    // x = detailDropOffDistanceUnit, y = detailDropOffLogBase, z = zoom max view distance, w unused
+    float4 zoom;    // x = magnification, y = coneTanHalfAngle, z = lookDirX, w = lookDirZ
     int4 rootsA;    // root node indices 0-3
     int4 rootsB;    // root node indices 4-7
     int4 rootsC;    // root node indices 8-11
@@ -28,11 +29,28 @@ struct SelectParams
 // Node selection is completely local: a node is selected when it is visited (all ancestors
 // descend) and its own rule picks it. Parent indices live in SceneNode.minCorner.z, so one
 // thread per scene node can evaluate selection and emit its wrappers without a tree walk.
+// Mirrors LodQuadTree.calcExpectedDetailLevel: when zoomed in, nodes inside the camera's
+// directional detail cone get their distance divided by the magnification.
+bool coneIntersectsCircle(float dx, float dz, float radius)
+{
+    float along = dx * select.zoom.z + dz * select.zoom.w;
+    if (along < -radius) { return false; }
+    if (along - radius > select.drop.z) { return false; }
+    float across = abs(dx * select.zoom.w - dz * select.zoom.z);
+    return across <= along * select.zoom.y + radius;
+}
+
 int expectedDetailFor(SceneNode node)
 {
     float dx = float(node.centerDetail.x - select.player.x);
     float dz = float(node.centerDetail.y - select.player.y);
     float dist = max(sqrt(dx * dx + dz * dz), 0.0001);
+    // HIGHEST_DOWNSAMPLE_DETAIL_LEVEL = 12 (section detail levels 12+ can't zoom)
+    if (select.zoom.x > 1.0 && node.centerDetail.w < 12
+        && coneIntersectsCircle(dx, dz, float(node.centerDetail.z) * 0.70710678))
+    {
+        dist = max(dist / select.zoom.x, 0.0001);
+    }
     int rawDetail = int(log(dist / select.drop.x) / select.drop.y);
     return min(max(rawDetail, select.params1.x), select.params1.y) + select.params1.z;
 }
@@ -66,7 +84,7 @@ void selectEmit(DescriptorHandle<RWStructuredBuffer<DrawItem>> items,
 }
 
 // Hierarchical LOD selection on the uploaded render-section tree.
-// Same rules as LodQuadTree's recursion (non-zoomed):
+// Same rules as LodQuadTree's recursion (including the zoom detail cone):
 //   - detail <= expected: render this node if it has uploaded buffers; otherwise descend.
 //   - detail > expected: descend when all 4 children exist and are coverable; otherwise render
 //     this node if it has buffers (fallback while finer sections are still loading), else descend.
