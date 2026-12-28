@@ -216,6 +216,7 @@ public final class RawVkDebugDump
 		}
 		if (FLIGHT_DEBUG)
 		{
+			LOGGER.info("[rawvk] flight debug camera fov=" + Minecraft.getInstance().options.fov().get());
 			RawVkGpuTerrainRenderer.INSTANCE.dumpFlightDebug(new File(gameDir(), "rawvk-dump/flight-scene.txt").getPath());
 			RawVkGpuTerrainRenderer.INSTANCE.requestFlightGpuDump(new File(gameDir(), "rawvk-dump/flight-gpu.txt").getPath());
 		}

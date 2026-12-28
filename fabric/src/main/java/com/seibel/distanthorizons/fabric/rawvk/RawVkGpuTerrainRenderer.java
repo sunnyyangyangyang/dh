@@ -161,6 +161,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int SCENE_NODE_BYTES = 96;
 	private static final int SCENE_WRAPPER_BYTES = 16;
 	private static final int SCENE_NODE_WORDS = 24;
+	private static final int[] SCENE_NODE_ZERO = new int[SCENE_NODE_WORDS];
 	private static final int SCENE_WRAPPER_WORDS = 4;
 	private static final int SELECT_PUSH_DATA_BYTES = 168;
 	private static final int CULL_PUSH_DATA_BYTES = 232;
@@ -1286,7 +1287,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						push.putInt(this.selectionPosZ);
 						push.putInt(worldMinY);
 						push.putInt(worldMaxY);
-						push.putInt(this.sceneNodeCount);
+						push.putInt(this.sceneNodeHighWater);
 						push.putInt(passBase);
 						push.putInt(countIndex);
 						push.putInt(passIndex);
@@ -1312,7 +1313,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						push.flip();
 						RawVkPushData.push(cmd, push, stack);
 					}
-					VK12.vkCmdDispatch(cmd, Math.max(1, (this.sceneNodeCount + 63) / 64), 1, 1);
+					VK12.vkCmdDispatch(cmd, Math.max(1, (this.sceneNodeHighWater + 63) / 64), 1, 1);
 					if (passIndex == 2 && TRANS_SELECT_SORT && this.transSortPipeline != 0L)
 					{
 						VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.transSortPipeline);
@@ -2312,6 +2313,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			if (this.sceneNodeAllocated[i])
 			{
 				writeWords(this.sceneNodeBuffers[slot], this.sceneNodeWords, i * SCENE_NODE_WORDS, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
+			}
+			else
+			{
+				// Select iterates every slot up to sceneNodeHighWater; freed slots must read as empty nodes.
+				writeWords(this.sceneNodeBuffers[slot], SCENE_NODE_ZERO, 0, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
 			}
 		}
 		for (int pass = 0; pass < 3; pass++)
