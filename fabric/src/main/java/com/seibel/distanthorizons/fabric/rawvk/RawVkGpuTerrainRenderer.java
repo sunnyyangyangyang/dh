@@ -195,7 +195,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int DRAW_ITEM_BYTES = 48;
 	private static final int INDIRECT_STRIDE = 20;
 	private static final int FRAME_SLOTS = 4;
-	private static final int MAX_RECORD_SLOTS = 4096;
+	private static final int MAX_RECORD_SLOTS = 8192;
 	// Static storage descriptors (~33) + one per mesh slab (MAX_SLABS) + retired-slab/model-table churn headroom.
 	private static final int HEAP_STORAGE_BUFFERS = RawVkGpuMesher.MAX_SLABS + 128;
 	// keep under the 1 MiB maxResourceHeapSize reported by RADV (3 passes * 4096 wrappers)
