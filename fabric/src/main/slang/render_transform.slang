@@ -300,6 +300,8 @@ uint resolveColor(Cfg cfg, int attrRef, uint gx, uint gz, int biomeIdx, int topY
         int colX = int(gx) - 1;
         int colZ = int(gz) - 1;
         bool centerCol = (gx >= 1u && gx <= 64u && gz >= 1u && gz <= 64u);
+        bool xEdge = (gx == 0u || gx == 65u);
+        bool zEdge = (gz == 0u || gz == 65u);
         int relY = topYRel - 1;
         uint sumR = 0u;
         uint sumG = 0u;
@@ -308,12 +310,21 @@ uint resolveColor(Cfg cfg, int attrRef, uint gx, uint gz, int biomeIdx, int topY
         for (int dx = -cfg.radius; dx <= cfg.radius; dx++)
         {
             int relX = (colX * blockWidth + dx) >> cfg.detail;
-            bool okX = centerCol ? (relX >= 0 && relX < 64) : (relX >= -1 && relX <= 64);
+            // The old CPU path transforms each neighbor edge strip from a data source
+            // with only that one edge column/row populated: edge columns sample along
+            // their strip only; corner columns sample only themselves.
+            bool okX;
+            if (centerCol) { okX = relX >= 0 && relX < 64; }
+            else if (xEdge) { okX = (relX == colX); }
+            else { okX = relX >= 0 && relX < 64; }
             if (!okX) continue;
             for (int dz = -cfg.radius; dz <= cfg.radius; dz++)
             {
                 int relZ = (colZ * blockWidth + dz) >> cfg.detail;
-                bool okZ = centerCol ? (relZ >= 0 && relZ < 64) : (relZ >= -1 && relZ <= 64);
+                bool okZ;
+                if (centerCol) { okZ = relZ >= 0 && relZ < 64; }
+                else if (zEdge) { okZ = (relZ == colZ); }
+                else { okZ = relZ >= 0 && relZ < 64; }
                 if (!okZ) continue;
                 int sampleBiome = biomeAtPadded(uint(relX + 1), uint(relZ + 1), relY);
                 if (sampleBiome < 0) continue;
@@ -408,12 +419,24 @@ int blockAtY(uint start, uint count, int blockY)
     }
     return -1;
 }
-uint sideLight(Cfg cfg, Attr cur, int ax, int az, int blockY, uint faceIndex, bool centerCol)
+uint sideLight(Cfg cfg, Attr cur, int ax, int az, int blockY, uint faceIndex, uint gx, uint gz)
 {
     if ((cur.fullFaceMask & (1u << faceIndex)) != 0u) return 0u;
-    int lo = centerCol ? 1 : 0;
-    int hi = centerCol ? 65 : 66;
-    if (ax < lo || ax >= hi || az < lo || az >= hi) return 0u;
+    bool centerCol = (gx >= 1u && gx <= 64u && gz >= 1u && gz <= 64u);
+    bool ok;
+    if (centerCol)
+    {
+        ok = ax >= 1 && ax < 65 && az >= 1 && az < 65;
+    }
+    else
+    {
+        bool xEdge = (gx == 0u || gx == 65u);
+        bool zEdge = (gz == 0u || gz == 65u);
+        if (xEdge && zEdge) { ok = false; }
+        else if (xEdge) { ok = (ax == int(gx) && az >= 1 && az < 65); }
+        else { ok = (az == int(gz) && ax >= 1 && ax < 65); }
+    }
+    if (!ok) return 0u;
     uint entry = sectionColumnTable() + (uint(ax) + uint(az) * WIDTH) * 2u;
     uint start = secGet(entry);
     uint count = secGet(entry + 1u) & 0xFFFFu;
@@ -433,16 +456,16 @@ uint sideLight(Cfg cfg, Attr cur, int ax, int az, int blockY, uint faceIndex, bo
     }
     return 0u;
 }
-uint getSideSkyLight(Cfg cfg, int attrRef, uint gx, uint gz, int blockY, bool isCenter)
+uint getSideSkyLight(Cfg cfg, int attrRef, uint gx, uint gz, int blockY)
 {
     Attr cur = fetchAttr(attrRef, cfg.waterIndex);
     int x = int(gx);
     int z = int(gz);
     uint best = 0u;
-    best = max(best, sideLight(cfg, cur, x + 1, z, blockY, 5u, isCenter));
-    best = max(best, sideLight(cfg, cur, x - 1, z, blockY, 4u, isCenter));
-    best = max(best, sideLight(cfg, cur, x, z + 1, blockY, 3u, isCenter));
-    best = max(best, sideLight(cfg, cur, x, z - 1, blockY, 2u, isCenter));
+    best = max(best, sideLight(cfg, cur, x + 1, z, blockY, 5u, gx, gz));
+    best = max(best, sideLight(cfg, cur, x - 1, z, blockY, 4u, gx, gz));
+    best = max(best, sideLight(cfg, cur, x, z + 1, blockY, 3u, gx, gz));
+    best = max(best, sideLight(cfg, cur, x, z - 1, blockY, 2u, gx, gz));
     return best;
 }
 
@@ -604,7 +627,7 @@ void transformColumn(Cfg cfg, uint gx, uint gz, bool isCenter, bool modelsInThis
         }
         if (skyLight == 0 && isDrawnAsModel(cfg, modelsInThisColumn, blockId))
         {
-            skyLight = int(getSideSkyLight(cfg, attrRef, gx, gz, topY - 1, isCenter));
+            skyLight = int(getSideSkyLight(cfg, attrRef, gx, gz, topY - 1));
         }
         bool canMerge = blockId == lastBlockId
                 || (!isDrawnAsModel(cfg, modelsInThisColumn, blockId) && !isDrawnAsModel(cfg, modelsInThisColumn, lastBlockId));

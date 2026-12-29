@@ -1,0 +1,571 @@
+package com.seibel.distanthorizons.fabric.rawvk.worldgen;
+
+import com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode;
+import com.seibel.distanthorizons.core.config.Config;
+import com.seibel.distanthorizons.core.level.AbstractDhLevel;
+import com.seibel.distanthorizons.core.level.DhClientLevel;
+import com.seibel.distanthorizons.core.level.DhClientServerLevel;
+import com.seibel.distanthorizons.core.level.IDhClientLevel;
+import com.seibel.distanthorizons.core.level.IDhLevel;
+import com.seibel.distanthorizons.core.logging.DhLogger;
+import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
+import com.seibel.distanthorizons.core.pos.DhChunkPos;
+import com.seibel.distanthorizons.core.pos.DhSectionPos;
+import com.seibel.distanthorizons.core.sql.dto.ChunkHashDTO;
+import com.seibel.distanthorizons.core.wrapperInterfaces.chunk.IChunkWrapper;
+import com.seibel.distanthorizons.fabric.rawvk.RawVkGpuWorldgen;
+import com.seibel.distanthorizons.fabric.rawvk.RawVkRuntime;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Stage 4c CPU orchestration for the client-side GPU worldgen pipeline:
+ * chunk payload accumulation -> leaf partial GLS1 rebuild -> parent/child propagation
+ * -> GLS1 store + chunk hashes + render reload notifications.
+ */
+public final class GpuWorldgenManager
+{
+	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
+	private static final long MAX_PENDING_PAYLOAD_BYTES = 256L * 1024 * 1024;
+	private static final int MAX_QUEUED_GPU_JOBS = 32;
+	private static final int MAX_REL_DETAIL = 8;
+	private static final int MAX_DOWNSAMPLE_REL_DETAIL = 6;
+
+	private static final ConcurrentHashMap<IDhLevel, LevelState> LEVELS = new ConcurrentHashMap<>();
+	private static final ConcurrentLinkedQueue<Runnable> TASKS = new ConcurrentLinkedQueue<>();
+	private static final ConcurrentLinkedQueue<Runnable> RETRY = new ConcurrentLinkedQueue<>();
+	private static final Object WAKE_LOCK = new Object();
+	private static final AtomicLong PENDING_PAYLOAD_BYTES = new AtomicLong();
+	private static final Thread WORKER;
+
+	static
+	{
+		Thread worker = null;
+		if (RawVkGpuWorldgen.ENABLED)
+		{
+			worker = new Thread(GpuWorldgenManager::workerLoop, "rawvk-gpu-worldgen");
+			worker.setDaemon(true);
+			worker.start();
+		}
+		WORKER = worker;
+	}
+
+	private GpuWorldgenManager() { }
+
+	private static final class SectionPending
+	{
+		final long pos;
+		final int[][] payloads = new int[16][];
+		final int[] hashes = new int[16];
+		volatile boolean scheduled = false;
+
+		SectionPending(long pos) { this.pos = pos; }
+
+		boolean hasPayloads()
+		{
+			synchronized (this)
+			{
+				for (int i = 0; i < 16; i++) { if (this.payloads[i] != null) { return true; } }
+				return false;
+			}
+		}
+	}
+
+	private static final class LevelState
+	{
+		final IDhLevel level;
+		final GpuLodSectionStore store;
+		final ConcurrentHashMap<Long, SectionPending> pending = new ConcurrentHashMap<>();
+		final ConcurrentHashMap<Long, Boolean> busy = new ConcurrentHashMap<>();
+		final AtomicLong droppedFull = new AtomicLong();
+		final AtomicLong extractFailed = new AtomicLong();
+		final AtomicLong leafBuilt = new AtomicLong();
+		final AtomicLong parentBuilt = new AtomicLong();
+		final AtomicLong childBuilt = new AtomicLong();
+		final AtomicLong failed = new AtomicLong();
+
+		LevelState(IDhLevel level)
+		{
+			this.level = level;
+			this.store = GpuLodSectionStore.forLevel(level);
+		}
+	}
+
+	private static LevelState stateFor(IDhLevel level)
+	{
+		return LEVELS.computeIfAbsent(level, LevelState::new);
+	}
+
+	public static boolean isEnabled() { return RawVkGpuWorldgen.ENABLED; }
+
+	public static long leafBuiltCount(IDhLevel level)
+	{
+		LevelState st = LEVELS.get(level);
+		return st == null ? 0L : st.leafBuilt.get();
+	}
+
+	public static String statsString(IDhLevel level)
+	{
+		LevelState st = LEVELS.get(level);
+		return st == null ? "no-state" : statsString(st);
+	}
+
+	/** Called from the chunk update path on a LOD builder thread. */
+	public static boolean tryHandleChunkUpdate(IDhLevel level, IChunkWrapper chunkWrapper, int chunkHash)
+	{
+		if (!RawVkGpuWorldgen.ENABLED || !(level instanceof IDhClientLevel) || chunkWrapper == null)
+		{
+			return false;
+		}
+		if (RawVkRuntime.device() == null)
+		{
+			return false;
+		}
+		try
+		{
+			int[] payload = RawChunkPayloadExtractor.extract(level.getLevelWrapper(), chunkWrapper);
+			if (payload == null)
+			{
+				return false;
+			}
+			enqueue(level, payload, chunkHash);
+			return true;
+		}
+		catch (Throwable t)
+		{
+			LevelState st = LEVELS.get(level);
+			long n = st == null ? 1 : st.extractFailed.incrementAndGet();
+			if (n <= 3)
+			{
+				LOGGER.warn("[rawvk] GPU worldgen chunk extraction failed: " + t, t);
+			}
+			return false;
+		}
+	}
+
+	private static void enqueue(IDhLevel level, int[] payload, int chunkHash)
+	{
+		int chunkX = RawChunkPayload.chunkX(payload);
+		int chunkZ = RawChunkPayload.chunkZ(payload);
+		long pos = DhSectionPos.encode((byte) DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL, chunkX >> 2, chunkZ >> 2);
+		LevelState st = stateFor(level);
+		long bytes = (long) payload.length * 4L;
+		if (PENDING_PAYLOAD_BYTES.get() + bytes > MAX_PENDING_PAYLOAD_BYTES)
+		{
+			st.droppedFull.incrementAndGet();
+			return;
+		}
+		SectionPending p = st.pending.computeIfAbsent(Long.valueOf(pos), k -> new SectionPending(pos));
+		int slot = (chunkX & 3) | ((chunkZ & 3) << 2);
+		long delta;
+		synchronized (p)
+		{
+			int[] old = p.payloads[slot];
+			delta = bytes - (old == null ? 0L : (long) old.length * 4L);
+			p.payloads[slot] = payload;
+			p.hashes[slot] = chunkHash;
+		}
+		PENDING_PAYLOAD_BYTES.addAndGet(delta);
+		scheduleLeafIfIdle(st, pos, p);
+	}
+
+	private static void scheduleLeafIfIdle(LevelState st, long pos, SectionPending p)
+	{
+		synchronized (p)
+		{
+			if (p.scheduled) { return; }
+			p.scheduled = true;
+		}
+		schedule(() -> startLeaf(st, pos, p));
+	}
+
+	private static void startLeaf(LevelState st, long pos, SectionPending p)
+	{
+		if (st.busy.containsKey(Long.valueOf(pos)))
+		{
+			retry(() -> startLeaf(st, pos, p));
+			return;
+		}
+		int[][] payloads = new int[16][];
+		int[] hashes = new int[16];
+		int changedMask = 0;
+		long snapshotBytes = 0L;
+		synchronized (p)
+		{
+			boolean any = false;
+			for (int i = 0; i < 16; i++)
+			{
+				if (p.payloads[i] != null)
+				{
+					any = true;
+					payloads[i] = p.payloads[i];
+					hashes[i] = p.hashes[i];
+					changedMask |= 1 << i;
+					snapshotBytes += (long) p.payloads[i].length * 4L;
+					p.payloads[i] = null;
+				}
+			}
+			p.scheduled = false;
+			if (!any) { return; }
+		}
+		PENDING_PAYLOAD_BYTES.addAndGet(-snapshotBytes);
+		st.busy.put(Long.valueOf(pos), Boolean.TRUE);
+		try
+		{
+			int[] existing = st.store.get(pos);
+			GpuLodLeafPlanner.Plan plan = GpuLodLeafPlanner.plan(existing, payloads, worldCompressionMode());
+			int flags = plan.seedWords[GpuLodSection.H_FLAGS] & GpuLodSection.PROPAGATION_FLAGS;
+			flags = (flags & ~GpuLodSection.FLAG_REGENERATE_LEAF) | GpuLodSection.FLAG_APPLY_TO_PARENT;
+			plan.seedWords[GpuLodSection.H_FLAGS] = flags;
+			waitForGpuQueue();
+			final int snapChangedMask = changedMask;
+			final int[] snapHashes = hashes;
+			RawVkGpuWorldgen.submit(RawVkGpuWorldgen.leafJob(plan.payloadConcat, plan.payloadBases,
+					plan.chunkXs, plan.chunkZs, existing, plan.meta, plan.seedWords, plan.height, plan.minY,
+					plan.scratchWordsPerChunk,
+					result -> schedule(() -> finishLeaf(st, pos, p, snapChangedMask, snapHashes, result))));
+		}
+		catch (Throwable t)
+		{
+			st.busy.remove(Long.valueOf(pos));
+			st.failed.incrementAndGet();
+			LOGGER.warn("[rawvk] GPU worldgen leaf plan failed " + DhSectionPos.toString(pos) + ": " + t, t);
+		}
+	}
+
+	private static void finishLeaf(LevelState st, long pos, SectionPending p, int changedMask, int[] hashes, int[] result)
+	{
+		st.busy.remove(Long.valueOf(pos));
+		if (result == null)
+		{
+			st.failed.incrementAndGet();
+			if (p.hasPayloads()) { scheduleLeafIfIdle(st, pos, p); }
+			return;
+		}
+		try
+		{
+			st.store.save(result, dataCompressionMode());
+			st.leafBuilt.incrementAndGet();
+			saveChunkHashes(st, pos, changedMask, hashes);
+			reloadPos(st.level, pos);
+		}
+		catch (Throwable t)
+		{
+			st.failed.incrementAndGet();
+			LOGGER.warn("[rawvk] GPU worldgen leaf save failed " + DhSectionPos.toString(pos) + ": " + t, t);
+		}
+		if (p.hasPayloads()) { scheduleLeafIfIdle(st, pos, p); }
+		if (GpuLodSection.hasFlag(result, GpuLodSection.FLAG_APPLY_TO_PARENT))
+		{
+			propagateParent(st, pos, result);
+		}
+		if (GpuLodSection.hasFlag(result, GpuLodSection.FLAG_APPLY_TO_CHILDREN))
+		{
+			scheduleChildPhase(st, pos, result);
+		}
+	}
+
+	private static void propagateParent(LevelState st, long childPos, int[] childWords)
+	{
+		long parentPos = DhSectionPos.getParentPos(childPos);
+		int parentDetail = DhSectionPos.getDetailLevel(parentPos) - DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL;
+		if (parentDetail > MAX_REL_DETAIL)
+		{
+			return;
+		}
+		if (st.busy.putIfAbsent(Long.valueOf(parentPos), Boolean.TRUE) != null)
+		{
+			retry(() -> propagateParent(st, childPos, childWords));
+			return;
+		}
+		try
+		{
+			int[] parentExisting = st.store.get(parentPos);
+			GpuLodUpdaterPlanner.Plan plan = GpuLodUpdaterPlanner.planParent(parentExisting, childWords, worldCompressionMode());
+			waitForGpuQueue();
+			RawVkGpuWorldgen.submit(RawVkGpuWorldgen.parentJob(parentExisting, childWords,
+					plan.meta, plan.seedWords, plan.height,
+					result -> schedule(() -> finishParent(st, parentPos, parentExisting, plan.offsetX, plan.offsetZ, result))));
+		}
+		catch (Throwable t)
+		{
+			st.busy.remove(Long.valueOf(parentPos));
+			st.failed.incrementAndGet();
+			LOGGER.warn("[rawvk] GPU worldgen parent plan failed " + DhSectionPos.toString(parentPos) + ": " + t, t);
+		}
+	}
+
+	private static void finishParent(LevelState st, long parentPos, int[] oldParent, int offX, int offZ, int[] newParent)
+	{
+		st.busy.remove(Long.valueOf(parentPos));
+		if (newParent == null)
+		{
+			st.failed.incrementAndGet();
+			return;
+		}
+		try
+		{
+			boolean changed = GpuLodUpdaterPlanner.parentDataChanged(oldParent, newParent, offX, offZ);
+			if (changed)
+			{
+				int parentDetail = GpuLodSection.detail(newParent);
+				int flags = newParent[GpuLodSection.H_FLAGS] & ~GpuLodSection.FLAG_REGENERATE_LEAF;
+				if (parentDetail < MAX_REL_DETAIL) { flags |= GpuLodSection.FLAG_APPLY_TO_PARENT; }
+				else { flags &= ~GpuLodSection.FLAG_APPLY_TO_PARENT; }
+				newParent[GpuLodSection.H_FLAGS] = flags;
+				st.store.save(newParent, dataCompressionMode());
+				st.parentBuilt.incrementAndGet();
+				reloadPos(st.level, parentPos);
+				if ((flags & GpuLodSection.FLAG_APPLY_TO_PARENT) != 0)
+				{
+					propagateParent(st, parentPos, newParent);
+				}
+				if ((flags & GpuLodSection.FLAG_APPLY_TO_CHILDREN) != 0)
+				{
+					scheduleChildPhase(st, parentPos, newParent);
+				}
+			}
+		}
+		catch (Throwable t)
+		{
+			st.failed.incrementAndGet();
+			LOGGER.warn("[rawvk] GPU worldgen parent save failed " + DhSectionPos.toString(parentPos) + ": " + t, t);
+		}
+	}
+
+	private static void scheduleChildPhase(LevelState st, long parentPos, int[] parentWords)
+	{
+		schedule(() ->
+		{
+			try
+			{
+				clearFlagAndSave(st, parentPos, GpuLodSection.FLAG_APPLY_TO_CHILDREN);
+				int parentDetail = GpuLodSection.detail(parentWords);
+				if (parentDetail >= MAX_DOWNSAMPLE_REL_DETAIL)
+				{
+					return;
+				}
+				for (int ci = 0; ci < 4; ci++)
+				{
+					startChildUpdate(st, parentPos, parentWords, ci);
+				}
+			}
+			catch (Throwable t)
+			{
+				st.failed.incrementAndGet();
+				LOGGER.warn("[rawvk] GPU worldgen child phase failed " + DhSectionPos.toString(parentPos) + ": " + t, t);
+			}
+		});
+	}
+
+	private static void startChildUpdate(LevelState st, long parentPos, int[] parentWords, int childIndex)
+	{
+		long childPos = DhSectionPos.getChildByIndex(parentPos, childIndex);
+		if (st.busy.putIfAbsent(Long.valueOf(childPos), Boolean.TRUE) != null)
+		{
+			retry(() -> startChildUpdate(st, parentPos, parentWords, childIndex));
+			return;
+		}
+		try
+		{
+			int[] existingChild = st.store.get(childPos);
+			GpuLodUpdaterPlanner.Plan plan = GpuLodUpdaterPlanner.planChild(existingChild, parentWords, childIndex, worldCompressionMode());
+			waitForGpuQueue();
+			RawVkGpuWorldgen.submit(RawVkGpuWorldgen.childJob(parentWords, existingChild,
+					plan.meta, plan.seedWords, plan.height,
+					result -> schedule(() -> finishChild(st, childPos, plan.anyEmptyChild, result))));
+		}
+		catch (Throwable t)
+		{
+			st.busy.remove(Long.valueOf(childPos));
+			st.failed.incrementAndGet();
+			LOGGER.warn("[rawvk] GPU worldgen child plan failed " + DhSectionPos.toString(childPos) + ": " + t, t);
+		}
+	}
+
+	private static void finishChild(LevelState st, long childPos, boolean dataChanged, int[] result)
+	{
+		st.busy.remove(Long.valueOf(childPos));
+		if (result == null)
+		{
+			st.failed.incrementAndGet();
+			return;
+		}
+		try
+		{
+			if (dataChanged)
+			{
+				int childDetail = GpuLodSection.detail(result);
+				int flags = result[GpuLodSection.H_FLAGS] & ~(GpuLodSection.FLAG_APPLY_TO_CHILDREN | GpuLodSection.FLAG_REGENERATE_LEAF);
+				if (childDetail > 0) { flags |= GpuLodSection.FLAG_APPLY_TO_CHILDREN; }
+				else { flags |= GpuLodSection.FLAG_REGENERATE_LEAF; }
+				result[GpuLodSection.H_FLAGS] = flags;
+				st.store.save(result, dataCompressionMode());
+				st.childBuilt.incrementAndGet();
+				reloadPos(st.level, childPos);
+				if ((flags & GpuLodSection.FLAG_APPLY_TO_CHILDREN) != 0)
+				{
+					scheduleChildPhase(st, childPos, result);
+				}
+			}
+		}
+		catch (Throwable t)
+		{
+			st.failed.incrementAndGet();
+			LOGGER.warn("[rawvk] GPU worldgen child save failed " + DhSectionPos.toString(childPos) + ": " + t, t);
+		}
+	}
+
+	private static void clearFlagAndSave(LevelState st, long pos, int flag)
+	{
+		int[] words = st.store.get(pos);
+		if (words == null || !GpuLodSection.hasFlag(words, flag))
+		{
+			return;
+		}
+		int[] copy = words.clone();
+		GpuLodSection.setFlag(copy, flag, false);
+		try
+		{
+			st.store.save(copy, dataCompressionMode());
+		}
+		catch (Exception e)
+		{
+			LOGGER.warn("[rawvk] GPU worldgen flag save failed " + DhSectionPos.toString(pos) + ": " + e, e);
+		}
+	}
+
+	private static void saveChunkHashes(LevelState st, long pos, int changedMask, int[] hashes)
+	{
+		if (Config.Common.LodBuilding.disableUnchangedChunkCheck.get())
+		{
+			return;
+		}
+		if (!(st.level instanceof AbstractDhLevel dhLevel) || dhLevel.chunkHashRepo == null)
+		{
+			return;
+		}
+		int sectionX = DhSectionPos.getX(pos);
+		int sectionZ = DhSectionPos.getZ(pos);
+		for (int slot = 0; slot < 16; slot++)
+		{
+			if ((changedMask & (1 << slot)) == 0) { continue; }
+			int chunkX = sectionX * 4 + (slot & 3);
+			int chunkZ = sectionZ * 4 + (slot >> 2);
+			try
+			{
+				dhLevel.chunkHashRepo.save(new ChunkHashDTO(new DhChunkPos(chunkX, chunkZ), hashes[slot]));
+			}
+			catch (Throwable t)
+			{
+				LOGGER.warn("[rawvk] GPU worldgen chunk hash save failed: " + t, t);
+			}
+		}
+	}
+
+	private static void reloadPos(IDhLevel level, long pos)
+	{
+		if (level instanceof DhClientServerLevel clientServerLevel)
+		{
+			clientServerLevel.clientside.reloadPos(pos);
+		}
+		else if (level instanceof DhClientLevel clientLevel)
+		{
+			clientLevel.clientside.reloadPos(pos);
+		}
+	}
+
+	private static int worldCompressionMode()
+	{
+		return Config.Common.LodBuilding.worldCompression.get().value;
+	}
+
+	private static EDhApiDataCompressionMode dataCompressionMode()
+	{
+		return Config.Common.LodBuilding.dataCompression.get();
+	}
+
+	private static void waitForGpuQueue()
+	{
+		while (RawVkGpuWorldgen.queuedJobs() >= MAX_QUEUED_GPU_JOBS)
+		{
+			try { Thread.sleep(2L); }
+			catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+		}
+	}
+
+	private static void schedule(Runnable task)
+	{
+		TASKS.add(task);
+		synchronized (WAKE_LOCK) { WAKE_LOCK.notifyAll(); }
+	}
+
+	private static void retry(Runnable task)
+	{
+		RETRY.add(task);
+		synchronized (WAKE_LOCK) { WAKE_LOCK.notifyAll(); }
+	}
+
+	private static void workerLoop()
+	{
+		long lastStats = System.nanoTime();
+		for (;;)
+		{
+			Runnable task = TASKS.poll();
+			if (task == null)
+			{
+				task = RETRY.poll();
+			}
+			if (task == null)
+			{
+				synchronized (WAKE_LOCK)
+				{
+					task = TASKS.poll();
+					if (task == null)
+					{
+						task = RETRY.poll();
+						if (task == null)
+						{
+							try { WAKE_LOCK.wait(10L); }
+							catch (InterruptedException e) { return; }
+							long now = System.nanoTime();
+							if (now - lastStats > 15_000_000_000L)
+							{
+								lastStats = now;
+								logStats();
+							}
+							continue;
+						}
+					}
+				}
+			}
+			try { task.run(); }
+			catch (Throwable t)
+			{
+				LOGGER.warn("[rawvk] GPU worldgen worker task failed: " + t, t);
+			}
+		}
+	}
+
+	public static void logStats()
+	{
+		for (LevelState st : LEVELS.values())
+		{
+			if (st.leafBuilt.get() == 0L && st.parentBuilt.get() == 0L && st.childBuilt.get() == 0L
+					&& st.failed.get() == 0L && st.droppedFull.get() == 0L)
+			{
+				continue;
+			}
+			LOGGER.info("[rawvk] GPU worldgen stats: " + statsString(st));
+		}
+	}
+
+	public static String statsString(LevelState st)
+	{
+		return "leaf=" + st.leafBuilt.get() + " parent=" + st.parentBuilt.get() + " child=" + st.childBuilt.get()
+				+ " failed=" + st.failed.get() + " droppedFull=" + st.droppedFull.get()
+				+ " extractFailed=" + st.extractFailed.get()
+				+ " pendingBytes=" + PENDING_PAYLOAD_BYTES.get() + " " + RawVkGpuWorldgen.statsString();
+	}
+}

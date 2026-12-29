@@ -37,6 +37,7 @@
     ,"client.MixinRenderBufferHandler"
     ,"client.MixinLodRenderSection"
     ,"client.MixinColumnRenderBufferBuilder"
+    ,"client.MixinAbstractDhLevel"
   ],
   "server": [],
   "injectors": {

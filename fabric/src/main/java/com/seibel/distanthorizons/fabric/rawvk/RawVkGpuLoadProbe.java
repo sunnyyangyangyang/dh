@@ -8,6 +8,12 @@ import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
 import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.fullData.FullDataPointIdMap;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
+import com.seibel.distanthorizons.core.dataObjects.render.ColumnRenderSource;
+import com.seibel.distanthorizons.core.dataObjects.transformers.FullDataToRenderDataTransformer;
+import com.seibel.distanthorizons.core.enums.EDhDirection;
+import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
+import com.seibel.distanthorizons.core.level.DhClientLevel;
+import com.seibel.distanthorizons.core.level.DhClientServerLevel;
 import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
 import com.seibel.distanthorizons.core.level.IDhLevel;
 import com.seibel.distanthorizons.core.logging.DhLogger;
@@ -23,6 +29,7 @@ import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionConverter;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionEncoder;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionStore;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuWorldgenManager;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadExtractor;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
@@ -37,8 +44,21 @@ public final class RawVkGpuLoadProbe
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
 	private static final boolean CONVERT = Boolean.getBoolean("rawvk.convertGls1");
 	private static final boolean TEST = Boolean.getBoolean("rawvk.gpuLoadTest");
+	private static final boolean WG_TEST = Boolean.getBoolean("rawvk.gpuWorldgenTest");
+	private static final boolean WORD_TEST = Boolean.getBoolean("rawvk.gpuLoadWordTest");
+	private static int wordPhase = 0;
+	private static int wordTicks = 0;
+	private static long wordPos = 0L;
+	private static long[] wordPosList = null;
+	private static int wordIndex = 0;
+	private static boolean wordStarted = false;
 	private static final boolean AUTO_EXIT = Boolean.getBoolean("rawvk.autoExit");
 	private static int state = 0;
+	private static int wgPhase = 0;
+	private static int wgTicks = 0;
+	private static long wgPos = 0L;
+	private static int[] wgRef = null;
+	private static int[] wgStartStored = null;
 	private static int testPhase = 0;
 	private static int testTicks = 0;
 	private static long testPos = 0L;
@@ -47,6 +67,16 @@ public final class RawVkGpuLoadProbe
 
 	public static void tick()
 	{
+		if (WORD_TEST)
+		{
+			wordTestTick();
+			return;
+		}
+		if (WG_TEST)
+		{
+			worldgenTestTick();
+			return;
+		}
 		if (TEST)
 		{
 			testTick();
@@ -75,6 +105,7 @@ public final class RawVkGpuLoadProbe
 		state = 1;
 		int threads = Integer.getInteger("rawvk.convertGls1Threads", 8);
 		int limit = Integer.getInteger("rawvk.convertGls1Limit", 0);
+		long sinceMs = Long.getLong("rawvk.convertGls1SinceMs", 0L);
 		EDhApiDataCompressionMode mode = Config.Common.LodBuilding.dataCompression.get();
 		String modeOverride = System.getProperty("rawvk.convertGls1Mode");
 		if (modeOverride != null)
@@ -86,11 +117,12 @@ public final class RawVkGpuLoadProbe
 		}
 		final EDhApiDataCompressionMode finalMode = mode;
 		final int finalLimit = limit;
+		final long finalSinceMs = sinceMs;
 		Thread thread = new Thread(() ->
 		{
 			try
 			{
-				GpuLodSectionConverter.Stats stats = GpuLodSectionConverter.convertAll(dhLevel, wrapper, finalMode, threads, finalLimit);
+				GpuLodSectionConverter.Stats stats = GpuLodSectionConverter.convertAll(dhLevel, wrapper, finalMode, threads, finalLimit, finalSinceMs);
 				LOGGER.info("[rawvk] convertGls1 DONE converted=" + stats.converted + " failed=" + stats.failed);
 			}
 			catch (Throwable t)
@@ -105,6 +137,356 @@ public final class RawVkGpuLoadProbe
 		}, "rawvk-gls1-convert-main");
 		thread.setDaemon(true);
 		thread.start();
+	}
+
+	private static void wordTestTick()
+	{
+		try
+		{
+			Minecraft mc = Minecraft.getInstance();
+			ClientLevel level = mc.level;
+			if (level == null || mc.player == null) { return; }
+			IClientLevelWrapper wrapper = ClientLevelWrapper.getWrapper(level);
+			if (wrapper == null) { return; }
+			IDhLevel dhLevel = wrapper.getDhLevel();
+			if (dhLevel == null) { return; }
+			if (wordPhase == 0)
+			{
+				if (wordPosList == null)
+				{
+					String spec = System.getProperty("rawvk.gpuLoadWordTestPos");
+					if (spec != null && !spec.isEmpty())
+					{
+						String[] parts = spec.split(";");
+						wordPosList = new long[parts.length];
+						for (int i = 0; i < parts.length; i++)
+						{
+							String[] xz = parts[i].split(",");
+							wordPosList[i] = DhSectionPos.encode(DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL,
+									Integer.parseInt(xz[0].trim()), Integer.parseInt(xz[1].trim()));
+						}
+					}
+					else
+					{
+						int cx = mc.player.blockPosition().getX() >> 4;
+						int cz = mc.player.blockPosition().getZ() >> 4;
+						wordPosList = new long[] { DhSectionPos.encode(DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL, cx >> 2, cz >> 2) };
+					}
+				}
+				wordIndex = 0;
+				wordPhase = 1;
+				wordStarted = false;
+				return;
+			}
+			if (wordPhase == 1 && !wordStarted)
+			{
+				wordPos = wordPosList[wordIndex];
+				RawVkGpuRenderLoader.capturedJobWords = null;
+				RawVkGpuRenderLoader.capturePos = wordPos;
+				if (dhLevel instanceof DhClientServerLevel l) { l.clientside.reloadPos(wordPos); }
+				else if (dhLevel instanceof DhClientLevel l) { l.clientside.reloadPos(wordPos); }
+				LOGGER.info("[rawvk] GPU load word test: waiting for job at " + DhSectionPos.toString(wordPos));
+				wordStarted = true;
+				wordTicks = 0;
+				return;
+			}
+			if (wordPhase == 1)
+			{
+				wordTicks++;
+				int[] gpu = RawVkGpuRenderLoader.capturedJobWords;
+				if (gpu == null)
+				{
+					if (wordTicks > 900)
+					{
+						LOGGER.error("[rawvk] GPU load word test FAIL: no captured job");
+						wordPhase = 3;
+					}
+					return;
+				}
+				AbstractDhApiRenderDefinition renderDef = OverrideInjector.INSTANCE.get(AbstractDhApiRenderDefinition.class);
+				int[] cpu = buildOldJob(dhLevel, wrapper, renderDef, wordPos);
+				if (cpu == null)
+				{
+					LOGGER.error("[rawvk] GPU load word test FAIL: old CPU job unavailable");
+					wordPhase = 3;
+					return;
+				}
+				String mismatch = compareJobs(gpu, cpu);
+				if (mismatch == null)
+				{
+					LOGGER.info("[rawvk] GPU load word test PASS pos=" + DhSectionPos.toString(wordPos)
+							+ " gpuSets=" + gpu[RawVkGpuMesher.H_SET_COUNT]
+							+ " cpuSets=" + cpu[RawVkGpuMesher.H_SET_COUNT]
+							+ " gpuWords=" + gpu.length + " cpuWords=" + cpu.length);
+				}
+				else
+				{
+					LOGGER.error("[rawvk] GPU load word test FAIL pos=" + DhSectionPos.toString(wordPos) + ": " + mismatch);
+				}
+				wordIndex++;
+				wordStarted = false;
+				wordTicks = 0;
+				if (wordIndex < wordPosList.length) { return; }
+				wordPhase = 2;
+				return;
+			}
+			if (wordPhase == 2)
+			{
+				wordPhase = 3;
+			}
+			if (wordPhase == 3)
+			{
+				if (RawVkGpuRenderLoader.capturedJobWords == null) { /* keep captured for inspection */ }
+				if (AUTO_EXIT) { mc.execute(mc::stop); }
+				wordPhase = 4;
+			}
+		}
+		catch (Throwable t)
+		{
+			LOGGER.error("[rawvk] GPU load word test exception", t);
+			wordPhase = 3;
+		}
+	}
+
+	private static int[] buildOldJob(IDhLevel dhLevel, IClientLevelWrapper wrapper,
+			AbstractDhApiRenderDefinition renderDef, long pos) throws Exception
+	{
+		if (renderDef == null) { return null; }
+		FullDataSourceProviderV2 provider = dhLevel.getFullDataProvider();
+		try (FullDataSourceV2 centerDs = provider.get(pos))
+		{
+			if (centerDs == null) { return null; }
+			ColumnRenderSource center = FullDataToRenderDataTransformer.transformFullDataToRenderSource(centerDs, wrapper, renderDef, null);
+			if (center == null) { return null; }
+			try
+			{
+				ColumnRenderSource[] adj = new ColumnRenderSource[EDhDirection.CARDINAL_COMPASS.length];
+				for (EDhDirection dir : EDhDirection.CARDINAL_COMPASS)
+				{
+					long adjPos = DhSectionPos.getAdjacentPos(pos, dir);
+					EDhDirection adjDir = dir.opposite();
+					try (FullDataSourceV2 adjDs = provider.getAdjForDirection(adjPos, adjDir))
+					{
+						if (adjDs != null)
+						{
+							adj[dir.compassIndex] = FullDataToRenderDataTransformer.transformFullDataToRenderSource(adjDs, wrapper, renderDef, adjDir);
+						}
+					}
+				}
+				ColumnRenderSource[][] diag = new ColumnRenderSource[2][2];
+				if (DhSectionPos.getDetailLevel(pos) == DhSectionPos.SECTION_BLOCK_DETAIL_LEVEL)
+				{
+					for (int wx = 0; wx < 2; wx++)
+					{
+						for (int nz = 0; nz < 2; nz++)
+						{
+							EDhDirection ns = (nz == 0) ? EDhDirection.NORTH : EDhDirection.SOUTH;
+							EDhDirection ew = (wx == 0) ? EDhDirection.WEST : EDhDirection.EAST;
+							long diagPos = DhSectionPos.getAdjacentPos(DhSectionPos.getAdjacentPos(pos, ns), ew);
+							EDhDirection adjDir = ew.opposite();
+							try (FullDataSourceV2 diagDs = provider.getAdjForDirection(diagPos, adjDir))
+							{
+								if (diagDs != null)
+								{
+									diag[wx][nz] = FullDataToRenderDataTransformer.transformFullDataToRenderSource(diagDs, wrapper, renderDef, adjDir);
+								}
+							}
+						}
+					}
+				}
+				try
+				{
+					return RawVkGpuMesher.buildJobWordsForTest(center, wrapper, renderDef, adj, diag);
+				}
+				finally
+				{
+					for (ColumnRenderSource c : adj) { if (c != null) { c.close(); } }
+					for (int wx = 0; wx < 2; wx++) { for (int nz = 0; nz < 2; nz++) { if (diag[wx][nz] != null) { diag[wx][nz].close(); } } }
+				}
+			}
+			finally
+			{
+				center.close();
+			}
+		}
+	}
+
+	private static String compareJobs(int[] gpu, int[] cpu)
+	{
+		int gSlices = gpu[RawVkGpuMesher.H_VERTICAL_SLICES];
+		int cSlices = cpu[RawVkGpuMesher.H_VERTICAL_SLICES];
+		if (gSlices != cSlices) { return "slices " + gSlices + "/" + cSlices; }
+		int gCols = gpu[RawVkGpuMesher.H_COL_OFFSET];
+		int cCols = cpu[RawVkGpuMesher.H_COL_OFFSET];
+		int gPts = gpu[RawVkGpuMesher.H_POINT_OFFSET];
+		int cPts = cpu[RawVkGpuMesher.H_POINT_OFFSET];
+		int gSets = gpu[RawVkGpuMesher.H_SET_OFFSET];
+		int cSets = cpu[RawVkGpuMesher.H_SET_OFFSET];
+		int gModelOff = gpu[RawVkGpuMesher.H_MODEL_OFFSET];
+		int cModelOff = cpu[RawVkGpuMesher.H_MODEL_OFFSET];
+		int mismatch = 0;
+		StringBuilder detail = new StringBuilder();
+		for (int gz = 0; gz <= 65; gz++)
+		{
+			for (int gx = 0; gx <= 65; gx++)
+			{
+				if ((gx == 0 || gx == 65) && (gz == 0 || gz == 65)) { continue; }
+				int colIdx = gx + gz * 66;
+				int gb = gCols + colIdx * 4;
+				int cb = cCols + colIdx * 4;
+				for (int k = 0; k < 3; k++)
+				{
+					if (gpu[gb + k] != cpu[cb + k])
+					{
+						mismatch++;
+						if (detail.length() < 500) { detail.append("col ").append(gx).append(',').append(gz).append(" w").append(k).append(' ').append(Integer.toHexString(gpu[gb + k])).append('/').append(Integer.toHexString(cpu[cb + k])).append("; "); }
+					}
+				}
+				for (int i = 0; i < gSlices; i++)
+				{
+					int gp = gPts + (colIdx * gSlices + i) * 4;
+					int cp = cPts + (colIdx * gSlices + i) * 4;
+					for (int k = 0; k < 3; k++)
+					{
+						if (gpu[gp + k] != cpu[cp + k])
+						{
+							mismatch++;
+							if (detail.length() < 500) { detail.append("col ").append(gx).append(',').append(gz).append(" s").append(i).append(" p").append(k).append(' ').append(Integer.toHexString(gpu[gp + k])).append('/').append(Integer.toHexString(cpu[cp + k])).append("; "); }
+						}
+					}
+					int gw3 = gpu[gp + 3];
+					int cw3 = cpu[cp + 3];
+					int gFluid = (gw3 >>> 16) & 0xF;
+					int cFluid = (cw3 >>> 16) & 0xF;
+					boolean gWl = (gw3 & (1 << 20)) != 0;
+					boolean cWl = (cw3 & (1 << 20)) != 0;
+					if (gFluid != cFluid || gWl != cWl)
+					{
+						mismatch++;
+						if (detail.length() < 500) { detail.append("col ").append(gx).append(',').append(gz).append(" s").append(i).append(" fluid/wl ").append(gFluid).append('/').append(cFluid).append(' ').append(gWl).append('/').append(cWl).append("; "); }
+					}
+					int gsIdx = gw3 & 0xFFFF;
+					int csIdx = cw3 & 0xFFFF;
+					if ((gsIdx == 0xFFFF) != (csIdx == 0xFFFF))
+					{
+						mismatch++;
+						if (detail.length() < 500) { detail.append("col ").append(gx).append(',').append(gz).append(" s").append(i).append(" setPresence ").append(gsIdx).append('/').append(csIdx).append("; "); }
+					}
+					else if (gsIdx != 0xFFFF)
+					{
+						int gsb = gSets + gsIdx * 24;
+						int csb = cSets + csIdx * 24;
+						int[] setWords = { 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
+						for (int k : setWords)
+						{
+							if (gpu[gsb + k] != cpu[csb + k])
+							{
+								mismatch++;
+								if (detail.length() < 500) { detail.append("col ").append(gx).append(',').append(gz).append(" s").append(i).append(" setw").append(k).append(' ').append(Integer.toHexString(gpu[gsb + k])).append('/').append(Integer.toHexString(cpu[csb + k])).append("; "); }
+								break;
+							}
+						}
+						int quadCount = gpu[gsb + 2];
+						if (quadCount > 0 && gpu[gsb + 2] == cpu[csb + 2])
+						{
+							int gmo = gModelOff + gpu[gsb + 1] * 12;
+							int cmo = cModelOff + cpu[csb + 1] * 12;
+							for (int k = 0; k < 9; k++)
+							{
+								if (gpu[gmo + k] != cpu[cmo + k])
+								{
+									mismatch++;
+									if (detail.length() < 500) { detail.append("col ").append(gx).append(',').append(gz).append(" quad w").append(k).append(' ').append(Integer.toHexString(gpu[gmo + k])).append('/').append(Integer.toHexString(cpu[cmo + k])).append("; "); }
+									break;
+								}
+							}
+						}
+					}
+				}
+				if (mismatch > 64) { return "too many mismatches(" + mismatch + "): " + detail; }
+			}
+		}
+		return mismatch == 0 ? null : "mismatches=" + mismatch + " " + detail;
+	}
+
+	private static void worldgenTestTick()
+	{
+		try
+		{
+			Minecraft mc = Minecraft.getInstance();
+			ClientLevel level = mc.level;
+			if (level == null || mc.player == null) { return; }
+			IClientLevelWrapper wrapper = ClientLevelWrapper.getWrapper(level);
+			if (wrapper == null) { return; }
+			IDhLevel dhLevel = wrapper.getDhLevel();
+			if (dhLevel == null) { return; }
+			if (wgPhase == 0)
+			{
+				int centerCx = mc.player.blockPosition().getX() >> 4;
+				int centerCz = mc.player.blockPosition().getZ() >> 4;
+				int sectionX = centerCx >> 2;
+				int sectionZ = centerCz >> 2;
+				int[][] payloads = new int[16][];
+				for (int lz = 0; lz < 4; lz++)
+				{
+					for (int lx = 0; lx < 4; lx++)
+					{
+						LevelChunk chunk = level.getChunkSource().getChunkNow(sectionX * 4 + lx, sectionZ * 4 + lz);
+						if (chunk == null) { return; }
+						payloads[lx + lz * 4] = RawChunkPayloadExtractor.extract(wrapper, new ChunkWrapper(chunk, wrapper));
+					}
+				}
+				int compressionMode = Config.Common.LodBuilding.worldCompression.get().value;
+				GpuLodSectionAssembler.Result assembled = GpuLodSectionAssembler.assemble(payloads,
+						EDhApiWorldGenerationStep.LIGHT.value, compressionMode);
+				wgRef = assembled.words;
+				wgPos = GpuLodSectionStore.posOf(wgRef);
+				GpuLodSectionStore store = GpuLodSectionStore.forLevel(dhLevel);
+				wgStartStored = store.get(wgPos);
+				LOGGER.info("[rawvk] GPU worldgen test prepared pos=" + DhSectionPos.toString(wgPos)
+						+ " refWords=" + wgRef.length + " points=" + GpuLodSection.pointCount(wgRef)
+						+ " startStored=" + (wgStartStored == null ? "null" : String.valueOf(wgStartStored.length)));
+				wgPhase = 1;
+				wgTicks = 0;
+				return;
+			}
+			if (wgPhase == 1)
+			{
+				wgTicks++;
+				GpuLodSectionStore store = GpuLodSectionStore.forLevel(dhLevel);
+				int[] cur = store.get(wgPos);
+				boolean updated = cur != null && cur != wgStartStored;
+				if ((updated && wgTicks > 30) || wgTicks > 900)
+				{
+					String mismatch = cur == null ? "stored section missing" : compareSectionsSemantic(wgRef, cur);
+					if (mismatch == null)
+					{
+						LOGGER.info("[rawvk] GPU worldgen test PASS words=" + cur.length + " " + GpuWorldgenManager.statsString(dhLevel));
+					}
+					else
+					{
+						LOGGER.error("[rawvk] GPU worldgen test FAIL: " + mismatch + " " + GpuWorldgenManager.statsString(dhLevel));
+					}
+					wgPhase = 2;
+					wgTicks = 0;
+				}
+				return;
+			}
+			if (wgPhase == 2)
+			{
+				wgTicks++;
+				if (wgTicks > 5)
+				{
+					wgPhase = 3;
+					if (AUTO_EXIT) { mc.execute(mc::stop); }
+				}
+			}
+		}
+		catch (Throwable t)
+		{
+			LOGGER.error("[rawvk] GPU worldgen test exception", t);
+			wgPhase = 3;
+		}
 	}
 
 	private static void testTick()

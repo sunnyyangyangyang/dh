@@ -61,9 +61,10 @@ public final class RawVkGpuRenderLoader
 	private static final IWrapperFactory WRAPPER_FACTORY = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
 	private static final String RENDER_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/render_transform.spv";
 	private static final String JOB_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/job_pack.spv";
-	private static final int SLOT_COUNT = 4;
-	private static final int MAX_JOBS_PER_FRAME = 2;
-	private static final int HEAP_STORAGE_BUFFERS = 128;
+	private static final int SLOT_COUNT = 24;
+	private static final int MAX_JOBS_PER_FRAME = 12;
+	private static final long ARENA_ALLOC_WAIT_MS = 1500L;
+	private static final int HEAP_STORAGE_BUFFERS = 512;
 	private static final int BUF_PADDED = 0;
 	private static final int BUF_BLOCKS = 1;
 	private static final int BUF_TINTS = 2;
@@ -127,6 +128,9 @@ public final class RawVkGpuRenderLoader
 	private static final AtomicLong ARENA_FULL = new AtomicLong();
 	private static final AtomicLong FALLBACK_API_OVERRIDE = new AtomicLong();
 	private static final AtomicLong INIT_FAILED = new AtomicLong();
+	/** Test hook: copy the produced job words of this section pos after GPU completion. */
+	public static volatile long capturePos = Long.MIN_VALUE;
+	public static volatile int[] capturedJobWords = null;
 
 	private static VulkanDevice deviceRef = null;
 	private static VkDevice vk = null;
@@ -235,8 +239,8 @@ public final class RawVkGpuRenderLoader
 				}
 			}
 			boolean modelsDrawn = BlockRenderRegistry.modelsDrawnAtDetailLevel((byte) detail, renderDefinition);
-			boolean usesTextures = (Config.Client.Advanced.Graphics.Texture.enableTexturedLods.get()
-					&& detail <= Config.Client.Advanced.Graphics.Texture.maxTexturedLodDetailLevel.get()) || modelsDrawn;
+			boolean usesTextures = Config.Client.Advanced.Graphics.Texture.enableTexturedLods.get()
+					&& detail <= Config.Client.Advanced.Graphics.Texture.maxTexturedLodDetailLevel.get();
 			boolean hasSetIds = usesTextures || modelsDrawn;
 			boolean doTransparency = Config.Client.Advanced.Graphics.Quality.transparency.get() == EDhApiTransparency.COMPLETE;
 			boolean caveCullingJob = Config.Client.Advanced.Graphics.Culling.enableCaveCulling.get();
@@ -293,7 +297,11 @@ public final class RawVkGpuRenderLoader
 					+ library.modelQuadCount * RawVkGpuMesher.MODEL_WORDS
 					+ 66 * 66 * RawVkGpuMesher.COL_WORDS
 					+ 66 * 66 * slices * RawVkGpuMesher.POINT_WORDS;
-			block = RawVkGpuMesher.allocateZeroedInputBlock(maxWords);
+			if (!RawVkGpuMesher.inputArenaReady())
+			{
+				return false;
+			}
+			block = RawVkGpuMesher.allocateZeroedInputBlockBlocking(maxWords, ARENA_ALLOC_WAIT_MS);
 			if (block == null)
 			{
 				long n = ARENA_FULL.incrementAndGet();
@@ -551,6 +559,10 @@ public final class RawVkGpuRenderLoader
 			if (req == null)
 			{
 				continue;
+			}
+			if (req.pos == capturePos)
+			{
+				capturedJobWords = RawVkGpuMesher.readInputBlockWords(req.block);
 			}
 			if (isClosed(req))
 			{

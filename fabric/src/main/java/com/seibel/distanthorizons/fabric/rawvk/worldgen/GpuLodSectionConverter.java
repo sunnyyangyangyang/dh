@@ -53,11 +53,29 @@ public final class GpuLodSectionConverter
 
 	public static Stats convertAll(IDhLevel level, ILevelWrapper levelWrapper, EDhApiDataCompressionMode mode, int threads, int limit)
 	{
+		return convertAll(level, levelWrapper, mode, threads, limit, 0L);
+	}
+
+	public static Stats convertAll(IDhLevel level, ILevelWrapper levelWrapper, EDhApiDataCompressionMode mode, int threads, int limit, long sinceLastModifiedMs)
+	{
 		long start = System.nanoTime();
 		FullDataSourceProviderV2 provider = level.getFullDataProvider();
-		LongArrayList positions = provider.repo.getAllPositions();
+		LongArrayList positions;
+		if (sinceLastModifiedMs > 0L)
+		{
+			positions = loadModifiedPositions(provider.repo.databaseFile, sinceLastModifiedMs);
+			if (limit > 0 && positions.size() > limit)
+			{
+				positions = new LongArrayList(positions.subList(0, limit));
+			}
+		}
+		else
+		{
+			positions = provider.repo.getAllPositions();
+		}
+		final LongArrayList positionList = positions;
 		GpuLodSectionStore store = GpuLodSectionStore.forLevel(level);
-		int total = limit > 0 ? Math.min(limit, positions.size()) : positions.size();
+		int total = limit > 0 ? Math.min(limit, positionList.size()) : positionList.size();
 		int threadCount = Math.max(1, Math.min(threads, Runtime.getRuntime().availableProcessors()));
 		LOGGER.info("[rawvk] GLS1 convert start: rows=" + total + " threads=" + threadCount
 				+ " mode=" + mode + " db=" + store.databaseFile());
@@ -84,7 +102,7 @@ public final class GpuLodSectionConverter
 					{
 						return;
 					}
-					long pos = positions.getLong(index);
+					long pos = positionList.getLong(index);
 					try (FullDataSourceV2 ds = provider.get(pos))
 					{
 						if (ds == null || ds.isEmpty || ds.mapping.isEmpty())
@@ -125,5 +143,34 @@ public final class GpuLodSectionConverter
 				+ " skippedEmpty=" + stats.skippedEmpty + " failed=" + stats.failed
 				+ " bytes=" + stats.bytes + " seconds=" + String.format(java.util.Locale.ROOT, "%.1f", stats.seconds));
 		return stats;
+	}
+
+	private static LongArrayList loadModifiedPositions(java.io.File databaseFile, long sinceMs)
+	{
+		LongArrayList list = new LongArrayList();
+		try
+		{
+			Class.forName("org.sqlite.JDBC");
+			try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + databaseFile.getAbsolutePath());
+					java.sql.PreparedStatement ps = conn.prepareStatement(
+							"SELECT DetailLevel, PosX, PosZ FROM FullData WHERE LastModifiedUnixDateTime > ?"))
+			{
+				ps.setLong(1, sinceMs);
+				try (java.sql.ResultSet rs = ps.executeQuery())
+				{
+					while (rs.next())
+					{
+						byte detail = (byte) (rs.getByte("DetailLevel") + com.seibel.distanthorizons.core.pos.DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL);
+						long pos = com.seibel.distanthorizons.core.pos.DhSectionPos.encode(detail, rs.getInt("PosX"), rs.getInt("PosZ"));
+						list.add(pos);
+					}
+				}
+			}
+		}
+		catch (Exception e)
+		{
+			throw new RuntimeException("unable to query modified FullData rows", e);
+		}
+		return list;
 	}
 }

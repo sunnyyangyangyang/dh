@@ -21,6 +21,7 @@ public abstract class MixinVulkanDeviceClose
 		RawVkProbe.release();
 		RawVkDhTerrainRenderer.INSTANCE.release();
 		RawVkGpuRenderLoader.release();
+		com.seibel.distanthorizons.fabric.rawvk.RawVkGpuWorldgen.release();
 		RawVkGpuTerrainRenderer.INSTANCE.release();
 		RawVkRuntime.setDevice(null);
 		RawVkRuntime.setPhysicalDevice(null);

@@ -199,6 +199,14 @@ public final class RawVkGpuMesher
 		}
 	}
 
+	public static boolean inputArenaReady()
+	{
+		synchronized (INPUT_LOCK)
+		{
+			return inputArenaPointer != 0L;
+		}
+	}
+
 	/** Allocates an arena block and zeroes its words (GPU job output target). */
 	public static InputBlock allocateZeroedInputBlock(int words)
 	{
@@ -209,6 +217,62 @@ public final class RawVkGpuMesher
 		}
 		zeroInputBlock(block);
 		return block;
+	}
+
+	/**
+	 * Allocates a zeroed arena block, waiting up to timeoutMs for in-flight blocks to retire.
+	 * Used by loader threads as backpressure during section loading bursts.
+	 */
+	public static InputBlock allocateZeroedInputBlockBlocking(int words, long timeoutMs)
+	{
+		long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+		synchronized (INPUT_LOCK)
+		{
+			for (;;)
+			{
+				if (inputArenaPointer == 0L)
+				{
+					return null;
+				}
+				InputBlock block = allocateInputBlockLocked(words);
+				if (block != null)
+				{
+					MemoryUtil.memSet(inputArenaPointer + (long) block.startWord * 4L, 0, (long) block.words * 4L);
+					return block;
+				}
+				long remaining = deadline - System.nanoTime();
+				if (remaining <= 0L)
+				{
+					return null;
+				}
+				try
+				{
+					INPUT_LOCK.wait(Math.max(1L, Math.min(remaining / 1_000_000L, 25L)));
+				}
+				catch (InterruptedException e)
+				{
+					Thread.currentThread().interrupt();
+					return null;
+				}
+			}
+		}
+	}
+
+	/** Copies the words of a live input arena block (diagnostics/tests). */
+	public static int[] readInputBlockWords(InputBlock block)
+	{
+		synchronized (INPUT_LOCK)
+		{
+			int[] words = new int[block.words];
+			if (inputArenaPointer != 0L)
+			{
+				for (int i = 0; i < words.length; i++)
+				{
+					words[i] = MemoryUtil.memGetInt(inputArenaPointer + (long) (block.startWord + i) * 4L);
+				}
+			}
+			return words;
+		}
 	}
 
 	public static void zeroInputBlock(InputBlock block)
@@ -241,32 +305,37 @@ public final class RawVkGpuMesher
 	{
 		synchronized (INPUT_LOCK)
 		{
-			if (inputArenaPointer == 0L || words <= 0 || words > inputArenaCapacityWords)
-			{
-				return null;
-			}
-			for (int i = 0; i < inputFreeBlocks.size(); i++)
-			{
-				InputBlock free = inputFreeBlocks.get(i);
-				if (free.words < words)
-				{
-					continue;
-				}
-				inputFreeBlocks.remove(i);
-				if (free.words - words >= INPUT_BLOCK_MIN_SPLIT_WORDS)
-				{
-					inputFreeBlocks.add(new InputBlock(free.startWord + words, free.words - words));
-				}
-				return new InputBlock(free.startWord, words);
-			}
-			if (inputArenaBumpWord + words <= inputArenaCapacityWords)
-			{
-				int start = inputArenaBumpWord;
-				inputArenaBumpWord += words;
-				return new InputBlock(start, words);
-			}
+			return allocateInputBlockLocked(words);
+		}
+	}
+
+	private static InputBlock allocateInputBlockLocked(int words)
+	{
+		if (inputArenaPointer == 0L || words <= 0 || words > inputArenaCapacityWords)
+		{
 			return null;
 		}
+		for (int i = 0; i < inputFreeBlocks.size(); i++)
+		{
+			InputBlock free = inputFreeBlocks.get(i);
+			if (free.words < words)
+			{
+				continue;
+			}
+			inputFreeBlocks.remove(i);
+			if (free.words - words >= INPUT_BLOCK_MIN_SPLIT_WORDS)
+			{
+				inputFreeBlocks.add(new InputBlock(free.startWord + words, free.words - words));
+			}
+			return new InputBlock(free.startWord, words);
+		}
+		if (inputArenaBumpWord + words <= inputArenaCapacityWords)
+		{
+			int start = inputArenaBumpWord;
+			inputArenaBumpWord += words;
+			return new InputBlock(start, words);
+		}
+		return null;
 	}
 
 	/** Returns a block to the free list; if freeAtFrame > 0 the block is pinned until the GPU is done. */
@@ -292,6 +361,7 @@ public final class RawVkGpuMesher
 				block.freeAtFrame = freeAtFrame;
 				inputRetiredBlocks.add(block);
 			}
+			INPUT_LOCK.notifyAll();
 		}
 	}
 
@@ -323,6 +393,10 @@ public final class RawVkGpuMesher
 						inputFreeBlocks.remove(i);
 					}
 				}
+			}
+			if (changed)
+			{
+				INPUT_LOCK.notifyAll();
 			}
 		}
 	}
