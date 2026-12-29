@@ -374,6 +374,8 @@ public class MixinLevelRenderer
 		RawVkProbe.render();
 		RawVkDebugDump.tick();
 		com.seibel.distanthorizons.fabric.rawvk.RawVkChunkLodProbe.tick();
+		com.seibel.distanthorizons.fabric.rawvk.RawVkGpuRenderLoader.tick();
+		com.seibel.distanthorizons.fabric.rawvk.RawVkGpuLoadProbe.tick();
 	}
 	
 	/**

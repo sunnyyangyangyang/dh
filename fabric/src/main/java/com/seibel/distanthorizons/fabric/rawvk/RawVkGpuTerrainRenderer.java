@@ -483,6 +483,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	}
 
 	/** True when sections built on loading threads should be handed to GPU meshing. */
+	/** Device address of the mapped GPU mesh job input arena (0 when not initialized). */
+	public long meshInputArenaDeviceAddress()
+	{
+		return this.meshInputArenaBuffer == null ? 0L : this.meshInputArenaBuffer.deviceAddress();
+	}
+
 	public boolean gpuMeshWanted()
 	{
 		return GPU_MESH_ENABLED && ENABLED && GPU_CULL_ENABLED && LOD_SELECTION_ENABLED

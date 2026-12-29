@@ -199,6 +199,44 @@ public final class RawVkGpuMesher
 		}
 	}
 
+	/** Allocates an arena block and zeroes its words (GPU job output target). */
+	public static InputBlock allocateZeroedInputBlock(int words)
+	{
+		InputBlock block = allocateInputBlock(words);
+		if (block == null)
+		{
+			return null;
+		}
+		zeroInputBlock(block);
+		return block;
+	}
+
+	public static void zeroInputBlock(InputBlock block)
+	{
+		synchronized (INPUT_LOCK)
+		{
+			if (inputArenaPointer != 0L)
+			{
+				MemoryUtil.memSet(inputArenaPointer + (long) block.startWord * 4L, 0, (long) block.words * 4L);
+			}
+		}
+	}
+
+	/** Publishes an already-filled arena block (GPU job pack output) as the latest mesh job for pos. */
+	public static void publishInputJob(long pos, InputBlock block, int verticalSlices, boolean hasNoSsao)
+	{
+		long seq = SEQUENCE.incrementAndGet();
+		GpuMeshJob job = new GpuMeshJob(pos, seq, block, block.startWord, block.words, verticalSlices, hasNoSsao);
+		LATEST.put(pos, job);
+		PENDING.add(job);
+		long n = HANDLED_COUNT.incrementAndGet();
+		if (n == 1)
+		{
+			LOGGER.info("[rawvk] GPU mesh jobs enabled (first GPU-packed job: pos=" + DhSectionPos.toString(pos)
+					+ ", slices=" + verticalSlices + ", words=" + block.words + ")");
+		}
+	}
+
 	private static InputBlock allocateInputBlock(int words)
 	{
 		synchronized (INPUT_LOCK)

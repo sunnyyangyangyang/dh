@@ -3,6 +3,7 @@ package com.seibel.distanthorizons.fabric.mixins.client;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkProbe;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkDhTerrainRenderer;
+import com.seibel.distanthorizons.fabric.rawvk.RawVkGpuRenderLoader;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkGpuTerrainRenderer;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkRuntime;
 import org.spongepowered.asm.mixin.Mixin;
@@ -19,6 +20,7 @@ public abstract class MixinVulkanDeviceClose
 	{
 		RawVkProbe.release();
 		RawVkDhTerrainRenderer.INSTANCE.release();
+		RawVkGpuRenderLoader.release();
 		RawVkGpuTerrainRenderer.INSTANCE.release();
 		RawVkRuntime.setDevice(null);
 		RawVkRuntime.setPhysicalDevice(null);

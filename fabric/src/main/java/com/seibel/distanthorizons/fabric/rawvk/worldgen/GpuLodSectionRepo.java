@@ -69,6 +69,7 @@ public final class GpuLodSectionRepo implements AutoCloseable
 		{
 			try (Statement st = this.connection.createStatement())
 			{
+				st.execute("PRAGMA busy_timeout=5000");
 				st.execute("PRAGMA journal_mode=WAL");
 				st.execute("PRAGMA synchronous=NORMAL");
 				st.execute("CREATE TABLE IF NOT EXISTS " + TABLE_NAME + " (\n"
