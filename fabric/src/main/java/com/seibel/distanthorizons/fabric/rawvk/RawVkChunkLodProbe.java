@@ -1727,7 +1727,7 @@ public final class RawVkChunkLodProbe
 			gpu.metaHandles[i] = resourceHeap.createStorageBuffer(vk, gpu.metas[i].deviceAddress(), gpu.metas[i].size());
 		}
 		long stride = 2L + 2L * (data.height + 2L);
-		long scratchWords = GpuLodSection.COLUMN_COUNT * stride + 1L;
+		long scratchWords = GpuLodSection.COLUMN_COUNT * stride + 1L + 128L;
 		gpu.scratch = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		gpu.scratchHandle = resourceHeap.createStorageBuffer(vk, gpu.scratch.deviceAddress(), gpu.scratch.size());
 		return gpu;
@@ -1762,7 +1762,7 @@ public final class RawVkChunkLodProbe
 					}
 					else
 					{
-						VK12.vkCmdDispatch(cmd, 4, 4, 1);
+						VK12.vkCmdDispatch(cmd, 2, 2, 1);
 					}
 					computeBarrier(cmd);
 				}
@@ -1913,7 +1913,7 @@ public final class RawVkChunkLodProbe
 		copyInts(gpu.meta.mappedPointer(), test.meta);
 		gpu.metaHandle = resourceHeap.createStorageBuffer(vk, gpu.meta.deviceAddress(), gpu.meta.size());
 		long stride = 2L + 2L * (test.height + 2L);
-		long scratchWords = GpuLodSection.COLUMN_COUNT * stride + 1L;
+		long scratchWords = GpuLodSection.COLUMN_COUNT * stride + 1L + 128L;
 		gpu.scratch = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		gpu.scratchHandle = resourceHeap.createStorageBuffer(vk, gpu.scratch.deviceAddress(), gpu.scratch.size());
 		return gpu;
@@ -1939,7 +1939,7 @@ public final class RawVkChunkLodProbe
 				push.flip();
 				RawVkPushData.push(cmd, push, stack);
 				if (pass == 2 || pass == 3) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
-				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
+				else { VK12.vkCmdDispatch(cmd, 2, 2, 1); }
 				computeBarrier(cmd);
 			}
 		}

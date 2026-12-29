@@ -48,11 +48,11 @@ public final class RawVkGpuWorldgen
 	public static final int OP_LEAF = 0;
 	public static final int OP_PARENT = 1;
 	public static final int OP_CHILD = 2;
-	private static final int SLOT_COUNT = 32;
+	private static final int SLOT_COUNT = 48;
 	private static final int MAX_JOBS_PER_FRAME = SLOT_COUNT;
-	private static final int HEAP_STORAGE_BUFFERS = 224;
-	private static final int BATCH_MIN_JOBS = 24;
-	private static final long BATCH_MAX_WAIT_NANOS = 200_000_000L;
+	private static final int HEAP_STORAGE_BUFFERS = 256;
+	private static final int BATCH_MIN_JOBS = 32;
+	private static final long BATCH_MAX_WAIT_NANOS = 600_000_000L;
 	/** Opt-in GPU timestamp diagnostics (-Drawvk.gpuWorldgenTiming=true). */
 	private static final boolean TIMING = Boolean.getBoolean("rawvk.gpuWorldgenTiming");
 	private static final int TS_MARKS = 10;
@@ -123,7 +123,7 @@ public final class RawVkGpuWorldgen
 	public static Job parentJob(int[] existingParent, int[] childWords, int[] meta, int[] seedWords,
 			int height, Consumer<int[]> callback)
 	{
-		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L)) + 1L;
+		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L)) + 1L + 128L;
 		return new Job(OP_PARENT, existingParent, childWords, meta, seedWords,
 				null, null, null, null, height, 0, (int) scratchWords, callback);
 	}
@@ -131,7 +131,7 @@ public final class RawVkGpuWorldgen
 	public static Job childJob(int[] parentWords, int[] existingChild, int[] meta, int[] seedWords,
 			int height, Consumer<int[]> callback)
 	{
-		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L)) + 1L;
+		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L)) + 1L + 128L;
 		return new Job(OP_CHILD, parentWords, existingChild, meta, seedWords,
 				null, null, null, null, height, 0, (int) scratchWords, callback);
 	}
@@ -539,7 +539,7 @@ public final class RawVkGpuWorldgen
 					RawVkPushData.push(cmd, push, stack);
 				}
 				if (pass == 2 || pass == 3) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
-				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
+				else { VK12.vkCmdDispatch(cmd, 2, 2, 1); }
 			}
 			computeBarrier(cmd);
 			writeTs(cmd, tsSlot, 4 + pass);
