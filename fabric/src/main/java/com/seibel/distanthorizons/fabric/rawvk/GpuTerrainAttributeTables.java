@@ -7,6 +7,7 @@ import com.seibel.distanthorizons.common.wrappers.block.ClientBlockStateColorCac
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.dataObjects.render.textures.BlockRenderRegistry;
 import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
+import com.seibel.distanthorizons.core.enums.EDhDirection;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPos;
 import com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory;
@@ -19,6 +20,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Set;
 
 /** CPU-built global block/biome attribute tables for the GPU terrain transform path. */
 public final class GpuTerrainAttributeTables
@@ -53,10 +55,12 @@ public final class GpuTerrainAttributeTables
 		public final int baseColor;
 		/** Per-biome tint color ({@link #TINT_INVALID} when the biome tint doesn't resolve). Only valid when {@link #needsPostTint} is set. */
 		public final int[] tintColors;
+		/** Bit mask of {@link EDhDirection#faceIndex} faces that are fully opaque. */
+		public final int fullFaceMask;
 
 		BlockAttributes(String key, int flags, int opacity, int materialId, int fluidAmount,
 				boolean usesModel, boolean apiColorOverride, boolean needsPostTint, short setId, int blockId,
-				int baseColor, int[] tintColors)
+				int baseColor, int[] tintColors, int fullFaceMask)
 		{
 			this.key = key;
 			this.flags = flags;
@@ -70,6 +74,7 @@ public final class GpuTerrainAttributeTables
 			this.blockId = blockId;
 			this.baseColor = baseColor;
 			this.tintColors = tintColors;
+			this.fullFaceMask = fullFaceMask;
 		}
 	}
 
@@ -80,6 +85,8 @@ public final class GpuTerrainAttributeTables
 	private final String[] biomeKeys;
 	private final IClientLevelWrapper levelWrapper;
 	private final AbstractDhApiRenderDefinition renderDefinition;
+	/** Water block attributes, whether or not water is in the section palette. */
+	public final BlockAttributes water;
 
 	public GpuTerrainAttributeTables(IClientLevelWrapper levelWrapper, AbstractDhApiRenderDefinition renderDefinition,
 			String[] blockKeys, String[] biomeKeys) throws IOException
@@ -94,10 +101,10 @@ public final class GpuTerrainAttributeTables
 			this.biomeWrappers[i] = factory.deserializeBiomeWrapper(biomeKeys[i], levelWrapper);
 		}
 		HashSet<IBlockStateWrapper> snow = getOrCreateSnowLayerBlockStates(levelWrapper, factory);
-		var blockStatesToIgnore = factory.getRendererIgnoredBlocks(levelWrapper);
-		var caveBlockStatesToIgnore = factory.getRendererIgnoredCaveBlocks(levelWrapper);
-		var waterSurface = factory.getWaterSurfaceReplacementBlocks(levelWrapper);
-		var waterSubsurface = factory.getWaterSubsurfaceReplacementBlocks(levelWrapper);
+		Set<IBlockStateWrapper> blockStatesToIgnore = factory.getRendererIgnoredBlocks(levelWrapper);
+		Set<IBlockStateWrapper> caveBlockStatesToIgnore = factory.getRendererIgnoredCaveBlocks(levelWrapper);
+		Set<IBlockStateWrapper> waterSurface = factory.getWaterSurfaceReplacementBlocks(levelWrapper);
+		Set<IBlockStateWrapper> waterSubsurface = factory.getWaterSubsurfaceReplacementBlocks(levelWrapper);
 		// wide detail (1<<3 = 8 blocks per column > max biome-blending radius) disables
 		// smoothing so getTintColor returns the per-(block,biome) resolver color.
 		FullDataSourceV2 wideSource = FullDataSourceV2.createEmpty(
@@ -108,53 +115,72 @@ public final class GpuTerrainAttributeTables
 		for (int i = 0; i < blockKeys.length; i++)
 		{
 			IBlockStateWrapper block = factory.deserializeBlockStateWrapper(blockKeys[i], levelWrapper);
-			int flags = 0;
-			if (block.isAir()) { flags |= F_AIR; }
-			if (block.isSolid()) { flags |= F_SOLID; }
-			if (block.isLiquid()) { flags |= F_LIQUID; }
-			if (block.getOpacity() >= 16) { flags |= F_OPAQUE; }
-			if (block.isWaterlogged()) { flags |= F_WATERLOGGED; }
-			if (block.isIceBlock()) { flags |= F_ICE; }
-			if (blockStatesToIgnore != null && blockStatesToIgnore.contains(block)) { flags |= F_IGNORED; }
-			if (caveBlockStatesToIgnore != null && caveBlockStatesToIgnore.contains(block)) { flags |= F_CAVE_IGNORED; }
-			if (snow.contains(block)) { flags |= F_SNOW; }
-			if (waterSurface != null && waterSurface.contains(block)) { flags |= F_WATER_SURFACE; }
-			if (waterSubsurface != null && waterSubsurface.contains(block)) { flags |= F_WATER_SUBSURFACE; }
-			boolean air = block.isAir();
-			short setId = air ? BlockRenderRegistry.FLAT_SET_ID : BlockRenderRegistry.INSTANCE.getOrRegisterBlockStateSetId(block, levelWrapper);
-			boolean usesModel = !air && BlockRenderRegistry.usesModel(block);
-			boolean apiOverride = !air && block.allowApiColorOverride();
-			boolean needsPostTint = !air && levelWrapper.getBlockNeedsPostTinting(block);
-			int blockId = air ? 0 : renderDefinition.getBlockId(block);
-			int baseColor = 0;
-			int[] tintColors = new int[biomeKeys.length];
-			Arrays.fill(tintColors, TINT_INVALID);
-			if (!air)
-			{
-				ClientBlockStateColorCache colorCache = new ClientBlockStateColorCache(
-						((BlockStateWrapper) block).blockState, levelWrapper);
-				baseColor = colorCache.getBaseColor();
-				if (needsPostTint)
-				{
-					for (int bi = 0; bi < biomeKeys.length; bi++)
-					{
-						try
-						{
-							tintColors[bi] = colorCache.getTintColor((BiomeWrapper) biomeWrappers[bi], wideSource, DhBlockPos.ZERO);
-						}
-						catch (Throwable t)
-						{
-							tintColors[bi] = TINT_INVALID;
-						}
-					}
-				}
-			}
-			this.blocks[i] = new BlockAttributes(blockKeys[i], flags, block.getOpacity(), block.getMaterialId(),
-					block.getFluidAmount(), usesModel, apiOverride, needsPostTint, setId, blockId,
-					baseColor, tintColors);
+			this.blocks[i] = createAttributes(block, blockKeys[i], levelWrapper, renderDefinition,
+					snow, blockStatesToIgnore, caveBlockStatesToIgnore, waterSurface, waterSubsurface,
+					wideSource, biomeKeys.length);
 			this.blockWrappers[i] = block;
 			this.blockIndexByKey.put(blockKeys[i], i);
 		}
+		IBlockStateWrapper waterBlock = factory.getWaterBlockStateWrapper(levelWrapper);
+		this.water = waterBlock == null ? null : createAttributes(waterBlock, waterBlock.getSerialString(), levelWrapper,
+				renderDefinition, snow, blockStatesToIgnore, caveBlockStatesToIgnore, waterSurface, waterSubsurface,
+				wideSource, biomeKeys.length);
+	}
+
+	private BlockAttributes createAttributes(IBlockStateWrapper block, String key, IClientLevelWrapper levelWrapper,
+			AbstractDhApiRenderDefinition renderDefinition, Set<IBlockStateWrapper> snow,
+			Set<IBlockStateWrapper> blockStatesToIgnore, Set<IBlockStateWrapper> caveBlockStatesToIgnore,
+			Set<IBlockStateWrapper> waterSurface, Set<IBlockStateWrapper> waterSubsurface,
+			FullDataSourceV2 wideSource, int biomeCount)
+	{
+		int flags = 0;
+		if (block.isAir()) { flags |= F_AIR; }
+		if (block.isSolid()) { flags |= F_SOLID; }
+		if (block.isLiquid()) { flags |= F_LIQUID; }
+		if (block.getOpacity() >= 16) { flags |= F_OPAQUE; }
+		if (block.isWaterlogged()) { flags |= F_WATERLOGGED; }
+		if (block.isIceBlock()) { flags |= F_ICE; }
+		if (blockStatesToIgnore != null && blockStatesToIgnore.contains(block)) { flags |= F_IGNORED; }
+		if (caveBlockStatesToIgnore != null && caveBlockStatesToIgnore.contains(block)) { flags |= F_CAVE_IGNORED; }
+		if (snow.contains(block)) { flags |= F_SNOW; }
+		if (waterSurface != null && waterSurface.contains(block)) { flags |= F_WATER_SURFACE; }
+		if (waterSubsurface != null && waterSubsurface.contains(block)) { flags |= F_WATER_SUBSURFACE; }
+		boolean air = block.isAir();
+		short setId = air ? BlockRenderRegistry.FLAT_SET_ID : BlockRenderRegistry.INSTANCE.getOrRegisterBlockStateSetId(block, levelWrapper);
+		boolean usesModel = !air && BlockRenderRegistry.usesModel(block);
+		boolean apiOverride = !air && block.allowApiColorOverride();
+		boolean needsPostTint = !air && levelWrapper.getBlockNeedsPostTinting(block);
+		int blockId = air ? 0 : renderDefinition.getBlockId(block);
+		int fullFaceMask = 0;
+		for (EDhDirection dir : EDhDirection.ALL)
+		{
+			if (block.isFaceFull(dir)) { fullFaceMask |= 1 << dir.faceIndex; }
+		}
+		int baseColor = 0;
+		int[] tintColors = new int[biomeCount];
+		Arrays.fill(tintColors, TINT_INVALID);
+		if (!air)
+		{
+			ClientBlockStateColorCache colorCache = new ClientBlockStateColorCache(
+					((BlockStateWrapper) block).blockState, levelWrapper);
+			baseColor = colorCache.getBaseColor();
+			if (needsPostTint)
+			{
+				for (int bi = 0; bi < biomeCount; bi++)
+				{
+					try
+					{
+						tintColors[bi] = colorCache.getTintColor((BiomeWrapper) this.biomeWrappers[bi], wideSource, DhBlockPos.ZERO);
+					}
+					catch (Throwable t)
+					{
+						tintColors[bi] = TINT_INVALID;
+					}
+				}
+			}
+		}
+		return new BlockAttributes(key, flags, block.getOpacity(), block.getMaterialId(), block.getFluidAmount(),
+				usesModel, apiOverride, needsPostTint, setId, blockId, baseColor, tintColors, fullFaceMask);
 	}
 
 	/**
@@ -163,10 +189,9 @@ public final class GpuTerrainAttributeTables
 	 *
 	 * @param topYRel top of the full-data point relative to the section min Y
 	 */
-	public static int resolveColor(GpuTerrainAttributeTables table, int[] section, int colX, int colZ,
-			int blockIndex, int biomeIndex, int topYRel, int smoothingRadius)
+	public static int resolveColor(int[] section, int colX, int colZ, BlockAttributes block,
+			int biomeIndex, int topYRel, int smoothingRadius)
 	{
-		BlockAttributes block = table.blocks[blockIndex];
 		if (!block.needsPostTint)
 		{
 			return block.baseColor;
@@ -218,6 +243,13 @@ public final class GpuTerrainAttributeTables
 			return block.baseColor;
 		}
 		return ColorUtil.multiplyARGBwithRGB(block.baseColor, tint);
+	}
+
+	/** Convenience overload for a palette block index. */
+	public static int resolveColor(GpuTerrainAttributeTables table, int[] section, int colX, int colZ,
+			int blockIndex, int biomeIndex, int topYRel, int smoothingRadius)
+	{
+		return resolveColor(section, colX, colZ, table.blocks[blockIndex], biomeIndex, topYRel, smoothingRadius);
 	}
 
 	/** Biome palette index of the section column point containing relY, or -1. */

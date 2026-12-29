@@ -11,6 +11,8 @@ import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.fullData.FullDataPointIdMap;
 import com.seibel.distanthorizons.core.dataObjects.render.textures.BlockRenderRegistry;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
+import com.seibel.distanthorizons.core.dataObjects.render.ColumnRenderSource;
+import com.seibel.distanthorizons.core.dataObjects.transformers.FullDataToRenderDataTransformer;
 import com.seibel.distanthorizons.core.dataObjects.transformers.LodDataBuilder;
 import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
 import com.seibel.distanthorizons.coreapi.DependencyInjection.OverrideInjector;
@@ -19,6 +21,7 @@ import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPosMutable;
+import com.seibel.distanthorizons.core.util.RenderDataPointUtil;
 import com.seibel.distanthorizons.core.util.FullDataPointUtil;
 import com.seibel.distanthorizons.core.util.LodUtil;
 import com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory;
@@ -135,6 +138,8 @@ public final class RawVkChunkLodProbe
 	private static String paddedSummary = null;
 	private static String attributeMismatch = null;
 	private static String attributeSummary = null;
+	private static String renderMismatch = null;
+	private static String renderSummary = null;
 
 	private RawVkChunkLodProbe() { }
 
@@ -292,6 +297,7 @@ public final class RawVkChunkLodProbe
 		});
 		runPaddedSectionTest(sectionResult.words);
 		runAttributeTableTest((IClientLevelWrapper) levelWrapper, sectionResult.words);
+		runRenderTransformTest((IClientLevelWrapper) levelWrapper, sectionResult.words);
 		LOGGER.info("[rawvk] chunk LOD child prepared tests=" + childTests.length
 				+ " propagation=" + (propagationMismatch == null ? "PASS" : "FAIL " + propagationMismatch));
 		LOGGER.info("[rawvk] chunk LOD parent prepared realSteps=" + realParentTest.stepChildren.length
@@ -626,6 +632,15 @@ public final class RawVkChunkLodProbe
 			else if (attributeSummary != null)
 			{
 				LOGGER.info("[rawvk] chunk LOD attribute table PASS " + attributeSummary);
+			}
+			if (renderMismatch != null)
+			{
+				failed = true;
+				LOGGER.error("[rawvk] chunk LOD render transform FAIL: " + renderMismatch);
+			}
+			else if (renderSummary != null)
+			{
+				LOGGER.info("[rawvk] chunk LOD render transform PASS " + renderSummary);
 			}
 			if (lodMismatch != null)
 			{
@@ -2400,6 +2415,114 @@ public final class RawVkChunkLodProbe
 		{
 			attributeMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
 			LOGGER.error("[rawvk] attribute table exception", t);
+		}
+	}
+
+
+	private static void runRenderTransformTest(IClientLevelWrapper level, int[] section)
+	{
+		try
+		{
+			AbstractDhApiRenderDefinition renderDefinition = OverrideInjector.INSTANCE.get(AbstractDhApiRenderDefinition.class);
+			if (renderDefinition == null)
+			{
+				renderMismatch = "no render definition";
+				return;
+			}
+			int blockCount = GpuLodSection.blockPaletteCount(section);
+			int biomeCount = GpuLodSection.biomePaletteCount(section);
+			String[] blockKeys = new String[blockCount];
+			String[] biomeKeys = new String[biomeCount];
+			for (int i = 0; i < blockCount; i++) blockKeys[i] = GpuLodSection.blockKey(section, i);
+			for (int i = 0; i < biomeCount; i++) biomeKeys[i] = GpuLodSection.biomeKey(section, i);
+			GpuTerrainAttributeTables table = new GpuTerrainAttributeTables(level, renderDefinition, blockKeys, biomeKeys);
+			FullDataSourceV2 ds = sectionToFullDataSource(section, level);
+			ColumnRenderSource ref = FullDataToRenderDataTransformer.transformFullDataToRenderSource(ds, level, renderDefinition, null);
+			ColumnRenderSource got = GpuLodRenderTransformer.transform(level, renderDefinition, table, section);
+			if (ref == null || got == null)
+			{
+				renderMismatch = "null render source ref=" + (ref != null) + " got=" + (got != null);
+				return;
+			}
+			if (ref.isEmpty() != got.isEmpty() || ref.maxVerticalSliceCount != got.maxVerticalSliceCount
+					|| ref.hasSetIds() != got.hasSetIds() || ref.usesTextures() != got.usesTextures())
+			{
+				renderMismatch = "header empty=" + ref.isEmpty() + "/" + got.isEmpty()
+						+ " slices=" + ref.maxVerticalSliceCount + "/" + got.maxVerticalSliceCount
+						+ " setIds=" + ref.hasSetIds() + "/" + got.hasSetIds()
+						+ " textures=" + ref.usesTextures() + "/" + got.usesTextures();
+				return;
+			}
+			if (ref.getPaletteSize() != got.getPaletteSize())
+			{
+				renderMismatch = "palette size " + ref.getPaletteSize() + "/" + got.getPaletteSize();
+				return;
+			}
+			for (int i = 0; i < ref.getPaletteSize(); i++)
+			{
+				if (ref.getPaletteSetId(i) != got.getPaletteSetId(i) || ref.getPaletteBlockId(i) != got.getPaletteBlockId(i))
+				{
+					renderMismatch = "palette[" + i + "] ref=" + ref.getPaletteSetId(i) + "/" + ref.getPaletteBlockId(i)
+							+ " got=" + got.getPaletteSetId(i) + "/" + got.getPaletteBlockId(i);
+					return;
+				}
+			}
+			int maxSlices = ref.maxVerticalSliceCount;
+			int pointCount = 0;
+			int tintPoints = 0;
+			for (int x = 0; x < ColumnRenderSource.WIDTH; x++)
+			{
+				for (int z = 0; z < ColumnRenderSource.WIDTH; z++)
+				{
+					int columnIndex = x * ColumnRenderSource.WIDTH + z;
+					long rv = ref.voidRenderDataContainer.getLong(columnIndex);
+					long gv = got.voidRenderDataContainer.getLong(columnIndex);
+					if (rv != gv)
+					{
+						renderMismatch = "void col=" + x + "," + z + " ref=0x" + Long.toHexString(rv) + " got=0x" + Long.toHexString(gv);
+						return;
+					}
+					if (ref.columnDrawsModels(x, z) != got.columnDrawsModels(x, z))
+					{
+						renderMismatch = "models flag col=" + x + "," + z;
+						return;
+					}
+					for (int i = 0; i < maxSlices; i++)
+					{
+						long r = ref.getDataPoint(x, z, i);
+						long g = got.getDataPoint(x, z, i);
+						if (r != g)
+						{
+							renderMismatch = "point col=" + x + "," + z + " i=" + i
+									+ " ref=0x" + Long.toHexString(r) + " got=0x" + Long.toHexString(g);
+							return;
+						}
+						if (r == 0 || RenderDataPointUtil.hasZeroHeight(r)) { continue; }
+						int rp = ref.getDataPointPaletteIndex(x, z, i);
+						int gp = got.getDataPointPaletteIndex(x, z, i);
+						if (ref.getPaletteSetId(rp) != got.getPaletteSetId(gp)
+								|| ref.getPaletteBlockId(rp) != got.getPaletteBlockId(gp)
+								|| ref.getDataPointFluidAmount(x, z, i) != got.getDataPointFluidAmount(x, z, i)
+								|| ref.isDataPointWaterlogged(x, z, i) != got.isDataPointWaterlogged(x, z, i))
+						{
+							renderMismatch = "attrs col=" + x + "," + z + " i=" + i
+									+ " refPalette=" + ref.getPaletteSetId(rp) + "/" + ref.getPaletteBlockId(rp)
+									+ " gotPalette=" + got.getPaletteSetId(gp) + "/" + got.getPaletteBlockId(gp)
+									+ " fluid=" + ref.getDataPointFluidAmount(x, z, i) + "/" + got.getDataPointFluidAmount(x, z, i)
+									+ " waterlogged=" + ref.isDataPointWaterlogged(x, z, i) + "/" + got.isDataPointWaterlogged(x, z, i);
+							return;
+						}
+						pointCount++;
+					}
+				}
+			}
+			renderSummary = "slices=" + maxSlices + " points=" + pointCount + " palette=" + ref.getPaletteSize()
+					+ " setIds=" + ref.hasSetIds();
+		}
+		catch (Throwable t)
+		{
+			renderMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
+			LOGGER.error("[rawvk] render transform exception", t);
 		}
 	}
 
