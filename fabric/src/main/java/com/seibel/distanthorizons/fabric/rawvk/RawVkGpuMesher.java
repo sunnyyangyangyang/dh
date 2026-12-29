@@ -701,6 +701,30 @@ public final class RawVkGpuMesher
 		}
 	}
 
+	/** Probe helper: run the CPU packer for one section and copy the produced job words without queueing it. */
+	public static int[] buildJobWordsForTest(ColumnRenderSource source, IClientLevelWrapper level,
+			AbstractDhApiRenderDefinition renderDefinition, ColumnRenderSource[] adjRegions, ColumnRenderSource[][] diagRegions)
+	{
+		if (source == null) { return null; }
+		GpuMeshJob prev = LATEST.get(source.pos);
+		boolean ok = tryHandle(null, source, level, renderDefinition, adjRegions, diagRegions, null);
+		if (!ok) { return null; }
+		GpuMeshJob job = LATEST.get(source.pos);
+		if (job == null || job == prev) { return null; }
+		int[] words = new int[job.inputWords];
+		synchronized (INPUT_LOCK)
+		{
+			for (int i = 0; i < words.length; i++)
+			{
+				words[i] = MemoryUtil.memGetInt(inputArenaPointer + (long) (job.inputBaseWord + i) * 4L);
+			}
+		}
+		PENDING.remove(job);
+		if (prev != null) { LATEST.put(source.pos, prev); } else { LATEST.remove(source.pos); }
+		releaseInputBlock(job.input, 0L);
+		return words;
+	}
+
 	static GpuMeshJob latest(long pos) { return LATEST.get(pos); }
 	static int latestCount() { return LATEST.size(); }
 	/** True when a GPU mesh job for pos is queued or not yet registered in the renderer slot map. */

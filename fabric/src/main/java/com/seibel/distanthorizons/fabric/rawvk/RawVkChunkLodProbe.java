@@ -6,6 +6,8 @@ import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
 import com.seibel.distanthorizons.api.enums.config.EDhApiBlocksToAvoid;
 import com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode;
+import com.seibel.distanthorizons.api.enums.config.EDhApiGrassSideRendering;
+import com.seibel.distanthorizons.api.enums.rendering.EDhApiTransparency;
 import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
 import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
 import com.seibel.distanthorizons.core.config.Config;
@@ -16,6 +18,7 @@ import com.seibel.distanthorizons.core.dataObjects.render.ColumnRenderSource;
 import com.seibel.distanthorizons.core.dataObjects.transformers.FullDataToRenderDataTransformer;
 import com.seibel.distanthorizons.core.dataObjects.transformers.LodDataBuilder;
 import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
+import com.seibel.distanthorizons.core.enums.EDhDirection;
 import com.seibel.distanthorizons.coreapi.DependencyInjection.OverrideInjector;
 import com.seibel.distanthorizons.core.generation.DhLightingEngine;
 import com.seibel.distanthorizons.core.logging.DhLogger;
@@ -160,6 +163,23 @@ public final class RawVkChunkLodProbe
 	private static int renderTintHandle = -1;
 	private static int renderParamHandle = -1;
 	private static int renderOutputHandle = -1;
+	private static final String JOB_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/job_pack.spv";
+	private static long jobPipeline = 0L;
+	private static int[] jobGpuExpected = null;
+	private static int[] jobGpuLibraryWords = null;
+	private static int[] jobGpuParams = null;
+	private static int[] jobGpuScratchWords = null;
+	private static int jobGpuOutputWords = 0;
+	private static String jobGpuSummary = null;
+	private static String jobGpuSkip = null;
+	private static RawVkHostBuffer jobLibraryBuffer = null;
+	private static RawVkHostBuffer jobParamBuffer = null;
+	private static RawVkHostBuffer jobOutputBuffer = null;
+	private static RawVkHostBuffer jobScratchBuffer = null;
+	private static int jobLibraryHandle = -1;
+	private static int jobParamHandle = -1;
+	private static int jobOutputHandle = -1;
+	private static int jobScratchHandle = -1;
 
 	private RawVkChunkLodProbe() { }
 
@@ -485,6 +505,21 @@ public final class RawVkChunkLodProbe
 			renderParamHandle = resourceHeap.createStorageBuffer(vk, renderParamBuffer.deviceAddress(), renderParamBuffer.size());
 			renderOutputHandle = resourceHeap.createStorageBuffer(vk, renderOutputBuffer.deviceAddress(), renderOutputBuffer.size());
 		}
+		if (jobGpuExpected != null)
+		{
+			jobLibraryBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) jobGpuLibraryWords.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(jobLibraryBuffer.mappedPointer(), jobGpuLibraryWords);
+			jobParamBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) jobGpuParams.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(jobParamBuffer.mappedPointer(), jobGpuParams);
+			jobOutputBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) jobGpuOutputWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			MemoryUtil.memSet(jobOutputBuffer.mappedPointer(), 0, jobOutputBuffer.size());
+			jobScratchBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) jobGpuScratchWords.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			MemoryUtil.memSet(jobScratchBuffer.mappedPointer(), 0, jobScratchBuffer.size());
+			jobLibraryHandle = resourceHeap.createStorageBuffer(vk, jobLibraryBuffer.deviceAddress(), jobLibraryBuffer.size());
+			jobParamHandle = resourceHeap.createStorageBuffer(vk, jobParamBuffer.deviceAddress(), jobParamBuffer.size());
+			jobOutputHandle = resourceHeap.createStorageBuffer(vk, jobOutputBuffer.deviceAddress(), jobOutputBuffer.size());
+			jobScratchHandle = resourceHeap.createStorageBuffer(vk, jobScratchBuffer.deviceAddress(), jobScratchBuffer.size());
+		}
 		pipeline = createComputePipeline(vk, SHADER_SPV);
 		sectionPipeline = createComputePipeline(vk, SECTION_SHADER_SPV);
 		parentPipeline = createComputePipeline(vk, PARENT_SHADER_SPV);
@@ -492,6 +527,10 @@ public final class RawVkChunkLodProbe
 		if (renderGpuExpected != null)
 		{
 			renderPipeline = createComputePipeline(vk, RENDER_SHADER_SPV);
+		}
+		if (jobGpuExpected != null)
+		{
+			jobPipeline = createComputePipeline(vk, JOB_SHADER_SPV);
 		}
 		Object encoder = device.createCommandEncoder();
 		VkCommandBuffer cmd = ((MixinVulkanCommandEncoderAccessor) encoder).rawvk$currentCommandBuffer();
@@ -579,6 +618,37 @@ public final class RawVkChunkLodProbe
 				VK12.vkCmdDispatch(cmd, GpuLodRenderColumns.WIDTH, GpuLodRenderColumns.WIDTH, 1);
 			}
 			computeBarrier(cmd);
+		}
+		if (jobPipeline != 0L)
+		{
+			for (int pass = 0; pass < 2; pass++)
+			{
+				try (MemoryStack stack = MemoryStack.stackPush())
+				{
+					resourceHeap.bindResource(cmd, stack);
+					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, jobPipeline);
+					ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
+					RawVkPushData.putHandle(push, 0, renderOutputHandle);
+					RawVkPushData.putHandle(push, 8, jobLibraryHandle);
+					RawVkPushData.putHandle(push, 16, jobParamHandle);
+					RawVkPushData.putHandle(push, 24, jobOutputHandle);
+					RawVkPushData.putHandle(push, 32, jobScratchHandle);
+					push.putInt(40, pass);
+					push.putInt(44, 0);
+					push.position(48);
+					push.flip();
+					RawVkPushData.push(cmd, push, stack);
+					if (pass == 0)
+					{
+						VK12.vkCmdDispatch(cmd, 1, 1, 1);
+					}
+					else
+					{
+						VK12.vkCmdDispatch(cmd, GpuLodRenderColumns.WIDTH, GpuLodRenderColumns.WIDTH, 1);
+					}
+				}
+				computeBarrier(cmd);
+			}
 		}
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
@@ -746,6 +816,67 @@ public final class RawVkChunkLodProbe
 				else
 				{
 					LOGGER.info("[rawvk] chunk LOD GPU render transform PASS " + gpuRenderSummary);
+				}
+			}
+			if (jobGpuSkip != null)
+			{
+				LOGGER.info("[rawvk] chunk LOD GPU job pack SKIP " + jobGpuSkip);
+			}
+			else if (jobOutputBuffer != null && jobGpuExpected != null)
+			{
+				int[] expected = jobGpuExpected;
+				int[] actual = new int[expected.length];
+				readInts(jobOutputBuffer.mappedPointer(), actual);
+				int setOffset = expected[RawVkGpuMesher.H_SET_OFFSET];
+				int modelOffset = expected[RawVkGpuMesher.H_MODEL_OFFSET];
+				int colOffset = expected[RawVkGpuMesher.H_COL_OFFSET];
+				int pointOffset = expected[RawVkGpuMesher.H_POINT_OFFSET];
+				int slices = expected[RawVkGpuMesher.H_VERTICAL_SLICES];
+				int mismatchCount = 0;
+				StringBuilder detail = new StringBuilder();
+				for (int i = 0; i < expected.length; i++)
+				{
+					if (expected[i] == actual[i]) { continue; }
+					mismatchCount++;
+					if (mismatchCount <= 8)
+					{
+						String where;
+						if (i < 32) { where = "header[" + i + "]"; }
+						else if (i < modelOffset)
+						{
+							int rel = i - setOffset;
+							where = "set[" + (rel / 24) + "].w" + (rel % 24);
+						}
+						else if (i < colOffset)
+						{
+							int rel = i - modelOffset;
+							where = "model[" + (rel / 12) + "].w" + (rel % 12);
+						}
+						else if (i < pointOffset)
+						{
+							int rel = i - colOffset;
+							int col = rel / 4;
+							where = "col(" + (col % 66) + "," + (col / 66) + ").w" + (rel % 4);
+						}
+						else
+						{
+							int rel = i - pointOffset;
+							int col = rel / (slices * 4);
+							int rem = rel % (slices * 4);
+							where = "pt(" + (col % 66) + "," + (col / 66) + ").s" + (rem / 4) + ".w" + (rem % 4);
+						}
+						detail.append(where).append(" exp=0x").append(Integer.toHexString(expected[i]))
+								.append(" act=0x").append(Integer.toHexString(actual[i])).append("; ");
+					}
+				}
+				if (mismatchCount > 0)
+				{
+					failed = true;
+					LOGGER.error("[rawvk] chunk LOD GPU job pack FAIL: words=" + mismatchCount + " " + detail);
+				}
+				else
+				{
+					LOGGER.info("[rawvk] chunk LOD GPU job pack PASS " + jobGpuSummary);
 				}
 			}
 			if (lodMismatch != null)
@@ -2734,6 +2865,62 @@ public final class RawVkChunkLodProbe
 		renderGpuExpected = expected;
 		gpuRenderSummary = "slices=" + maxSlices + " centerCols=4096 points=" + pointCount
 				+ " padWords=" + padded.length + " gpuBlocks=" + gpuTables.blockCount + " biomes=" + gpuTables.biomeCount;
+		prepareGpuJobTest(level, renderDefinition, table, ref);
+	}
+
+	private static void prepareGpuJobTest(IClientLevelWrapper level, AbstractDhApiRenderDefinition renderDefinition,
+			GpuTerrainAttributeTables table, ColumnRenderSource ref)
+	{
+		try
+		{
+			int maxSlices = ref.maxVerticalSliceCount;
+			int[] expected = RawVkGpuMesher.buildJobWordsForTest(ref, level, renderDefinition, null, null);
+			if (expected == null)
+			{
+				jobGpuSkip = "CPU tryHandle returned null (GPU mesh disabled or unsupported config)";
+				return;
+			}
+			GpuMeshSetLibrary library = new GpuMeshSetLibrary(table, level);
+			byte detail = ref.getDataDetailLevel();
+			boolean drawModels = BlockRenderRegistry.modelsDrawnAtDetailLevel(detail, renderDefinition);
+			boolean doTransparency = Config.Client.Advanced.Graphics.Quality.transparency.get() == EDhApiTransparency.COMPLETE;
+			boolean caveCulling = Config.Client.Advanced.Graphics.Culling.enableCaveCulling.get();
+			int grassMode = Config.Client.Advanced.Graphics.Quality.grassSideRendering.get().ordinal();
+			int jobFlags = RawVkGpuMesher.F_LOWER_FLUID
+					| (doTransparency ? RawVkGpuMesher.F_DO_TRANSPARENCY : 0)
+					| (drawModels ? RawVkGpuMesher.F_DRAW_MODELS : 0)
+					| (ref.usesTextures() ? RawVkGpuMesher.F_USES_TEXTURES : 0)
+					| (caveCulling ? RawVkGpuMesher.F_CAVE_CULLING : 0)
+					| ((grassMode & 7) << RawVkGpuMesher.F_GRASS_MODE_SHIFT);
+			int[] params = new int[16];
+			params[0] = level.getMinHeight();
+			params[1] = jobFlags;
+			params[2] = caveCulling ? Config.Client.Advanced.Graphics.Culling.caveCullingHeight.get() - level.getMinHeight() : Integer.MIN_VALUE;
+			params[3] = Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get());
+			params[4] = Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get());
+			params[5] = level.getDirtBlockColor();
+			IWrapperFactory factory = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
+			IBlockStateWrapper water = drawModels ? factory.getWaterBlockStateWrapper(level) : null;
+			params[6] = water != null ? renderDefinition.getBlockId(water) : 0;
+			for (EDhDirection dir : EDhDirection.ALL)
+			{
+				params[8 + dir.faceIndex] = Float.floatToRawIntBits(level.getShade(dir));
+			}
+			jobGpuExpected = expected;
+			jobGpuLibraryWords = library.words;
+			jobGpuParams = params;
+			jobGpuScratchWords = new int[2 + 2 * library.entryCount];
+			jobGpuOutputWords = 32 + library.entryCount * 24 + library.modelQuadCount * 12
+					+ 66 * 66 * 4 + 66 * 66 * maxSlices * 4;
+			jobGpuSummary = "sets=" + expected[RawVkGpuMesher.H_SET_COUNT] + " models=" + expected[RawVkGpuMesher.H_MODEL_COUNT]
+					+ " words=" + expected.length + " entries=" + library.entryCount
+					+ " libModels=" + library.modelQuadCount + " waterEntry=" + library.waterEntry;
+		}
+		catch (Throwable t)
+		{
+			jobGpuSkip = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
+			LOGGER.error("[rawvk] job pack probe prep exception", t);
+		}
 	}
 
 	private static HashSet<IBlockStateWrapper> getProbeSnowSet(IClientLevelWrapper level, IWrapperFactory factory)
@@ -2829,6 +3016,11 @@ public final class RawVkChunkLodProbe
 				VK12.vkDestroyPipeline(vk, renderPipeline, null);
 				renderPipeline = 0L;
 			}
+			if (jobPipeline != 0L)
+			{
+				VK12.vkDestroyPipeline(vk, jobPipeline, null);
+				jobPipeline = 0L;
+			}
 			if (resourceHeap != null)
 			{
 				resourceHeap.destroy(vk);
@@ -2856,6 +3048,10 @@ public final class RawVkChunkLodProbe
 			if (renderTintBuffer != null) { renderTintBuffer.destroy(); renderTintBuffer = null; }
 			if (renderParamBuffer != null) { renderParamBuffer.destroy(); renderParamBuffer = null; }
 			if (renderOutputBuffer != null) { renderOutputBuffer.destroy(); renderOutputBuffer = null; }
+			if (jobLibraryBuffer != null) { jobLibraryBuffer.destroy(); jobLibraryBuffer = null; }
+			if (jobParamBuffer != null) { jobParamBuffer.destroy(); jobParamBuffer = null; }
+			if (jobOutputBuffer != null) { jobOutputBuffer.destroy(); jobOutputBuffer = null; }
+			if (jobScratchBuffer != null) { jobScratchBuffer.destroy(); jobScratchBuffer = null; }
 			if (realParentGpu != null) { destroyParentGpuBuffers(realParentGpu); realParentGpu = null; }
 			if (syntheticParentGpu != null) { destroyParentGpuBuffers(syntheticParentGpu); syntheticParentGpu = null; }
 			if (childGpu != null)
