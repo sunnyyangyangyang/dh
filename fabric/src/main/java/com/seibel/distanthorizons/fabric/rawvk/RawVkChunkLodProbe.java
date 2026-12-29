@@ -29,6 +29,8 @@ import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionBlob;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionChildUpdater;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodPaddedSection;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodPaddedSectionAssembler;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionRepo;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionParentUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
@@ -44,6 +46,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import net.minecraft.client.Minecraft;
@@ -122,6 +125,8 @@ public final class RawVkChunkLodProbe
 	private static String propagationMismatch = null;
 	private static String sectionDbMismatch = null;
 	private static String sectionDbSummary = null;
+	private static String paddedMismatch = null;
+	private static String paddedSummary = null;
 
 	private RawVkChunkLodProbe() { }
 
@@ -277,6 +282,7 @@ public final class RawVkChunkLodProbe
 				realParentTest.stepExpected[realParentTest.stepExpected.length - 1],
 				syntheticParentTest.stepExpected[syntheticParentTest.stepExpected.length - 1]
 		});
+		runPaddedSectionTest(sectionResult.words);
 		LOGGER.info("[rawvk] chunk LOD child prepared tests=" + childTests.length
 				+ " propagation=" + (propagationMismatch == null ? "PASS" : "FAIL " + propagationMismatch));
 		LOGGER.info("[rawvk] chunk LOD parent prepared realSteps=" + realParentTest.stepChildren.length
@@ -593,6 +599,15 @@ public final class RawVkChunkLodProbe
 			else if (sectionDbSummary != null)
 			{
 				LOGGER.info("[rawvk] chunk LOD db golden PASS " + sectionDbSummary);
+			}
+			if (paddedMismatch != null)
+			{
+				failed = true;
+				LOGGER.error("[rawvk] chunk LOD padded section FAIL: " + paddedMismatch);
+			}
+			else if (paddedSummary != null)
+			{
+				LOGGER.info("[rawvk] chunk LOD padded section PASS " + paddedSummary);
 			}
 			if (lodMismatch != null)
 			{
@@ -2037,6 +2052,210 @@ public final class RawVkChunkLodProbe
 		finally
 		{
 			deleteDbFiles(dbFile);
+		}
+	}
+	private static int[] buildPadTestSection(int sectionX, int sectionZ, int variant, SynthBlocks blocks, int height)
+	{
+		String[] blockKeys;
+		int[] blockFlags;
+		int base = 1 + (variant % 3);
+		String extraA = "probe:pad_" + variant + "a";
+		String extraB = "probe:pad_" + variant + "b";
+		switch (variant)
+		{
+			case 0:
+				blockKeys = new String[] { blocks.airKey, blocks.aKey, blocks.bKey };
+				blockFlags = new int[] { blocks.airFlags, blocks.aFlags, blocks.bFlags };
+				break;
+			case 1:
+				blockKeys = new String[] { blocks.airKey, blocks.bKey, blocks.aKey, extraA };
+				blockFlags = new int[] { blocks.airFlags, blocks.bFlags, blocks.aFlags, blocks.aFlags };
+				break;
+			case 2:
+				blockKeys = new String[] { blocks.airKey, blocks.aKey, extraA };
+				blockFlags = new int[] { blocks.airFlags, blocks.aFlags, blocks.aFlags };
+				break;
+			case 3:
+				blockKeys = new String[] { blocks.airKey, blocks.bKey };
+				blockFlags = new int[] { blocks.airFlags, blocks.bFlags };
+				break;
+			case 4:
+				blockKeys = new String[] { blocks.airKey, extraA };
+				blockFlags = new int[] { blocks.airFlags, blocks.aFlags };
+				break;
+			default:
+				blockKeys = new String[] { blocks.airKey, blocks.aKey, extraB };
+				blockFlags = new int[] { blocks.airFlags, blocks.aFlags, blocks.aFlags };
+				break;
+		}
+		String[] biomeKeys = new String[] { blocks.biomeKey };
+		int[][] cols = new int[GpuLodSection.COLUMN_COUNT][];
+		int[] gen = new int[GpuLodSection.COLUMN_COUNT];
+		int[] comp = new int[GpuLodSection.COLUMN_COUNT];
+		int blockChoices = blockKeys.length - 1;
+		for (int z = 0; z < 64; z++)
+		{
+			for (int x = 0; x < 64; x++)
+			{
+				int col = x + z * 64;
+				int blockIdx = 1 + Math.floorMod(x + z + variant, blockChoices);
+				int bl = (x + variant * 3) & 0xF;
+				int sl = (z + variant * 5) & 0xF;
+				int word1 = (height & 0xFFF) | ((sl & 0xF) << 24) | ((bl & 0xF) << 28);
+				cols[col] = new int[] { blockIdx, word1 };
+				gen[col] = EDhApiWorldGenerationStep.LIGHT.value;
+				comp[col] = variant & 1;
+			}
+		}
+		return buildGlsSectionWords(sectionX, sectionZ, 0, 0, height, blockKeys, blockFlags, biomeKeys, cols, gen, comp);
+	}
+
+	private static String comparePadColumn(int[] padded, int paddedCol, int[] src, int srcCol, int neighborIdx, GpuLodPaddedSectionAssembler.Result result)
+	{
+		int expCount = src == null ? 0 : GpuLodSection.columnCount(src, srcCol);
+		int actCount = GpuLodSection.columnCount(padded, paddedCol);
+		if (expCount != actCount)
+		{
+			return "padded col " + paddedCol + " count expected=" + expCount + " actual=" + actCount;
+		}
+		if (src == null || expCount == 0)
+		{
+			return null;
+		}
+		int expStart = GpuLodSection.columnPointStart(src, srcCol);
+		int actStart = GpuLodSection.columnPointStart(padded, paddedCol);
+		int[] blockRemap = neighborIdx < 0 ? null : result.blockRemaps[neighborIdx];
+		int[] biomeRemap = neighborIdx < 0 ? null : result.biomeRemaps[neighborIdx];
+		for (int p = 0; p < expCount; p++)
+		{
+			int expW0 = src[expStart + p * 2];
+			if (neighborIdx >= 0)
+			{
+				expW0 = (blockRemap[expW0 & 0xFFFF] & 0xFFFF) | ((biomeRemap[(expW0 >>> 16) & 0xFFFF] & 0xFFFF) << 16);
+			}
+			int expW1 = src[expStart + p * 2 + 1];
+			int actW0 = padded[actStart + p * 2];
+			int actW1 = padded[actStart + p * 2 + 1];
+			if (expW0 != actW0 || expW1 != actW1)
+			{
+				return "padded col " + paddedCol + " point " + p + " expected=[0x"
+						+ Integer.toHexString(expW0) + ",0x" + Integer.toHexString(expW1) + "] actual=[0x"
+						+ Integer.toHexString(actW0) + ",0x" + Integer.toHexString(actW1) + "]";
+			}
+		}
+		int expHigh = GpuLodSection.columnWord1(src, srcCol) & 0xFFFF0000;
+		int actHigh = GpuLodSection.columnWord1(padded, paddedCol) & 0xFFFF0000;
+		if (expHigh != actHigh)
+		{
+			return "padded col " + paddedCol + " gen/comp expected=0x" + Integer.toHexString(expHigh) + " actual=0x" + Integer.toHexString(actHigh);
+		}
+		return null;
+	}
+
+	private static void runPaddedSectionTest(int[] realSection)
+	{
+		try
+		{
+			int[] template = realSection;
+			SynthBlocks blocks = selectSynthBlocks(template);
+			int height = 16;
+			int[] center = buildPadTestSection(0, 0, 0, blocks, height);
+			int[] west = buildPadTestSection(-1, 0, 1, blocks, height);
+			int[] east = buildPadTestSection(1, 0, 2, blocks, height);
+			int[] north = buildPadTestSection(0, -1, 3, blocks, height);
+			int[] south = buildPadTestSection(0, 1, 0, blocks, height);
+			int[] nw = buildPadTestSection(-1, -1, 4, blocks, height);
+			int[] ne = buildPadTestSection(1, -1, 5, blocks, height);
+			int[] sw = buildPadTestSection(-1, 1, 1, blocks, height);
+			int[] se = buildPadTestSection(1, 1, 2, blocks, height);
+			GpuLodPaddedSectionAssembler.Result result = GpuLodPaddedSectionAssembler.assemble(center, west, east, north, south, nw, ne, sw, se);
+			int[] padded = result.words;
+			if (!GpuLodPaddedSection.isPadded(padded) || GpuLodSection.totalWords(padded) != padded.length
+					|| GpuLodSection.columnCountHeader(padded) != GpuLodPaddedSection.COLUMN_COUNT)
+			{
+				paddedMismatch = "padded header invalid";
+				return;
+			}
+			if (GpuLodSection.detail(padded) != 0 || GpuLodSection.sectionX(padded) != 0 || GpuLodSection.sectionZ(padded) != 0
+					|| GpuLodSection.minY(padded) != 0 || GpuLodSection.height(padded) != height)
+			{
+				paddedMismatch = "padded section metadata mismatch";
+				return;
+			}
+			for (int i = 0; i < GpuLodSection.blockPaletteCount(center); i++)
+			{
+				if (!GpuLodSection.blockKey(padded, i).equals(GpuLodSection.blockKey(center, i)))
+				{
+					paddedMismatch = "center block palette prefix mismatch at " + i;
+					return;
+				}
+			}
+			HashSet<String> allBlocks = new HashSet<>();
+			HashSet<String> allBiomes = new HashSet<>();
+			int[][] sections = { west, east, north, south, nw, ne, sw, se };
+			for (int i = 0; i < GpuLodSection.blockPaletteCount(center); i++) allBlocks.add(GpuLodSection.blockKey(center, i));
+			for (int i = 0; i < GpuLodSection.biomePaletteCount(center); i++) allBiomes.add(GpuLodSection.biomeKey(center, i));
+			for (int[] sec : sections)
+			{
+				for (int i = 0; i < GpuLodSection.blockPaletteCount(sec); i++) allBlocks.add(GpuLodSection.blockKey(sec, i));
+				for (int i = 0; i < GpuLodSection.biomePaletteCount(sec); i++) allBiomes.add(GpuLodSection.biomeKey(sec, i));
+			}
+			if (GpuLodSection.blockPaletteCount(padded) != allBlocks.size() || GpuLodSection.biomePaletteCount(padded) != allBiomes.size())
+			{
+				paddedMismatch = "palette union size mismatch";
+				return;
+			}
+			for (int z = 0; z < 64; z++)
+			{
+				for (int x = 0; x < 64; x++)
+				{
+					int col = x + z * 64;
+					int paddedCol = GpuLodPaddedSection.paddedIndex(x, z);
+					String m = comparePadColumn(padded, paddedCol, center, col, -1, result);
+					if (m != null) { paddedMismatch = m; return; }
+				}
+			}
+			for (int rz = 0; rz < 64; rz++)
+			{
+				String m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(-1, rz), west, 63 + rz * 64, GpuLodPaddedSectionAssembler.WEST, result);
+				if (m != null) { paddedMismatch = "west " + m; return; }
+				m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(64, rz), east, rz * 64, GpuLodPaddedSectionAssembler.EAST, result);
+				if (m != null) { paddedMismatch = "east " + m; return; }
+			}
+			for (int rx = 0; rx < 64; rx++)
+			{
+				String m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(rx, -1), north, rx + 63 * 64, GpuLodPaddedSectionAssembler.NORTH, result);
+				if (m != null) { paddedMismatch = "north " + m; return; }
+				m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(rx, 64), south, rx, GpuLodPaddedSectionAssembler.SOUTH, result);
+				if (m != null) { paddedMismatch = "south " + m; return; }
+			}
+			String m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(-1, -1), nw, 63 + 63 * 64, GpuLodPaddedSectionAssembler.NORTH_WEST, result);
+			if (m != null) { paddedMismatch = "nw " + m; return; }
+			m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(64, -1), ne, 0 + 63 * 64, GpuLodPaddedSectionAssembler.NORTH_EAST, result);
+			if (m != null) { paddedMismatch = "ne " + m; return; }
+			m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(-1, 64), sw, 63, GpuLodPaddedSectionAssembler.SOUTH_WEST, result);
+			if (m != null) { paddedMismatch = "sw " + m; return; }
+			m = comparePadColumn(padded, GpuLodPaddedSection.paddedIndex(64, 64), se, 0, GpuLodPaddedSectionAssembler.SOUTH_EAST, result);
+			if (m != null) { paddedMismatch = "se " + m; return; }
+			int[] badWest = buildPadTestSection(-1, 0, 1, blocks, height + 16);
+			GpuLodPaddedSectionAssembler.Result badResult = GpuLodPaddedSectionAssembler.assemble(center, badWest, null, null, null, null, null, null, null);
+			if (badResult.neighborUsable[GpuLodPaddedSectionAssembler.WEST])
+			{
+				paddedMismatch = "mismatched-height neighbor marked usable";
+				return;
+			}
+			int westCount = GpuLodSection.columnCount(badResult.words, GpuLodPaddedSection.paddedIndex(-1, 10));
+			if (westCount != 0)
+			{
+				paddedMismatch = "mismatched-height west edge not empty count=" + westCount;
+				return;
+			}
+			paddedSummary = "center=4096 edges=4x64 corners=4 unionBlocks=" + allBlocks.size() + " unionBiomes=" + allBiomes.size()
+					+ " points=" + GpuLodSection.pointCount(padded) + " words=" + padded.length;
+		}
+		catch (Throwable t)
+		{
+			paddedMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
 		}
 	}
 	private static void checkParentTest(String label, ParentTestData data, ParentGpuBuffers gpu)

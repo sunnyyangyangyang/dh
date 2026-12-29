@@ -58,6 +58,7 @@ public final class GpuLodSection
 	public static int totalWords(int[] words) { return words[H_TOTAL_WORDS]; }
 	public static int blockPaletteCount(int[] words) { return words[H_BLOCK_PALETTE_COUNT]; }
 	public static int biomePaletteCount(int[] words) { return words[H_BIOME_PALETTE_COUNT]; }
+	public static int columnCountHeader(int[] words) { return words[H_COLUMN_COUNT]; }
 	public static int columnTableOffset(int[] words) { return words[H_COLUMN_TABLE_OFFSET]; }
 	public static int pointsOffset(int[] words) { return words[H_POINTS_OFFSET]; }
 	public static int genStep(int[] words) { return words[H_GEN_STEP]; }
