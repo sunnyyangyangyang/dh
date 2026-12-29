@@ -158,6 +158,7 @@ public final class RawChunkPayloadExtractor
 		if (wrapper.isAir()) { flags |= RawChunkPayload.BLOCK_FLAG_AIR; }
 		if (wrapper.isSolid()) { flags |= RawChunkPayload.BLOCK_FLAG_SOLID; }
 		if (wrapper.isLiquid()) { flags |= RawChunkPayload.BLOCK_FLAG_LIQUID; }
+		if (wrapper.isFullBlock()) { flags |= RawChunkPayload.BLOCK_FLAG_FULL_BLOCK; }
 		flags |= (wrapper.getOpacity() & RawChunkPayload.BLOCK_OPACITY_MASK) << RawChunkPayload.BLOCK_OPACITY_SHIFT;
 		return flags;
 	}

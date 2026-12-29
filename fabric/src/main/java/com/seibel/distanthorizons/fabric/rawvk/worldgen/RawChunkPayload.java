@@ -52,6 +52,7 @@ public final class RawChunkPayload
 	public static final int BLOCK_FLAG_AIR = 1;
 	public static final int BLOCK_FLAG_SOLID = 2;
 	public static final int BLOCK_FLAG_LIQUID = 4;
+	public static final int BLOCK_FLAG_FULL_BLOCK = 0x20;
 	public static final int BLOCK_OPACITY_SHIFT = 8;
 	public static final int BLOCK_OPACITY_MASK = 0x1F; // opacity is 0..16 (LodUtil.BLOCK_FULLY_OPAQUE = 16)
 
@@ -87,6 +88,10 @@ public final class RawChunkPayload
 	public static boolean isLiquid(int[] words, int blockIndex)
 	{
 		return (blockFlagsAt(words, blockIndex) & BLOCK_FLAG_LIQUID) != 0;
+	}
+	public static boolean isFullBlock(int[] words, int blockIndex)
+	{
+		return (blockFlagsAt(words, blockIndex) & BLOCK_FLAG_FULL_BLOCK) != 0;
 	}
 	public static int opacity(int[] words, int blockIndex)
 	{

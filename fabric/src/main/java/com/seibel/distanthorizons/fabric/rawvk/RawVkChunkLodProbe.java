@@ -595,7 +595,7 @@ public final class RawVkChunkLodProbe
 		String[] blockKeys = { "AIR", "syn:solid", "syn:liquid", "syn:flower" };
 		int[] blockFlags = {
 				RawChunkPayload.BLOCK_FLAG_AIR,
-				RawChunkPayload.BLOCK_FLAG_SOLID | (15 << RawChunkPayload.BLOCK_OPACITY_SHIFT),
+				RawChunkPayload.BLOCK_FLAG_SOLID | RawChunkPayload.BLOCK_FLAG_FULL_BLOCK | (16 << RawChunkPayload.BLOCK_OPACITY_SHIFT),
 				RawChunkPayload.BLOCK_FLAG_LIQUID,
 				0
 		};
