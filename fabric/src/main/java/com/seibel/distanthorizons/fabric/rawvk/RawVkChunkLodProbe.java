@@ -26,6 +26,7 @@ import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumnBuilder;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumns;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionChildUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionParentUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadExtractor;
@@ -38,6 +39,9 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -107,6 +111,11 @@ public final class RawVkChunkLodProbe
 	private static ParentTestData syntheticParentTest = null;
 	private static ParentGpuBuffers realParentGpu = null;
 	private static ParentGpuBuffers syntheticParentGpu = null;
+	private static final String CHILD_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/child_update.spv";
+	private static long childPipeline = 0L;
+	private static ChildTestData[] childTests = null;
+	private static ChildGpuBuffers[] childGpu = null;
+	private static String propagationMismatch = null;
 
 	private RawVkChunkLodProbe() { }
 
@@ -255,6 +264,10 @@ public final class RawVkChunkLodProbe
 			return;
 		}
 		syntheticParentTest = buildSyntheticParentTest(levelWrapper, sectionResult.words, compressionMode);
+		childTests = buildChildTests(levelWrapper, sectionResult.words, realParentTest, syntheticParentTest, compressionMode);
+		propagationMismatch = runPropagationTests(compressionMode, syntheticParentTest);
+		LOGGER.info("[rawvk] chunk LOD child prepared tests=" + childTests.length
+				+ " propagation=" + (propagationMismatch == null ? "PASS" : "FAIL " + propagationMismatch));
 		LOGGER.info("[rawvk] chunk LOD parent prepared realSteps=" + realParentTest.stepChildren.length
 				+ " synSteps=" + syntheticParentTest.stepChildren.length
 				+ " height=" + realParentTest.height
@@ -397,9 +410,15 @@ public final class RawVkChunkLodProbe
 		sectionMetaHandle = resourceHeap.createStorageBuffer(vk, sectionMetaBuffer.deviceAddress(), sectionMetaBuffer.size());
 		realParentGpu = createParentGpuBuffers(vk, physicalDevice, realParentTest);
 		syntheticParentGpu = createParentGpuBuffers(vk, physicalDevice, syntheticParentTest);
+		childGpu = new ChildGpuBuffers[childTests.length];
+		for (int i = 0; i < childTests.length; i++)
+		{
+			childGpu[i] = createChildGpuBuffers(vk, physicalDevice, childTests[i]);
+		}
 		pipeline = createComputePipeline(vk, SHADER_SPV);
 		sectionPipeline = createComputePipeline(vk, SECTION_SHADER_SPV);
 		parentPipeline = createComputePipeline(vk, PARENT_SHADER_SPV);
+		childPipeline = createComputePipeline(vk, CHILD_SHADER_SPV);
 		Object encoder = device.createCommandEncoder();
 		VkCommandBuffer cmd = ((MixinVulkanCommandEncoderAccessor) encoder).rawvk$currentCommandBuffer();
 		if (cmd == null)
@@ -462,6 +481,10 @@ public final class RawVkChunkLodProbe
 		}
 		recordParentUpdates(cmd, realParentGpu, realParentTest);
 		recordParentUpdates(cmd, syntheticParentGpu, syntheticParentTest);
+		for (int i = 0; i < childTests.length; i++)
+		{
+			recordChildUpdate(cmd, childGpu[i], childTests[i]);
+		}
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
 			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
@@ -534,6 +557,22 @@ public final class RawVkChunkLodProbe
 			if (syntheticParentTest != null && syntheticParentGpu != null)
 			{
 				checkParentTest("synthetic", syntheticParentTest, syntheticParentGpu);
+			}
+			if (childTests != null && childGpu != null)
+			{
+				for (int i = 0; i < childTests.length; i++)
+				{
+					checkChildTest(childTests[i], childGpu[i]);
+				}
+			}
+			if (propagationMismatch != null)
+			{
+				failed = true;
+				LOGGER.error("[rawvk] chunk LOD propagation flags FAIL: " + propagationMismatch);
+			}
+			else if (childTests != null)
+			{
+				LOGGER.info("[rawvk] chunk LOD propagation flags PASS upSteps=11 downSteps=20 guard=1");
 			}
 			if (lodMismatch != null)
 			{
@@ -1442,6 +1481,444 @@ public final class RawVkChunkLodProbe
 		return null;
 	}
 
+	private static final class ChildTestData
+	{
+		final String label;
+		final int[] parent;
+		final int[] existingChild;
+		final int[] expected;
+		final int[] meta;
+		final int height;
+		final String cpuMismatch;
+
+		ChildTestData(String label, int[] parent, int[] existingChild, int[] expected, int[] meta,
+				int height, String cpuMismatch)
+		{
+			this.label = label;
+			this.parent = parent;
+			this.existingChild = existingChild;
+			this.expected = expected;
+			this.meta = meta;
+			this.height = height;
+			this.cpuMismatch = cpuMismatch;
+		}
+	}
+
+	private static final class ChildGpuBuffers
+	{
+		RawVkHostBuffer parent;
+		int parentHandle = -1;
+		RawVkHostBuffer child;
+		int childHandle = -1;
+		RawVkHostBuffer output;
+		int outputHandle = -1;
+		RawVkHostBuffer meta;
+		int metaHandle = -1;
+		RawVkHostBuffer scratch;
+		int scratchHandle = -1;
+	}
+
+	private static ChildTestData[] buildChildTests(ILevelWrapper levelWrapper, int[] template,
+			ParentTestData realParent, ParentTestData syntheticParent, int compressionMode)
+	{
+		ChildTestData[] tests = new ChildTestData[3];
+		int[] realParentFinal = realParent.stepExpected[realParent.stepExpected.length - 1];
+		int[] realChild = realParent.stepChildren[0];
+		GpuLodSectionChildUpdater.Result emptyRes = GpuLodSectionChildUpdater.apply(null, realParentFinal, 0, compressionMode);
+		tests[0] = new ChildTestData("real-empty", realParentFinal, null, emptyRes.words, emptyRes.meta,
+				emptyRes.height, compareChildWithFullDataSource(levelWrapper, null, realParentFinal, emptyRes.words));
+		GpuLodSectionChildUpdater.Result existingRes = GpuLodSectionChildUpdater.apply(realChild, realParentFinal, 0, compressionMode);
+		tests[1] = new ChildTestData("real-existing", realParentFinal, realChild, existingRes.words, existingRes.meta,
+				existingRes.height, compareChildWithFullDataSource(levelWrapper, realChild, realParentFinal, existingRes.words));
+
+		SynthBlocks blocks = selectSynthBlocks(template);
+		int height = 16;
+		String[] blockKeys = new String[] { blocks.airKey, blocks.aKey, blocks.bKey };
+		int[] blockFlags = new int[] { blocks.airFlags, blocks.aFlags, blocks.bFlags };
+		String[] biomeKeys = new String[] { blocks.biomeKey };
+		int[][] columns = new int[GpuLodSection.COLUMN_COUNT][];
+		Arrays.fill(columns, new int[0]);
+		int[] roleToIndex = new int[] { 0, 1, 2 };
+		columns[10 + 10 * 64] = syntheticColumnPoints(10, 10, 0, 0, 0, height, roleToIndex);
+		int[] gen = new int[GpuLodSection.COLUMN_COUNT];
+		int[] comp = new int[GpuLodSection.COLUMN_COUNT];
+		Arrays.fill(gen, EDhApiWorldGenerationStep.LIGHT.value);
+		Arrays.fill(comp, 1);
+		int[] synthExisting = buildGlsSectionWords(0, 0, 0, 0, height, blockKeys, blockFlags, biomeKeys, columns, gen, comp);
+		GpuLodSection.setFlag(synthExisting, GpuLodSection.FLAG_APPLY_TO_PARENT, true);
+		GpuLodSection.setFlag(synthExisting, GpuLodSection.FLAG_APPLY_TO_CHILDREN, true);
+		int[] synthParent = syntheticParent.stepExpected[syntheticParent.stepExpected.length - 1];
+		GpuLodSectionChildUpdater.Result synthRes = GpuLodSectionChildUpdater.apply(synthExisting, synthParent, 0, compressionMode);
+		tests[2] = new ChildTestData("synthetic-partial-cull", synthParent, synthExisting, synthRes.words, synthRes.meta,
+				synthRes.height, compareChildWithFullDataSource(levelWrapper, synthExisting, synthParent, synthRes.words));
+		return tests;
+	}
+
+	private static String compareChildWithFullDataSource(ILevelWrapper levelWrapper, int[] existingChild,
+			int[] parentWords, int[] expectedChild)
+	{
+		try
+		{
+			byte childDetail = (byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + GpuLodSection.detail(expectedChild));
+			long childPos = DhSectionPos.encode(childDetail, GpuLodSection.sectionX(expectedChild), GpuLodSection.sectionZ(expectedChild));
+			try (FullDataSourceV2 parent = sectionToFullDataSource(parentWords, levelWrapper))
+			{
+				try (FullDataSourceV2 child = (existingChild == null)
+						? FullDataSourceV2.createEmpty(childPos)
+						: sectionToFullDataSource(existingChild, levelWrapper))
+				{
+					child.updateFromDataSource(parent);
+					return compareParentWithDataSource(child, expectedChild);
+				}
+			}
+		}
+		catch (Throwable t)
+		{
+			return "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
+		}
+	}
+
+	private static ChildGpuBuffers createChildGpuBuffers(VkDevice vk, VkPhysicalDevice physicalDevice, ChildTestData test)
+	{
+		ChildGpuBuffers gpu = new ChildGpuBuffers();
+		gpu.parent = RawVkHostBuffer.create(vk, physicalDevice, (long) test.parent.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		copyInts(gpu.parent.mappedPointer(), test.parent);
+		gpu.parentHandle = resourceHeap.createStorageBuffer(vk, gpu.parent.deviceAddress(), gpu.parent.size());
+		if (test.existingChild != null)
+		{
+			gpu.child = RawVkHostBuffer.create(vk, physicalDevice, (long) test.existingChild.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(gpu.child.mappedPointer(), test.existingChild);
+		}
+		else
+		{
+			gpu.child = RawVkHostBuffer.create(vk, physicalDevice, 128L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			MemoryUtil.memSet(gpu.child.mappedPointer(), 0, gpu.child.size());
+		}
+		gpu.childHandle = resourceHeap.createStorageBuffer(vk, gpu.child.deviceAddress(), gpu.child.size());
+		gpu.output = RawVkHostBuffer.create(vk, physicalDevice, (long) test.expected.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		long outPtr = gpu.output.mappedPointer();
+		MemoryUtil.memSet(outPtr, 0, gpu.output.size());
+		int columnTableOffset = GpuLodSection.columnTableOffset(test.expected);
+		for (int w = 0; w < columnTableOffset; w++)
+		{
+			MemoryUtil.memPutInt(outPtr + (long) w * 4L, test.expected[w]);
+		}
+		gpu.outputHandle = resourceHeap.createStorageBuffer(vk, gpu.output.deviceAddress(), gpu.output.size());
+		gpu.meta = RawVkHostBuffer.create(vk, physicalDevice, (long) test.meta.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		copyInts(gpu.meta.mappedPointer(), test.meta);
+		gpu.metaHandle = resourceHeap.createStorageBuffer(vk, gpu.meta.deviceAddress(), gpu.meta.size());
+		long stride = 2L + 2L * (test.height + 2L);
+		long scratchWords = GpuLodSection.COLUMN_COUNT * stride;
+		gpu.scratch = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		gpu.scratchHandle = resourceHeap.createStorageBuffer(vk, gpu.scratch.deviceAddress(), gpu.scratch.size());
+		return gpu;
+	}
+
+	private static void recordChildUpdate(VkCommandBuffer cmd, ChildGpuBuffers gpu, ChildTestData test)
+	{
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			resourceHeap.bindResource(cmd, stack);
+			VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, childPipeline);
+			for (int pass = 0; pass < 3; pass++)
+			{
+				ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
+				RawVkPushData.putHandle(push, 0, gpu.parentHandle);
+				RawVkPushData.putHandle(push, 8, gpu.childHandle);
+				RawVkPushData.putHandle(push, 16, gpu.outputHandle);
+				RawVkPushData.putHandle(push, 24, gpu.scratchHandle);
+				RawVkPushData.putHandle(push, 32, gpu.metaHandle);
+				push.putInt(40, pass);
+				push.putInt(44, 0);
+				push.position(48);
+				push.flip();
+				RawVkPushData.push(cmd, push, stack);
+				if (pass == 1) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
+				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
+				computeBarrier(cmd);
+			}
+		}
+	}
+
+	private static void checkChildTest(ChildTestData test, ChildGpuBuffers gpu)
+	{
+		if (test.cpuMismatch == null)
+		{
+			LOGGER.info("[rawvk] chunk LOD child CPU vs FullDataSourceV2 PASS " + test.label);
+		}
+		else
+		{
+			failed = true;
+			LOGGER.error("[rawvk] chunk LOD child CPU vs FullDataSourceV2 FAIL " + test.label + ": " + test.cpuMismatch);
+		}
+		int[] actual = new int[test.expected.length];
+		readInts(gpu.output.mappedPointer(), actual);
+		String mismatch = compareSectionOutputs(test.expected, actual);
+		if (mismatch != null)
+		{
+			failed = true;
+			LOGGER.error("[rawvk] chunk LOD child parity FAIL " + test.label + ": " + mismatch);
+		}
+		else
+		{
+			LOGGER.info("[rawvk] chunk LOD child parity PASS " + test.label + " words=" + test.expected.length
+					+ " points=" + GpuLodSection.pointCount(test.expected));
+		}
+	}
+
+	private static void destroyChildGpuBuffers(ChildGpuBuffers gpu)
+	{
+		if (gpu.parent != null) { gpu.parent.destroy(); gpu.parent = null; }
+		if (gpu.child != null) { gpu.child.destroy(); gpu.child = null; }
+		if (gpu.output != null) { gpu.output.destroy(); gpu.output = null; }
+		if (gpu.meta != null) { gpu.meta.destroy(); gpu.meta = null; }
+		if (gpu.scratch != null) { gpu.scratch.destroy(); gpu.scratch = null; }
+	}
+
+	private static final int PROP_LEAF_DETAIL = 0;
+	private static final int PROP_HIGHEST_DOWNSAMPLE = 6;
+	private static final int PROP_ROOT_DETAIL = 8;
+
+	private static long sectionKey(int[] words)
+	{
+		return DhSectionPos.encode((byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + GpuLodSection.detail(words)),
+				GpuLodSection.sectionX(words), GpuLodSection.sectionZ(words));
+	}
+
+	private static int sectionDetailOffset(long key)
+	{
+		return DhSectionPos.getDetailLevel(key) - DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL;
+	}
+
+	private static long sectionDistance(long key)
+	{
+		int detail = DhSectionPos.getDetailLevel(key);
+		long bx = ((long) DhSectionPos.getX(key)) << detail;
+		long bz = ((long) DhSectionPos.getZ(key)) << detail;
+		return Math.abs(bx) + Math.abs(bz);
+	}
+
+	private static ArrayList<Long> selectFlagKeys(Map<Long, int[]> store, int flag)
+	{
+		ArrayList<Long> list = new ArrayList<>();
+		for (Map.Entry<Long, int[]> e : store.entrySet())
+		{
+			if (GpuLodSection.hasFlag(e.getValue(), flag))
+			{
+				list.add(e.getKey());
+			}
+		}
+		list.sort((a, b) -> {
+			int cmp = Long.compare(sectionDistance(a), sectionDistance(b));
+			return (cmp != 0) ? cmp : Long.compare(a, b);
+		});
+		return list;
+	}
+
+	private static int childIndexInParent(long childKey)
+	{
+		return (DhSectionPos.getX(childKey) & 1) + ((DhSectionPos.getZ(childKey) & 1) << 1);
+	}
+
+	private static boolean runParentPhase(Map<Long, int[]> store, int compressionMode, int[] counters)
+	{
+		ArrayList<Long> selected = selectFlagKeys(store, GpuLodSection.FLAG_APPLY_TO_PARENT);
+		if (selected.isEmpty())
+		{
+			return false;
+		}
+		LinkedHashMap<Long, ArrayList<Long>> groups = new LinkedHashMap<>();
+		for (Long childKey : selected)
+		{
+			long parentKey = DhSectionPos.getParentPos(childKey);
+			groups.computeIfAbsent(parentKey, k -> new ArrayList<>()).add(childKey);
+		}
+		for (Map.Entry<Long, ArrayList<Long>> e : groups.entrySet())
+		{
+			long parentKey = e.getKey();
+			ArrayList<Long> childKeys = e.getValue();
+			childKeys.sort((a, b) -> Integer.compare(childIndexInParent(a), childIndexInParent(b)));
+			int[] parentWords = store.get(parentKey);
+			boolean parentUpdated = false;
+			for (Long childKey : childKeys)
+			{
+				int[] childWords = store.get(childKey);
+				GpuLodSectionParentUpdater.Result result = GpuLodSectionParentUpdater.apply(parentWords, childWords, compressionMode);
+				parentWords = result.words;
+				parentUpdated |= result.dataChanged;
+				int[] storedChild = store.get(childKey);
+				if (storedChild != null)
+				{
+					GpuLodSection.setFlag(storedChild, GpuLodSection.FLAG_APPLY_TO_PARENT, false);
+				}
+				counters[0]++;
+			}
+			if (parentUpdated)
+			{
+				GpuLodSection.setFlag(parentWords, GpuLodSection.FLAG_APPLY_TO_PARENT,
+						sectionDetailOffset(parentKey) < PROP_ROOT_DETAIL);
+				GpuLodSection.setFlag(parentWords, GpuLodSection.FLAG_REGENERATE_LEAF, false);
+				store.put(parentKey, parentWords);
+			}
+		}
+		return true;
+	}
+
+	private static boolean runChildPhase(Map<Long, int[]> store, int compressionMode, int[] counters)
+	{
+		ArrayList<Long> selected = selectFlagKeys(store, GpuLodSection.FLAG_APPLY_TO_CHILDREN);
+		if (selected.isEmpty())
+		{
+			return false;
+		}
+		for (Long parentKey : selected)
+		{
+			int[] parentWords = store.get(parentKey);
+			if (parentWords == null)
+			{
+				continue;
+			}
+			int parentDetail = sectionDetailOffset(parentKey);
+			GpuLodSection.setFlag(parentWords, GpuLodSection.FLAG_APPLY_TO_CHILDREN, false);
+			if (parentDetail >= PROP_HIGHEST_DOWNSAMPLE)
+			{
+				continue;
+			}
+			for (int ci = 0; ci < 4; ci++)
+			{
+				long childKey = DhSectionPos.getChildByIndex(parentKey, ci);
+				int[] existingChild = store.get(childKey);
+				GpuLodSectionChildUpdater.Result result = GpuLodSectionChildUpdater.apply(existingChild, parentWords, ci, compressionMode);
+				if (result.dataChanged)
+				{
+					int[] childWords = result.words;
+					int childDetail = sectionDetailOffset(childKey);
+					GpuLodSection.setFlag(childWords, GpuLodSection.FLAG_APPLY_TO_CHILDREN, childDetail > PROP_LEAF_DETAIL);
+					GpuLodSection.setFlag(childWords, GpuLodSection.FLAG_REGENERATE_LEAF, childDetail == PROP_LEAF_DETAIL);
+					store.put(childKey, childWords);
+					counters[1]++;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static String runPropagation(Map<Long, int[]> store, int compressionMode, int[] counters)
+	{
+		for (int cycle = 0; cycle < 64; cycle++)
+		{
+			boolean parentWork = runParentPhase(store, compressionMode, counters);
+			boolean childWork = runChildPhase(store, compressionMode, counters);
+			if (!parentWork && !childWork)
+			{
+				return null;
+			}
+		}
+		return "propagation did not stabilize";
+	}
+
+	private static String flagsClean(int[] words)
+	{
+		int bad = words[GpuLodSection.H_FLAGS] & GpuLodSection.PROPAGATION_FLAGS;
+		return (bad == 0) ? null : ("unexpected propagation flags=0x" + Integer.toHexString(bad));
+	}
+
+	private static String testPropagationUp(int compressionMode, ParentTestData syntheticParent)
+	{
+		Map<Long, int[]> store = new HashMap<>();
+		for (int ci = 0; ci < 4; ci++)
+		{
+			int[] child = syntheticParent.stepChildren[ci].clone();
+			GpuLodSection.setFlag(child, GpuLodSection.FLAG_APPLY_TO_PARENT, true);
+			store.put(sectionKey(child), child);
+		}
+		int[] counters = new int[2];
+		String err = runPropagation(store, compressionMode, counters);
+		if (err != null) return err;
+		if (counters[0] != 11 || counters[1] != 0) return "counters parent=" + counters[0] + " child=" + counters[1];
+		if (store.size() != 12) return "section count=" + store.size();
+		int maxDetail = -1;
+		int[] root = null;
+		for (Map.Entry<Long, int[]> e : store.entrySet())
+		{
+			int d = sectionDetailOffset(e.getKey());
+			if (d > maxDetail) { maxDetail = d; root = e.getValue(); }
+			String ferr = flagsClean(e.getValue());
+			if (ferr != null) return "detail " + d + ": " + ferr;
+		}
+		if (maxDetail != PROP_ROOT_DETAIL) return "max detail=" + maxDetail;
+		if (root == null || GpuLodSection.pointCount(root) == 0) return "root has no data";
+		return null;
+	}
+
+	private static String testPropagationDown(int compressionMode, ParentTestData syntheticParent)
+	{
+		int[] detail1 = syntheticParent.stepExpected[3].clone();
+		GpuLodSectionParentUpdater.Result up = GpuLodSectionParentUpdater.apply(null, detail1, compressionMode);
+		int[] detail2 = up.words;
+		GpuLodSection.setFlag(detail2, GpuLodSection.FLAG_APPLY_TO_CHILDREN, true);
+		Map<Long, int[]> store = new HashMap<>();
+		store.put(sectionKey(detail2), detail2);
+		int[] counters = new int[2];
+		String err = runPropagation(store, compressionMode, counters);
+		if (err != null) return err;
+		if (counters[0] != 0 || counters[1] != 20) return "counters parent=" + counters[0] + " child=" + counters[1];
+		if (store.size() != 21) return "section count=" + store.size();
+		int[] counts = new int[3];
+		for (Map.Entry<Long, int[]> e : store.entrySet())
+		{
+			int d = sectionDetailOffset(e.getKey());
+			int[] words = e.getValue();
+			if (d < 0 || d > 2) return "unexpected detail " + d + " section";
+			counts[d]++;
+			if (d == 0)
+			{
+				if (!GpuLodSection.hasFlag(words, GpuLodSection.FLAG_REGENERATE_LEAF)) return "leaf missing regenerateLeaf";
+				if (GpuLodSection.hasFlag(words, GpuLodSection.FLAG_APPLY_TO_CHILDREN)) return "leaf has applyToChildren";
+				if (GpuLodSection.genStep(words) != 0xFF) return "leaf genStep=" + GpuLodSection.genStep(words);
+			}
+			else
+			{
+				if (GpuLodSection.hasFlag(words, GpuLodSection.FLAG_REGENERATE_LEAF)) return "non-leaf has regenerateLeaf";
+				if (GpuLodSection.hasFlag(words, GpuLodSection.FLAG_APPLY_TO_CHILDREN)) return "non-leaf still has applyToChildren";
+			}
+			if (GpuLodSection.hasFlag(words, GpuLodSection.FLAG_APPLY_TO_PARENT)) return "unexpected applyToParent";
+		}
+		if (counts[0] != 16 || counts[1] != 4 || counts[2] != 1) return "detail counts=" + counts[0] + "/" + counts[1] + "/" + counts[2];
+		return null;
+	}
+
+	private static String testPropagationGuard(int compressionMode)
+	{
+		int[] guard = new int[] { 0 };
+		int[] words = new int[GpuLodSection.HEADER_WORDS];
+		words[GpuLodSection.H_MAGIC] = GpuLodSection.MAGIC;
+		words[GpuLodSection.H_VERSION] = GpuLodSection.VERSION;
+		words[GpuLodSection.H_DETAIL] = 6;
+		words[GpuLodSection.H_SECTION_X] = 5;
+		words[GpuLodSection.H_SECTION_Z] = 7;
+		GpuLodSection.setFlag(words, GpuLodSection.FLAG_APPLY_TO_CHILDREN, true);
+		Map<Long, int[]> store = new HashMap<>();
+		store.put(sectionKey(words), words);
+		int[] counters = new int[2];
+		String err = runPropagation(store, compressionMode, counters);
+		if (err != null) return err;
+		if (counters[0] != 0 || counters[1] != 0) return "guard triggered updates";
+		if (store.size() != 1) return "guard created sections";
+		if (GpuLodSection.hasFlag(words, GpuLodSection.FLAG_APPLY_TO_CHILDREN)) return "guard flag not cleared";
+		return null;
+	}
+
+	private static String runPropagationTests(int compressionMode, ParentTestData syntheticParent)
+	{
+		String err = testPropagationUp(compressionMode, syntheticParent);
+		if (err != null) return "up: " + err;
+		err = testPropagationDown(compressionMode, syntheticParent);
+		if (err != null) return "down: " + err;
+		err = testPropagationGuard(compressionMode);
+		if (err != null) return "guard: " + err;
+		return null;
+	}
 	private static void checkParentTest(String label, ParentTestData data, ParentGpuBuffers gpu)
 	{
 		if (data.cpuMismatch == null)
@@ -1510,6 +1987,11 @@ public final class RawVkChunkLodProbe
 				VK12.vkDestroyPipeline(vk, parentPipeline, null);
 				parentPipeline = 0L;
 			}
+			if (childPipeline != 0L)
+			{
+				VK12.vkDestroyPipeline(vk, childPipeline, null);
+				childPipeline = 0L;
+			}
 			if (resourceHeap != null)
 			{
 				resourceHeap.destroy(vk);
@@ -1534,6 +2016,11 @@ public final class RawVkChunkLodProbe
 			if (sectionMetaBuffer != null) { sectionMetaBuffer.destroy(); sectionMetaBuffer = null; }
 			if (realParentGpu != null) { destroyParentGpuBuffers(realParentGpu); realParentGpu = null; }
 			if (syntheticParentGpu != null) { destroyParentGpuBuffers(syntheticParentGpu); syntheticParentGpu = null; }
+			if (childGpu != null)
+			{
+				for (ChildGpuBuffers gpu : childGpu) { if (gpu != null) { destroyChildGpuBuffers(gpu); } }
+				childGpu = null;
+			}
 		}
 	}
 

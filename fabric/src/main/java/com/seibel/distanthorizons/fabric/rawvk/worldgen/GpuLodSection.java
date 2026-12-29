@@ -37,6 +37,10 @@ public final class GpuLodSection
 	public static final int COLUMN_WORDS = 2;
 	public static final int POINT_WORDS = 2;
 	public static final int FLAG_EMPTY = 1;
+	public static final int FLAG_APPLY_TO_PARENT = 2;
+	public static final int FLAG_APPLY_TO_CHILDREN = 4;
+	public static final int FLAG_REGENERATE_LEAF = 8;
+	public static final int PROPAGATION_FLAGS = FLAG_APPLY_TO_PARENT | FLAG_APPLY_TO_CHILDREN | FLAG_REGENERATE_LEAF;
 
 	public static boolean isSection(int[] words)
 	{
@@ -58,6 +62,12 @@ public final class GpuLodSection
 	public static int pointsOffset(int[] words) { return words[H_POINTS_OFFSET]; }
 	public static int genStep(int[] words) { return words[H_GEN_STEP]; }
 	public static int compressionMode(int[] words) { return words[H_COMPRESSION_MODE]; }
+	public static boolean hasFlag(int[] words, int flag) { return (words[H_FLAGS] & flag) != 0; }
+	public static void setFlag(int[] words, int flag, boolean enabled)
+	{
+		if (enabled) { words[H_FLAGS] |= flag; }
+		else { words[H_FLAGS] &= ~flag; }
+	}
 
 	public static int blockFlagsAt(int[] words, int index)
 	{

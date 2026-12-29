@@ -579,7 +579,8 @@ void pass1()
         if (sg < minGen) { minGen = sg; }
         if (comp > maxComp) { maxComp = comp; }
     }
-    outSet(2u, total == 0u ? 1u : 0u);
+    uint newFlags = outGet(2u) & ~1u;
+    outSet(2u, newFlags | (total == 0u ? 1u : 0u));
     outSet(9u, total);
     outSet(17u, points + total * 2u);
     outSet(18u, uint(minGen) & 0xFFu);
