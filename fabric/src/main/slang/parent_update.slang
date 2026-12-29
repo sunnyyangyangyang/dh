@@ -160,8 +160,8 @@ void copyOldColumnToScratch(uint column, uint scratchBase)
     scratchSet(scratchBase + 1u, gen | (comp << 8u));
     for (uint k = 0u; k < count; k++)
     {
-        uint w0 = remapOldWord0(parentWord(parentPointsOffset() + start + k * 2u));
-        uint w1 = parentWord(parentPointsOffset() + start + k * 2u + 1u);
+        uint w0 = remapOldWord0(parentWord(start + k * 2u));
+        uint w1 = parentWord(start + k * 2u + 1u);
         scratchSet(scratchBase + 2u + k * 2u, w0);
         scratchSet(scratchBase + 3u + k * 2u, w1);
     }
@@ -185,7 +185,7 @@ void mergeFourColumnsToScratch(uint c0, uint c1, uint c2, uint c3, uint scratchB
         uint start = childColumnStart(cols[i]);
         for (uint k = 0u; k < count; k++)
         {
-            uint w1 = childWord(childPointsOffset() + start + k * 2u + 1u);
+            uint w1 = childWord(start + k * 2u + 1u);
             int bottom = int((w1 >> 12) & 0xFFFu);
             int top = bottom + int(w1 & 0xFFFu);
             if (!any || bottom < startY) { startY = bottom; }
@@ -226,7 +226,7 @@ void mergeFourColumnsToScratch(uint c0, uint c1, uint c2, uint c3, uint scratchB
             uint start = childColumnStart(col);
             while (j >= 0)
             {
-                uint w1 = childWord(childPointsOffset() + start + uint(j) * 2u + 1u);
+                uint w1 = childWord(start + uint(j) * 2u + 1u);
                 int bottom = int((w1 >> 12) & 0xFFFu);
                 int top = bottom + int(w1 & 0xFFFu);
                 if (y >= top)
@@ -236,7 +236,7 @@ void mergeFourColumnsToScratch(uint c0, uint c1, uint c2, uint c3, uint scratchB
                 }
                 if (y >= bottom && y < top)
                 {
-                    uint w0 = childWord(childPointsOffset() + start + uint(j) * 2u);
+                    uint w0 = childWord(start + uint(j) * 2u);
                     ids[i] = remapChildWord0(w0);
                     blockLights[i] = (w1 >> 28) & 0xFu;
                     skyLights[i] = (w1 >> 24) & 0xFu;
@@ -477,14 +477,13 @@ bool updatedColumnDiffers(uint column)
         return false;
     }
     uint oldTable = parentWord(15u);
-    uint oldPoints = parentWord(16u);
     uint oldStart = parentWord(oldTable + column * 2u);
     for (uint k = 0u; k < newCount; k++)
     {
         uint newW0 = scratchGet(base + 2u + k * 2u);
         uint newW1 = scratchGet(base + 3u + k * 2u);
-        uint oldW0 = remapOldWord0(parentWord(oldPoints + oldStart + k * 2u));
-        uint oldW1 = parentWord(oldPoints + oldStart + k * 2u + 1u);
+        uint oldW0 = remapOldWord0(parentWord(oldStart + k * 2u));
+        uint oldW1 = parentWord(oldStart + k * 2u + 1u);
         if (newW0 != oldW0 || newW1 != oldW1)
         {
             return true;

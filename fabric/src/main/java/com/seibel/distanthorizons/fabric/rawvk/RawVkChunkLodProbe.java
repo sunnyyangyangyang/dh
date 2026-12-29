@@ -6,13 +6,17 @@ import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
 import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
 import com.seibel.distanthorizons.core.config.Config;
+import com.seibel.distanthorizons.core.dataObjects.fullData.FullDataPointIdMap;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.dataObjects.transformers.LodDataBuilder;
+import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
 import com.seibel.distanthorizons.core.generation.DhLightingEngine;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
+import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.util.FullDataPointUtil;
 import com.seibel.distanthorizons.core.util.LodUtil;
+import com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory;
 import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.chunk.IChunkWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IBiomeWrapper;
@@ -22,6 +26,7 @@ import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumnBuilder;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumns;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionParentUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadExtractor;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadWriter;
@@ -30,7 +35,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -94,6 +101,12 @@ public final class RawVkChunkLodProbe
 	private static int[][] sectionChunkPayloads = null;
 	private static int sectionHeight = 0;
 	private static int sectionPointCount = 0;
+	private static final String PARENT_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/parent_update.spv";
+	private static long parentPipeline = 0L;
+	private static ParentTestData realParentTest = null;
+	private static ParentTestData syntheticParentTest = null;
+	private static ParentGpuBuffers realParentGpu = null;
+	private static ParentGpuBuffers syntheticParentGpu = null;
 
 	private RawVkChunkLodProbe() { }
 
@@ -236,6 +249,18 @@ public final class RawVkChunkLodProbe
 				+ " blockPalette=" + GpuLodSection.blockPaletteCount(sectionResult.words)
 				+ " biomePalette=" + GpuLodSection.biomePaletteCount(sectionResult.words));
 
+		realParentTest = buildRealParentTest(level, levelWrapper, sectionResult, compressionMode);
+		if (realParentTest == null)
+		{
+			return;
+		}
+		syntheticParentTest = buildSyntheticParentTest(levelWrapper, sectionResult.words, compressionMode);
+		LOGGER.info("[rawvk] chunk LOD parent prepared realSteps=" + realParentTest.stepChildren.length
+				+ " synSteps=" + syntheticParentTest.stepChildren.length
+				+ " height=" + realParentTest.height
+				+ " finalWords=" + realParentTest.stepExpected[realParentTest.stepExpected.length - 1].length
+				+ " finalPoints=" + GpuLodSection.pointCount(realParentTest.stepExpected[realParentTest.stepExpected.length - 1]));
+
 		uploadAndDispatch(device, physicalDevice);
 	}
 
@@ -311,7 +336,7 @@ public final class RawVkChunkLodProbe
 	private static void uploadAndDispatch(VulkanDevice device, VkPhysicalDevice physicalDevice)
 	{
 		VkDevice vk = device.vkDevice();
-		resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0, 8, 0);
+		resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0, 64, 0);
 		for (int i = 0; i < 2; i++)
 		{
 			int[] payload = payloads[i];
@@ -370,8 +395,11 @@ public final class RawVkChunkLodProbe
 		sectionScratchHandle = resourceHeap.createStorageBuffer(vk, sectionScratchBuffer.deviceAddress(), sectionScratchBuffer.size());
 		sectionOutputHandle = resourceHeap.createStorageBuffer(vk, sectionOutputBuffer.deviceAddress(), sectionOutputBuffer.size());
 		sectionMetaHandle = resourceHeap.createStorageBuffer(vk, sectionMetaBuffer.deviceAddress(), sectionMetaBuffer.size());
+		realParentGpu = createParentGpuBuffers(vk, physicalDevice, realParentTest);
+		syntheticParentGpu = createParentGpuBuffers(vk, physicalDevice, syntheticParentTest);
 		pipeline = createComputePipeline(vk, SHADER_SPV);
 		sectionPipeline = createComputePipeline(vk, SECTION_SHADER_SPV);
+		parentPipeline = createComputePipeline(vk, PARENT_SHADER_SPV);
 		Object encoder = device.createCommandEncoder();
 		VkCommandBuffer cmd = ((MixinVulkanCommandEncoderAccessor) encoder).rawvk$currentCommandBuffer();
 		if (cmd == null)
@@ -431,6 +459,11 @@ public final class RawVkChunkLodProbe
 				VK12.vkCmdDispatch(cmd, 1, 1, 1);
 				computeBarrier(cmd);
 			}
+		}
+		recordParentUpdates(cmd, realParentGpu, realParentTest);
+		recordParentUpdates(cmd, syntheticParentGpu, syntheticParentTest);
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
 			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
 			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 			barrier.srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT);
@@ -493,6 +526,14 @@ public final class RawVkChunkLodProbe
 				{
 					LOGGER.info("[rawvk] chunk LOD section parity PASS words=" + sectionExpected.length + " points=" + sectionPointCount);
 				}
+			}
+			if (realParentTest != null && realParentGpu != null)
+			{
+				checkParentTest("real", realParentTest, realParentGpu);
+			}
+			if (syntheticParentTest != null && syntheticParentGpu != null)
+			{
+				checkParentTest("synthetic", syntheticParentTest, syntheticParentGpu);
 			}
 			if (lodMismatch != null)
 			{
@@ -773,6 +814,681 @@ public final class RawVkChunkLodProbe
 		return meta;
 	}
 
+	private static final class ParentTestData
+	{
+		final int[][] stepChildren;
+		final int[][] stepExpected;
+		final int[][] stepMeta;
+		final int height;
+		final String cpuMismatch;
+
+		ParentTestData(int[][] stepChildren, int[][] stepExpected, int[][] stepMeta, int height, String cpuMismatch)
+		{
+			this.stepChildren = stepChildren;
+			this.stepExpected = stepExpected;
+			this.stepMeta = stepMeta;
+			this.height = height;
+			this.cpuMismatch = cpuMismatch;
+		}
+	}
+
+	private static final class ParentGpuBuffers
+	{
+		RawVkHostBuffer dummyParent;
+		int dummyParentHandle = -1;
+		RawVkHostBuffer scratch;
+		int scratchHandle = -1;
+		RawVkHostBuffer[] children;
+		int[] childHandles;
+		RawVkHostBuffer[] outputs;
+		int[] outputHandles;
+		RawVkHostBuffer[] metas;
+		int[] metaHandles;
+	}
+
+	private static final class SynthBlocks
+	{
+		final String airKey;
+		final int airFlags;
+		final String aKey;
+		final int aFlags;
+		final String bKey;
+		final int bFlags;
+		final String biomeKey;
+
+		SynthBlocks(String airKey, int airFlags, String aKey, int aFlags, String bKey, int bFlags, String biomeKey)
+		{
+			this.airKey = airKey;
+			this.airFlags = airFlags;
+			this.aKey = aKey;
+			this.aFlags = aFlags;
+			this.bKey = bKey;
+			this.bFlags = bFlags;
+			this.biomeKey = biomeKey;
+		}
+	}
+
+	private static ParentTestData buildRealParentTest(ClientLevel level, ILevelWrapper levelWrapper,
+			GpuLodSectionAssembler.Result centerSection, int compressionMode)
+	{
+		int parentX = centerSection.sectionX >> 1;
+		int parentZ = centerSection.sectionZ >> 1;
+		int genStep = EDhApiWorldGenerationStep.LIGHT.value;
+		int[][] children = new int[4][];
+		for (int ci = 0; ci < 4; ci++)
+		{
+			int childX = parentX * 2 + (ci & 1);
+			int childZ = parentZ * 2 + (ci >> 1);
+			if (childX == centerSection.sectionX && childZ == centerSection.sectionZ)
+			{
+				children[ci] = centerSection.words;
+				continue;
+			}
+			int[][] payloads = new int[16][];
+			for (int lz = 0; lz < 4; lz++)
+			{
+				for (int lx = 0; lx < 4; lx++)
+				{
+					LevelChunk chunk = level.getChunkSource().getChunkNow(childX * 4 + lx, childZ * 4 + lz);
+					if (chunk == null)
+					{
+						return null;
+					}
+					payloads[lx + lz * 4] = RawChunkPayloadExtractor.extract(levelWrapper,
+							new ChunkWrapper(chunk, levelWrapper));
+				}
+			}
+			children[ci] = GpuLodSectionAssembler.assemble(payloads, genStep, compressionMode).words;
+		}
+		int[][] expected = new int[4][];
+		int[][] metas = new int[4][];
+		int[] current = null;
+		for (int ci = 0; ci < 4; ci++)
+		{
+			GpuLodSectionParentUpdater.Result result = GpuLodSectionParentUpdater.apply(current, children[ci], compressionMode);
+			expected[ci] = result.words;
+			metas[ci] = result.meta;
+			current = result.words;
+		}
+		String cpuMismatch = compareParentWithFullDataSource(levelWrapper, children, expected[3]);
+		return new ParentTestData(children, expected, metas, centerSection.height, cpuMismatch);
+	}
+
+	private static ParentTestData buildSyntheticParentTest(ILevelWrapper levelWrapper, int[] template, int compressionMode)
+	{
+		SynthBlocks blocks = selectSynthBlocks(template);
+		int height = 16;
+		int[] gen9 = new int[GpuLodSection.COLUMN_COUNT];
+		int[] comp1 = new int[GpuLodSection.COLUMN_COUNT];
+		Arrays.fill(gen9, EDhApiWorldGenerationStep.LIGHT.value);
+		Arrays.fill(comp1, 1);
+		int[] gen0 = gen9.clone();
+		int[] comp0 = comp1.clone();
+		int[][] overrides = {
+				{ 26, 26, 5, 0 },
+				{ 26, 27, 9, 1 },
+				{ 27, 26, 9, 0 },
+				{ 27, 27, 9, 0 }
+		};
+		for (int[] o : overrides)
+		{
+			int col = o[0] + o[1] * 64;
+			gen0[col] = o[2];
+			comp0[col] = o[3];
+		}
+		int[] genPlaceholder = new int[GpuLodSection.COLUMN_COUNT];
+		Arrays.fill(genPlaceholder, 0xFF);
+		int[][] children = new int[6][];
+		children[0] = buildSyntheticSection(0, 0, 0, 0, height, blocks, gen0, comp0);
+		children[1] = buildSyntheticSection(1, 0, 1, 0, height, blocks, gen9, comp1);
+		children[2] = buildSyntheticSection(2, 0, 0, 1, height, blocks, gen9, comp1);
+		children[3] = buildSyntheticSection(3, 0, 1, 1, height, blocks, gen9, comp1);
+		children[4] = buildSyntheticSection(0, 1, 0, 0, height, blocks, gen0, comp0);
+		children[5] = buildSyntheticSection(0, 2, 0, 0, height, blocks, genPlaceholder, comp1);
+		int[][] expected = new int[6][];
+		int[][] metas = new int[6][];
+		int[] current = null;
+		for (int ci = 0; ci < 6; ci++)
+		{
+			GpuLodSectionParentUpdater.Result result = GpuLodSectionParentUpdater.apply(current, children[ci], compressionMode);
+			expected[ci] = result.words;
+			metas[ci] = result.meta;
+			current = result.words;
+		}
+		String cpuMismatch = compareParentWithFullDataSource(levelWrapper, children, expected[5]);
+		return new ParentTestData(children, expected, metas, height, cpuMismatch);
+	}
+
+	private static SynthBlocks selectSynthBlocks(int[] template)
+	{
+		int blockCount = GpuLodSection.blockPaletteCount(template);
+		if (blockCount <= 0 || GpuLodSection.biomePaletteCount(template) <= 0)
+		{
+			throw new IllegalStateException("template section has empty palette");
+		}
+		int airFlags = GpuLodSection.blockFlagsAt(template, 0);
+		if ((airFlags & RawChunkPayload.BLOCK_FLAG_AIR) == 0)
+		{
+			throw new IllegalStateException("template block palette index 0 is not air");
+		}
+		int a = -1;
+		int b = -1;
+		for (int i = 1; i < blockCount; i++)
+		{
+			int flags = GpuLodSection.blockFlagsAt(template, i);
+			if ((flags & RawChunkPayload.BLOCK_FLAG_AIR) != 0)
+			{
+				continue;
+			}
+			int opacity = (flags >>> RawChunkPayload.BLOCK_OPACITY_SHIFT) & RawChunkPayload.BLOCK_OPACITY_MASK;
+			if (opacity != 16 || (flags & RawChunkPayload.BLOCK_FLAG_FULL_BLOCK) == 0)
+			{
+				continue;
+			}
+			if (a < 0) { a = i; }
+			else if (b < 0) { b = i; break; }
+		}
+		if (a < 0)
+		{
+			throw new IllegalStateException("template palette has no opaque full block");
+		}
+		if (b < 0)
+		{
+			b = a;
+		}
+		return new SynthBlocks(
+				GpuLodSection.blockKey(template, 0), airFlags,
+				GpuLodSection.blockKey(template, a), GpuLodSection.blockFlagsAt(template, a),
+				GpuLodSection.blockKey(template, b), GpuLodSection.blockFlagsAt(template, b),
+				GpuLodSection.biomeKey(template, 0));
+	}
+
+	private static int[] buildSyntheticSection(int childIdx, int variant, int sectionX, int sectionZ,
+			int height, SynthBlocks blocks, int[] genSteps, int[] compressions)
+	{
+		String[] blockKeys;
+		int[] blockFlags;
+		int[] roleToIndex;
+		if (childIdx == 1)
+		{
+			blockKeys = new String[] { blocks.airKey, blocks.bKey, blocks.aKey };
+			blockFlags = new int[] { blocks.airFlags, blocks.bFlags, blocks.aFlags };
+			roleToIndex = new int[] { 0, 2, 1 };
+		}
+		else if (childIdx == 3)
+		{
+			blockKeys = new String[] { blocks.airKey, blocks.aKey };
+			blockFlags = new int[] { blocks.airFlags, blocks.aFlags };
+			roleToIndex = new int[] { 0, 1, -1 };
+		}
+		else
+		{
+			blockKeys = new String[] { blocks.airKey, blocks.aKey, blocks.bKey };
+			blockFlags = new int[] { blocks.airFlags, blocks.aFlags, blocks.bFlags };
+			roleToIndex = new int[] { 0, 1, 2 };
+		}
+		String[] biomeKeys = new String[] { blocks.biomeKey };
+		int[][] columns = new int[GpuLodSection.COLUMN_COUNT][];
+		for (int cz = 0; cz < 64; cz++)
+		{
+			for (int cx = 0; cx < 64; cx++)
+			{
+				int px = (childIdx & 1) * 32 + (cx >> 1);
+				int pz = (childIdx >> 1) * 32 + (cz >> 1);
+				int slot = (cx & 1) + ((cz & 1) << 1);
+				columns[cx + cz * 64] = syntheticColumnPoints(px, pz, slot, childIdx, variant, height, roleToIndex);
+			}
+		}
+		return buildGlsSectionWords(sectionX, sectionZ, 0, 0, height,
+				blockKeys, blockFlags, biomeKeys, columns, genSteps, compressions);
+	}
+
+	private static int[] syntheticColumnPoints(int px, int pz, int slot, int childIdx, int variant,
+			int height, int[] roleToIndex)
+	{
+		int[] roles = new int[3];
+		int[] hs = new int[3];
+		int[] bs = new int[3];
+		int[] bls = new int[3];
+		int[] sls = new int[3];
+		int n = 0;
+		boolean special = (childIdx == 0 && variant != 2);
+		if (childIdx == 0 && variant == 2)
+		{
+			roles[0] = 2; hs[0] = height; bs[0] = 0; bls[0] = 3; sls[0] = 15; n = 1;
+		}
+		else if (special && pz == 10 && (px == 10 || px == 31))
+		{
+			roles[0] = 1; hs[0] = 8; bs[0] = 8; bls[0] = 14; sls[0] = 15;
+			roles[1] = 2; hs[1] = 4; bs[1] = 4; bls[1] = 8; sls[1] = 10;
+			roles[2] = 1; hs[2] = 4; bs[2] = 0; bls[2] = 0; sls[2] = 0;
+			n = 3;
+		}
+		else if (special && px == 4 && pz == 4)
+		{
+			roles[0] = ((slot & 1) == 0) ? 1 : 2;
+			hs[0] = height; bs[0] = 0;
+			bls[0] = (slot == 0) ? 4 : (slot == 1) ? 8 : (slot == 2) ? 10 : 12;
+			sls[0] = 15; n = 1;
+		}
+		else if (special && px == 5 && pz == 4)
+		{
+			int[] rs = { 1, 0, 0, 2 };
+			int[] bl = { 6, 15, 2, 12 };
+			roles[0] = rs[slot]; hs[0] = height; bs[0] = 0; bls[0] = bl[slot]; sls[0] = 15; n = 1;
+		}
+		else if (special && px == 6 && pz == 4)
+		{
+			roles[0] = 0; hs[0] = height; bs[0] = 0; bls[0] = 1 + slot; sls[0] = 15; n = 1;
+		}
+		else if (special && px == 7 && pz == 4)
+		{
+			int[] sl = { 4, 8, 12, 14 };
+			roles[0] = 1; hs[0] = height; bs[0] = 0; bls[0] = 1 + slot; sls[0] = sl[slot]; n = 1;
+		}
+		else
+		{
+			roles[0] = 1; hs[0] = height; bs[0] = 0;
+			bls[0] = (variant == 1 && px == 12 && pz == 12) ? 9 : 0;
+			sls[0] = 15; n = 1;
+		}
+		int[] out = new int[n * 2];
+		for (int i = 0; i < n; i++)
+		{
+			int blockIdx = roleToIndex[roles[i]];
+			out[i * 2] = (blockIdx & 0xFFFF);
+			out[i * 2 + 1] = (hs[i] & 0xFFF)
+					| ((bs[i] & 0xFFF) << 12)
+					| ((sls[i] & 0xF) << 24)
+					| ((bls[i] & 0xF) << 28);
+		}
+		return out;
+	}
+
+	private static int[] buildGlsSectionWords(int sectionX, int sectionZ, int detail, int minY, int height,
+			String[] blockKeys, int[] blockFlags, String[] biomeKeys, int[][] columnPoints,
+			int[] genSteps, int[] compressions)
+	{
+		int pos = GpuLodSection.HEADER_WORDS;
+		int blockFlagsOffset = pos;
+		pos += blockKeys.length;
+		int blockStringsOffset = pos;
+		pos += glsStringWords(blockKeys);
+		int biomeStringsOffset = pos;
+		pos += glsStringWords(biomeKeys);
+		int columnTableOffset = pos;
+		pos += GpuLodSection.COLUMN_COUNT * GpuLodSection.COLUMN_WORDS;
+		int pointsOffset = pos;
+		int totalPoints = 0;
+		int minGen = Integer.MAX_VALUE;
+		int maxComp = 0;
+		for (int c = 0; c < GpuLodSection.COLUMN_COUNT; c++)
+		{
+			totalPoints += columnPoints[c].length / 2;
+			int b = genSteps[c] & 0xFF;
+			int sg = (b >= 128) ? b - 256 : b;
+			if (sg < minGen) { minGen = sg; }
+			if ((compressions[c] & 0xFF) > maxComp) { maxComp = compressions[c] & 0xFF; }
+		}
+		int totalWords = pointsOffset + totalPoints * 2;
+		int[] words = new int[totalWords];
+		words[GpuLodSection.H_MAGIC] = GpuLodSection.MAGIC;
+		words[GpuLodSection.H_VERSION] = GpuLodSection.VERSION;
+		words[GpuLodSection.H_FLAGS] = (totalPoints == 0) ? GpuLodSection.FLAG_EMPTY : 0;
+		words[GpuLodSection.H_DETAIL] = detail;
+		words[GpuLodSection.H_SECTION_X] = sectionX;
+		words[GpuLodSection.H_SECTION_Z] = sectionZ;
+		words[GpuLodSection.H_MIN_Y] = minY;
+		words[GpuLodSection.H_HEIGHT] = height;
+		words[GpuLodSection.H_COLUMN_COUNT] = GpuLodSection.COLUMN_COUNT;
+		words[GpuLodSection.H_POINT_COUNT] = totalPoints;
+		words[GpuLodSection.H_BLOCK_PALETTE_COUNT] = blockKeys.length;
+		words[GpuLodSection.H_BIOME_PALETTE_COUNT] = biomeKeys.length;
+		words[GpuLodSection.H_BLOCK_FLAGS_OFFSET] = blockFlagsOffset;
+		words[GpuLodSection.H_BLOCK_STRINGS_OFFSET] = blockStringsOffset;
+		words[GpuLodSection.H_BIOME_STRINGS_OFFSET] = biomeStringsOffset;
+		words[GpuLodSection.H_COLUMN_TABLE_OFFSET] = columnTableOffset;
+		words[GpuLodSection.H_POINTS_OFFSET] = pointsOffset;
+		words[GpuLodSection.H_TOTAL_WORDS] = totalWords;
+		words[GpuLodSection.H_GEN_STEP] = minGen & 0xFF;
+		words[GpuLodSection.H_COMPRESSION_MODE] = maxComp;
+		System.arraycopy(blockFlags, 0, words, blockFlagsOffset, blockFlags.length);
+		writeGlsStrings(words, blockStringsOffset, blockKeys);
+		writeGlsStrings(words, biomeStringsOffset, biomeKeys);
+		int pointCursor = 0;
+		for (int c = 0; c < GpuLodSection.COLUMN_COUNT; c++)
+		{
+			int count = columnPoints[c].length / 2;
+			int table = columnTableOffset + c * 2;
+			words[table] = pointsOffset + pointCursor * 2;
+			words[table + 1] = (count & 0xFFFF)
+					| ((genSteps[c] & 0xFF) << 16)
+					| ((compressions[c] & 0xFF) << 24);
+			System.arraycopy(columnPoints[c], 0, words, pointsOffset + pointCursor * 2, count * 2);
+			pointCursor += count;
+		}
+		return words;
+	}
+
+	private static int glsStringWords(String[] keys)
+	{
+		int words = 0;
+		for (String key : keys)
+		{
+			words += 1 + ((key.getBytes(StandardCharsets.UTF_8).length + 3) >>> 2);
+		}
+		return words;
+	}
+
+	private static void writeGlsStrings(int[] words, int base, String[] keys)
+	{
+		int pos = base;
+		for (String key : keys)
+		{
+			byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+			words[pos++] = bytes.length;
+			for (int i = 0; i < bytes.length; i += 4)
+			{
+				int word = 0;
+				for (int j = 0; j < 4 && i + j < bytes.length; j++)
+				{
+					word |= (bytes[i + j] & 0xFF) << (j * 8);
+				}
+				words[pos++] = word;
+			}
+		}
+	}
+
+	private static String compareParentWithFullDataSource(ILevelWrapper levelWrapper, int[][] stepChildren, int[] expectedParent)
+	{
+		try
+		{
+			byte parentDetail = (byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + GpuLodSection.detail(expectedParent));
+			long parentPos = DhSectionPos.encode(parentDetail, GpuLodSection.sectionX(expectedParent), GpuLodSection.sectionZ(expectedParent));
+			try (FullDataSourceV2 parent = FullDataSourceV2.createEmpty(parentPos))
+			{
+				for (int[] childSection : stepChildren)
+				{
+					try (FullDataSourceV2 child = sectionToFullDataSource(childSection, levelWrapper))
+					{
+						parent.updateFromDataSource(child);
+					}
+				}
+				return compareParentWithDataSource(parent, expectedParent);
+			}
+		}
+		catch (Throwable t)
+		{
+			return "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
+		}
+	}
+
+	private static FullDataSourceV2 sectionToFullDataSource(int[] section, ILevelWrapper levelWrapper) throws IOException
+	{
+		if (!GpuLodSection.isSection(section))
+		{
+			throw new IOException("not a GLS1 section");
+		}
+		int blockCount = GpuLodSection.blockPaletteCount(section);
+		int biomeCount = GpuLodSection.biomePaletteCount(section);
+		if (blockCount <= 0 || biomeCount <= 0)
+		{
+			throw new IOException("empty section palette");
+		}
+		IWrapperFactory factory = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
+		IBlockStateWrapper[] blocks = new IBlockStateWrapper[blockCount];
+		for (int i = 0; i < blockCount; i++)
+		{
+			blocks[i] = factory.deserializeBlockStateWrapper(GpuLodSection.blockKey(section, i), levelWrapper);
+		}
+		IBiomeWrapper[] biomes = new IBiomeWrapper[biomeCount];
+		for (int i = 0; i < biomeCount; i++)
+		{
+			biomes[i] = factory.deserializeBiomeWrapper(GpuLodSection.biomeKey(section, i), levelWrapper);
+		}
+		byte absDetail = (byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + GpuLodSection.detail(section));
+		long pos = DhSectionPos.encode(absDetail, GpuLodSection.sectionX(section), GpuLodSection.sectionZ(section));
+		FullDataPointIdMap mapping = new FullDataPointIdMap(pos);
+		int[] pairIds = new int[blockCount * biomeCount];
+		Arrays.fill(pairIds, -1);
+		pairIds[0] = mapping.addIfNotPresentAndGetId(biomes[0], blocks[0]);
+		int width = FullDataSourceV2.WIDTH * FullDataSourceV2.WIDTH;
+		LongArrayList[] data = new LongArrayList[width];
+		byte[] genSteps = new byte[width];
+		byte[] compression = new byte[width];
+		for (int c = 0; c < GpuLodSection.COLUMN_COUNT; c++)
+		{
+			int gx = c & 63;
+			int gz = c >>> 6;
+			int cpuIndex = gx * 64 + gz;
+			int count = GpuLodSection.columnCount(section, c);
+			int start = GpuLodSection.columnPointStart(section, c);
+			LongArrayList list = new LongArrayList(count);
+			for (int p = 0; p < count; p++)
+			{
+				int word0 = section[start + p * 2];
+				int word1 = section[start + p * 2 + 1];
+				int blockIdx = word0 & 0xFFFF;
+				int biomeIdx = (word0 >>> 16) & 0xFFFF;
+				int pairIndex = blockIdx * biomeCount + biomeIdx;
+				int id = pairIds[pairIndex];
+				if (id < 0)
+				{
+					id = mapping.addIfNotPresentAndGetId(biomes[biomeIdx], blocks[blockIdx]);
+					pairIds[pairIndex] = id;
+				}
+				long dp = (Integer.toUnsignedLong(word1) << 32) | (id & 0xFFFFFFFFL);
+				list.add(dp);
+			}
+			data[cpuIndex] = list;
+			int colWord1 = GpuLodSection.columnWord1(section, c);
+			genSteps[cpuIndex] = (byte) ((colWord1 >>> 16) & 0xFF);
+			compression[cpuIndex] = (byte) ((colWord1 >>> 24) & 0xFF);
+		}
+		return FullDataSourceV2.createWithData(pos, mapping, data, genSteps, compression);
+	}
+
+	private static String compareParentWithDataSource(FullDataSourceV2 ds, int[] expected)
+	{
+		for (int c = 0; c < GpuLodSection.COLUMN_COUNT; c++)
+		{
+			int gx = c & 63;
+			int gz = c >>> 6;
+			int cpuIndex = gx * 64 + gz;
+			LongArrayList column = ds.getColumnAtRelPos(gx, gz);
+			int count = GpuLodSection.columnCount(expected, c);
+			if (column.size() != count)
+			{
+				return "column (" + gx + "," + gz + ") count expected=" + count + " cpu=" + column.size();
+			}
+			int colWord1 = GpuLodSection.columnWord1(expected, c);
+			int expGen = (colWord1 >>> 16) & 0xFF;
+			int expComp = (colWord1 >>> 24) & 0xFF;
+			int cpuGen = Byte.toUnsignedInt(ds.columnGenerationSteps.getByte(cpuIndex));
+			int cpuComp = Byte.toUnsignedInt(ds.columnWorldCompressionMode.getByte(cpuIndex));
+			if (expGen != cpuGen || expComp != cpuComp)
+			{
+				return "column (" + gx + "," + gz + ") gen/comp expected=" + expGen + "/" + expComp + " cpu=" + cpuGen + "/" + cpuComp;
+			}
+			int start = GpuLodSection.columnPointStart(expected, c);
+			for (int p = 0; p < count; p++)
+			{
+				int word0 = expected[start + p * 2];
+				int word1 = expected[start + p * 2 + 1];
+				long dp = column.getLong(p);
+				int id = FullDataPointUtil.getId(dp);
+				String expBlock = GpuLodSection.blockKey(expected, word0 & 0xFFFF);
+				String cpuBlock = ds.mapping.getBlockStateWrapper(id).getSerialString();
+				if (!expBlock.equals(cpuBlock))
+				{
+					return "column (" + gx + "," + gz + ") point " + p + ") block expected=" + expBlock + " cpu=" + cpuBlock;
+				}
+				String expBiome = GpuLodSection.biomeKey(expected, (word0 >>> 16) & 0xFFFF);
+				String cpuBiome = ds.mapping.getBiomeWrapper(id).getSerialString();
+				if (!expBiome.equals(cpuBiome))
+				{
+					return "column (" + gx + "," + gz + ") point " + p + ") biome expected=" + expBiome + " cpu=" + cpuBiome;
+				}
+				int expHeight = word1 & 0xFFF;
+				int expMinY = (word1 >>> 12) & 0xFFF;
+				int expSky = (word1 >>> 24) & 0xF;
+				int expBlockLight = (word1 >>> 28) & 0xF;
+				if (FullDataPointUtil.getHeight(dp) != expHeight
+						|| FullDataPointUtil.getBottomY(dp) != expMinY
+						|| FullDataPointUtil.getSkyLight(dp) != expSky
+						|| FullDataPointUtil.getBlockLight(dp) != expBlockLight)
+				{
+					return "column (" + gx + "," + gz + ") point " + p + ") data mismatch expected="
+							+ expHeight + "/" + expMinY + "/" + expSky + "/" + expBlockLight + " cpu="
+							+ FullDataPointUtil.getHeight(dp) + "/" + FullDataPointUtil.getBottomY(dp)
+							+ "/" + FullDataPointUtil.getSkyLight(dp) + "/" + FullDataPointUtil.getBlockLight(dp);
+				}
+			}
+		}
+		return null;
+	}
+
+	private static ParentGpuBuffers createParentGpuBuffers(VkDevice vk, VkPhysicalDevice physicalDevice, ParentTestData data)
+	{
+		ParentGpuBuffers gpu = new ParentGpuBuffers();
+		int steps = data.stepChildren.length;
+		gpu.dummyParent = RawVkHostBuffer.create(vk, physicalDevice, 128L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		MemoryUtil.memSet(gpu.dummyParent.mappedPointer(), 0, gpu.dummyParent.size());
+		gpu.dummyParentHandle = resourceHeap.createStorageBuffer(vk, gpu.dummyParent.deviceAddress(), gpu.dummyParent.size());
+		gpu.children = new RawVkHostBuffer[steps];
+		gpu.childHandles = new int[steps];
+		gpu.outputs = new RawVkHostBuffer[steps];
+		gpu.outputHandles = new int[steps];
+		gpu.metas = new RawVkHostBuffer[steps];
+		gpu.metaHandles = new int[steps];
+		for (int i = 0; i < steps; i++)
+		{
+			int[] childWords = data.stepChildren[i];
+			gpu.children[i] = RawVkHostBuffer.create(vk, physicalDevice, (long) childWords.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(gpu.children[i].mappedPointer(), childWords);
+			gpu.childHandles[i] = resourceHeap.createStorageBuffer(vk, gpu.children[i].deviceAddress(), gpu.children[i].size());
+			int[] expected = data.stepExpected[i];
+			gpu.outputs[i] = RawVkHostBuffer.create(vk, physicalDevice, (long) expected.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			long outPtr = gpu.outputs[i].mappedPointer();
+			MemoryUtil.memSet(outPtr, 0, gpu.outputs[i].size());
+			int columnTableOffset = GpuLodSection.columnTableOffset(expected);
+			for (int w = 0; w < columnTableOffset; w++)
+			{
+				MemoryUtil.memPutInt(outPtr + (long) w * 4L, expected[w]);
+			}
+			gpu.outputHandles[i] = resourceHeap.createStorageBuffer(vk, gpu.outputs[i].deviceAddress(), gpu.outputs[i].size());
+			int[] meta = data.stepMeta[i];
+			gpu.metas[i] = RawVkHostBuffer.create(vk, physicalDevice, (long) meta.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(gpu.metas[i].mappedPointer(), meta);
+			gpu.metaHandles[i] = resourceHeap.createStorageBuffer(vk, gpu.metas[i].deviceAddress(), gpu.metas[i].size());
+		}
+		long stride = 2L + 2L * (data.height + 2L);
+		long scratchWords = GpuLodSection.COLUMN_COUNT * stride;
+		gpu.scratch = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		gpu.scratchHandle = resourceHeap.createStorageBuffer(vk, gpu.scratch.deviceAddress(), gpu.scratch.size());
+		return gpu;
+	}
+
+	private static void recordParentUpdates(VkCommandBuffer cmd, ParentGpuBuffers gpu, ParentTestData data)
+	{
+		int steps = data.stepChildren.length;
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			resourceHeap.bindResource(cmd, stack);
+			VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, parentPipeline);
+			for (int step = 0; step < steps; step++)
+			{
+				int parentHandle = (step == 0) ? gpu.dummyParentHandle : gpu.outputHandles[step - 1];
+				for (int pass = 0; pass < 3; pass++)
+				{
+					ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
+					RawVkPushData.putHandle(push, 0, parentHandle);
+					RawVkPushData.putHandle(push, 8, gpu.childHandles[step]);
+					RawVkPushData.putHandle(push, 16, gpu.outputHandles[step]);
+					RawVkPushData.putHandle(push, 24, gpu.scratchHandle);
+					RawVkPushData.putHandle(push, 32, gpu.metaHandles[step]);
+					push.putInt(40, pass);
+					push.putInt(44, 0);
+					push.position(48);
+					push.flip();
+					RawVkPushData.push(cmd, push, stack);
+					if (pass == 1)
+					{
+						VK12.vkCmdDispatch(cmd, 1, 1, 1);
+					}
+					else
+					{
+						VK12.vkCmdDispatch(cmd, 4, 4, 1);
+					}
+					computeBarrier(cmd);
+				}
+			}
+		}
+	}
+
+	private static String compareParentSteps(ParentTestData data, ParentGpuBuffers gpu)
+	{
+		for (int step = 0; step < data.stepExpected.length; step++)
+		{
+			int[] expected = data.stepExpected[step];
+			int[] actual = new int[expected.length];
+			readInts(gpu.outputs[step].mappedPointer(), actual);
+			String mismatch = compareSectionOutputs(expected, actual);
+			if (mismatch != null)
+			{
+				return "step " + step + " " + mismatch;
+			}
+		}
+		return null;
+	}
+
+	private static void checkParentTest(String label, ParentTestData data, ParentGpuBuffers gpu)
+	{
+		if (data.cpuMismatch == null)
+		{
+			LOGGER.info("[rawvk] chunk LOD parent CPU vs FullDataSourceV2 PASS " + label
+					+ " steps=" + data.stepChildren.length);
+		}
+		else
+		{
+			failed = true;
+			LOGGER.error("[rawvk] chunk LOD parent CPU vs FullDataSourceV2 FAIL " + label + ": " + data.cpuMismatch);
+		}
+		String mismatch = compareParentSteps(data, gpu);
+		if (mismatch != null)
+		{
+			failed = true;
+			LOGGER.error("[rawvk] chunk LOD parent parity FAIL " + label + ": " + mismatch);
+		}
+		else
+		{
+			int last = data.stepExpected.length - 1;
+			LOGGER.info("[rawvk] chunk LOD parent parity PASS " + label
+					+ " steps=" + data.stepExpected.length
+					+ " words=" + data.stepExpected[last].length
+					+ " points=" + GpuLodSection.pointCount(data.stepExpected[last]));
+		}
+	}
+	private static void destroyParentGpuBuffers(ParentGpuBuffers gpu)
+	{
+		if (gpu.dummyParent != null) { gpu.dummyParent.destroy(); gpu.dummyParent = null; }
+		if (gpu.scratch != null) { gpu.scratch.destroy(); gpu.scratch = null; }
+		if (gpu.children != null)
+		{
+			for (RawVkHostBuffer b : gpu.children) { if (b != null) { b.destroy(); } }
+			gpu.children = null;
+		}
+		if (gpu.outputs != null)
+		{
+			for (RawVkHostBuffer b : gpu.outputs) { if (b != null) { b.destroy(); } }
+			gpu.outputs = null;
+		}
+		if (gpu.metas != null)
+		{
+			for (RawVkHostBuffer b : gpu.metas) { if (b != null) { b.destroy(); } }
+			gpu.metas = null;
+		}
+	}
 	private static void cleanup()
 	{
 		VulkanDevice device = RawVkRuntime.device();
@@ -788,6 +1504,11 @@ public final class RawVkChunkLodProbe
 			{
 				VK12.vkDestroyPipeline(vk, sectionPipeline, null);
 				sectionPipeline = 0L;
+			}
+			if (parentPipeline != 0L)
+			{
+				VK12.vkDestroyPipeline(vk, parentPipeline, null);
+				parentPipeline = 0L;
 			}
 			if (resourceHeap != null)
 			{
@@ -811,6 +1532,8 @@ public final class RawVkChunkLodProbe
 			if (sectionScratchBuffer != null) { sectionScratchBuffer.destroy(); sectionScratchBuffer = null; }
 			if (sectionOutputBuffer != null) { sectionOutputBuffer.destroy(); sectionOutputBuffer = null; }
 			if (sectionMetaBuffer != null) { sectionMetaBuffer.destroy(); sectionMetaBuffer = null; }
+			if (realParentGpu != null) { destroyParentGpuBuffers(realParentGpu); realParentGpu = null; }
+			if (syntheticParentGpu != null) { destroyParentGpuBuffers(syntheticParentGpu); syntheticParentGpu = null; }
 		}
 	}
 
