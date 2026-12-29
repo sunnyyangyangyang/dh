@@ -55,24 +55,26 @@ public final class RawVkGpuMesher
 	// has settled. Pages come from lazily allocated slabs; empty slabs are released.
 	public static final int PAGE_RECORDS = 2048;
 	public static final int PAGE_SHIFT = 11;
-	// Observed per-section peaks on long flights: opaque 55262, noSSAO 46080 (before this bump),
-	// transparent 9778. Keep the shader constants in terrain_mesh.slang and dh_gpu_types.slangh
+	// Observed per-section peaks under EXTREME play/zoom: opaque 55896, noSSAO 58220, transparent 9778.
+	// noSSAO pages raised 28->40 (81920 records) after one cap hit (58220 > 57344, lost=876).
+	// Keep the shader constants in terrain_mesh.slang and dh_gpu_types.slangh
 	// in sync with these values (CPU and GPU index the same page table).
 	public static final int OPAQUE_PAGES = 32;
-	public static final int NOSSAO_PAGES = 28;
+	public static final int NOSSAO_PAGES = 40;
 	public static final int TRANSPARENT_PAGES = 8;
 	public static final int SLOT_PAGES = OPAQUE_PAGES + NOSSAO_PAGES + TRANSPARENT_PAGES;
 	public static final int OPAQUE_MAX_RECORDS = OPAQUE_PAGES * PAGE_RECORDS;
 	public static final int NOSSAO_MAX_RECORDS = NOSSAO_PAGES * PAGE_RECORDS;
 	public static final int TRANSPARENT_MAX_RECORDS = TRANSPARENT_PAGES * PAGE_RECORDS;
 	// EXTREME horizontal quality at a 512-chunk radius loads 3k+ sections:
-	// 8192 slots and 128 lazy slabs (up to ~2.8 GiB record arena) avoid overflow.
+	// 8192 slots and 160 lazy slabs (up to ~3.5 GiB record arena) leave headroom above the
+	// observed 128-slab saturation (45007/45056 pages on flyZoom).
 	// Keep MESH_PAGE_TABLE_BASE_WORD / MESH_LOST_WORD in dh_gpu_types.slangh and
 	// terrain_mesh.slang in sync with MAX_SLOTS * SLOT_COUNTER_WORDS.
 	public static final int MAX_SLOTS = 8192;
 	public static final int SLAB_RECORDS = 720896;
 	public static final int SLAB_PAGES = SLAB_RECORDS / PAGE_RECORDS;
-	public static final int MAX_SLABS = 128;
+	public static final int MAX_SLABS = 160;
 	public static final int MAX_PAGES = MAX_SLABS * SLAB_PAGES;
 	/** Per-slot layout: 3 pass counts, 3 spare, 3 pass minY, 3 pass maxY, 4 spare words. */
 	public static final int SLOT_COUNTER_WORDS = 16;
@@ -129,7 +131,8 @@ public final class RawVkGpuMesher
 	private static final AtomicLong INPUT_FULL_COUNT = new AtomicLong();
 
 	// ---- mapped job input arena (loaders write directly; render thread only dispatches offsets) ----
-	public static final int INPUT_ARENA_BYTES = 128 * 1024 * 1024;
+	// 256 MiB: 128 MiB hit 'input arena full' CPU-fallback bursts during EXTREME zoom/load.
+	public static final int INPUT_ARENA_BYTES = 256 * 1024 * 1024;
 	private static final Object INPUT_LOCK = new Object();
 	private static long inputArenaPointer = 0L;
 	private static int inputArenaCapacityWords = 0;
