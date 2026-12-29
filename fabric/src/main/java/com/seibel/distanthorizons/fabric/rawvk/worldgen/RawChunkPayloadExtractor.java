@@ -1,9 +1,12 @@
 package com.seibel.distanthorizons.fabric.rawvk.worldgen;
 
+import com.seibel.distanthorizons.common.wrappers.block.BiomeWrapper;
 import com.seibel.distanthorizons.common.wrappers.block.BlockStateWrapper;
 import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.chunk.IChunkWrapper;
+import com.seibel.distanthorizons.core.logging.DhLogger;
+import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.ILevelWrapper;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -16,6 +19,14 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 public final class RawChunkPayloadExtractor
 {
 	private RawChunkPayloadExtractor() { }
+	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
+	private static int debugBiomeCount = 0;
+
+	/** Direct ChunkAccess biome lookup (block coords); ChunkWrapper.getBiome shifts coords on MC 26.4.1. */
+	private static String biomeKey(ILevelWrapper levelWrapper, ChunkAccess chunk, int relX, int y, int relZ)
+	{
+		return BiomeWrapper.getBiomeWrapper(chunk.getBiome(relX, y, relZ), levelWrapper).getSerialString();
+	}
 
 	public static int[] extract(ILevelWrapper levelWrapper, IChunkWrapper chunkWrapper)
 	{
@@ -68,7 +79,7 @@ public final class RawChunkPayloadExtractor
 					{
 						// Sample the actual biome container cell (s, yc); the 4x Y factor makes
 						// QuartPos.fromBlock inside ChunkWrapper.getBiome land on block Y = minY + 16*s + yc.
-						String key = cw.getBiome(xc << 2, (minY + s * 16 + yc) << 2, zc << 2).getSerialString();
+						String key = biomeKey(levelWrapper, chunk, xc << 2, minY + s * 16 + (yc << 2), zc << 2);
 						biomes[(xc) | (zc << 2) | (yc << 4)] = biomeIndex(key, biomeKeys, biomeIndexByKey);
 					}
 				}
@@ -138,7 +149,7 @@ public final class RawChunkPayloadExtractor
 				if (rel < 0) { rel = 0; }
 				if (rel > 0xFFFF) { rel = 0xFFFF; }
 				topHeightRel[column] = rel;
-				String key = cw.getBiome(x, maxY, z).getSerialString();
+				String key = biomeKey(levelWrapper, chunk, x, maxY - 1, z);
 				topBiome[column] = biomeIndex(key, biomeKeys, biomeIndexByKey);
 			}
 		}

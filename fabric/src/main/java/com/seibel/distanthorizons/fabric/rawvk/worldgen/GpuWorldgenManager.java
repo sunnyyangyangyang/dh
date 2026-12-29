@@ -65,7 +65,7 @@ public final class GpuWorldgenManager
 	private static final Object WAKE_LOCK = new Object();
 	private static final AtomicLong PENDING_PAYLOAD_BYTES = new AtomicLong();
 	private static final int WORKER_COUNT = Math.max(1, Integer.getInteger("rawvk.gpuWorldgenWorkers", 4));
-	private static final long LEAF_DEBOUNCE_NANOS = 80_000_000L;
+	private static final long LEAF_DEBOUNCE_NANOS = 300_000_000L;
 	private static final long RETRY_DELAY_NANOS = 5_000_000L;
 	private static final Thread[] WORKERS;
 
@@ -126,6 +126,7 @@ public final class GpuWorldgenManager
 		final GpuLodSectionStore store;
 		final ConcurrentHashMap<Long, SectionPending> pending = new ConcurrentHashMap<>();
 		final ConcurrentHashMap<Long, Boolean> busy = new ConcurrentHashMap<>();
+		final ConcurrentHashMap<Long, ConcurrentLinkedQueue<Long>> pendingParentChildren = new ConcurrentHashMap<>();
 		final AtomicLong droppedFull = new AtomicLong();
 		final AtomicLong extractFailed = new AtomicLong();
 		final AtomicLong leafBuilt = new AtomicLong();
@@ -332,6 +333,7 @@ public final class GpuWorldgenManager
 		}
 		try
 		{
+			GpuLodSkyLight.bake(result, st.level.getLevelWrapper().hasSkyLight() ? 15 : 0);
 			st.store.save(result, dataCompressionMode());
 			st.leafBuilt.incrementAndGet();
 			saveChunkHashes(st, pos, changedMask, hashes);
@@ -364,7 +366,9 @@ public final class GpuWorldgenManager
 		}
 		if (st.busy.putIfAbsent(Long.valueOf(parentPos), Boolean.TRUE) != null)
 		{
-			retry(() -> propagateParent(st, childPos, childWords));
+			// Coalesce updates while the parent is busy instead of spinning on retries.
+			ConcurrentLinkedQueue<Long> queue = st.pendingParentChildren.computeIfAbsent(Long.valueOf(parentPos), k -> new ConcurrentLinkedQueue<>());
+			if (!queue.contains(Long.valueOf(childPos))) { queue.add(Long.valueOf(childPos)); }
 			return;
 		}
 		try
@@ -381,7 +385,27 @@ public final class GpuWorldgenManager
 			st.busy.remove(Long.valueOf(parentPos));
 			st.failed.incrementAndGet();
 			LOGGER.warn("[rawvk] GPU worldgen parent plan failed " + DhSectionPos.toString(parentPos) + ": " + t, t);
+			drainPendingParent(st, parentPos);
 		}
+	}
+
+	private static void drainPendingParent(LevelState st, long parentPos)
+	{
+		ConcurrentLinkedQueue<Long> queue = st.pendingParentChildren.get(Long.valueOf(parentPos));
+		if (queue == null) { return; }
+		Long childPos = queue.poll();
+		if (childPos == null)
+		{
+			st.pendingParentChildren.remove(Long.valueOf(parentPos), queue);
+			return;
+		}
+		int[] childWords = st.store.get(childPos.longValue());
+		if (childWords == null)
+		{
+			schedule(() -> drainPendingParent(st, parentPos));
+			return;
+		}
+		propagateParent(st, childPos.longValue(), childWords);
 	}
 
 	private static void finishParent(LevelState st, long parentPos, int[] oldParent, int offX, int offZ, int[] newParent)
@@ -390,6 +414,7 @@ public final class GpuWorldgenManager
 		{
 			st.busy.remove(Long.valueOf(parentPos));
 			st.failed.incrementAndGet();
+			drainPendingParent(st, parentPos);
 			return;
 		}
 		try
@@ -421,6 +446,7 @@ public final class GpuWorldgenManager
 			LOGGER.warn("[rawvk] GPU worldgen parent save failed " + DhSectionPos.toString(parentPos) + ": " + t, t);
 		}
 		st.busy.remove(Long.valueOf(parentPos));
+		drainPendingParent(st, parentPos);
 	}
 
 	private static void scheduleChildPhase(LevelState st, long parentPos, int[] parentWords)

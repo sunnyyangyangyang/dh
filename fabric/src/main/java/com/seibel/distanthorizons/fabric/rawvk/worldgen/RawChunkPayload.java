@@ -188,14 +188,10 @@ public final class RawChunkPayload
 		{
 			return topBiome(words, column);
 		}
-		// MC 26.4.1 ChunkWrapper.getBiome passes quart coordinates to ChunkAccess.getBiome,
-		// which expects block coordinates. Reproduce that lookup exactly (section from y>>6,
-		// cell Y from (y>>2)&3) so CPU reference and GPU match LodDataBuilder.
-		int qy = y >> 2;
-		if (qy < minY) { qy = minY; }
-		if (qy > maxY - 1) { qy = maxY - 1; }
-		int section = (qy >> 4) - (minY >> 4);
-		int cellY = qy & 3;
+		// Biome cells are 4x4x4 blocks: section index and cell Y come from the block-relative Y.
+		int relY = y - minY;
+		int section = relY >> 4;
+		int cellY = (relY >> 2) & 3;
 		int offset = sectionOffset(words, section, SECTION_BIOME_OFFSET);
 		if (offset == ABSENT)
 		{

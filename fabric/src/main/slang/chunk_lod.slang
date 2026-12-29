@@ -98,19 +98,15 @@ uint pBlockIndex(int x, int y, int z)
     return pReadPacked(offset, inWord(P_H_BLOCK_BITS), index);
 }
 
-// Reproduces ChunkWrapper.getBiome on MC 26.4.1: quart coords are passed to
-// ChunkAccess.getBiome (block-coord semantics), so the sampled section is
-// (y>>2)>>4 and the local cell Y is (y>>2)&3.
+// Biome cells are 4x4x4 blocks; section index and cell Y come from block-relative Y.
 uint pBiomeIndex(int x, int y, int z, uint column)
 {
     int minY = pMinY();
     int maxY = pMaxY();
     if (y >= maxY || y < minY) return pTopBiome(column);
-    int qy = y >> 2;
-    qy = max(qy, minY);
-    qy = min(qy, maxY - 1);
-    uint section = uint((qy >> 4) - (minY >> 4));
-    uint cellY = uint(qy & 3);
+    int relY = y - minY;
+    uint section = uint(relY >> 4);
+    uint cellY = uint(relY >> 2) & 3u;
     uint offset = pSectionOffset(section, 1u);
     if (offset == ABSENT) return 0u;
     uint cellIndex = (uint(x & 15) >> 2) | ((uint(z & 15) >> 2) << 2) | (cellY << 4);

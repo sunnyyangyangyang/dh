@@ -57,6 +57,7 @@ import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 public final class RawVkGpuRenderLoader
 {
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
+	private static int debugWaterCount = 0;
 	private static final boolean ENABLED = Boolean.getBoolean("rawvk.gpuLoad");
 	private static final IWrapperFactory WRAPPER_FACTORY = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
 	private static final String RENDER_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/render_transform.spv";
@@ -230,6 +231,28 @@ public final class RawVkGpuRenderLoader
 			for (int i = 0; i < blockCount; i++) { blockKeys[i] = GpuLodSection.blockKey(padded, i); }
 			for (int i = 0; i < biomeCount; i++) { biomeKeys[i] = GpuLodSection.biomeKey(padded, i); }
 			GpuTerrainAttributeTables table = new GpuTerrainAttributeTables(clientLevelWrapper, renderDefinition, blockKeys, biomeKeys);
+			if (Boolean.getBoolean("rawvk.debugWater") && debugWaterCount < 12)
+			{
+				for (int i = 0; i < blockKeys.length && debugWaterCount < 12; i++)
+				{
+					if (blockKeys[i] != null && (blockKeys[i].startsWith("minecraft:water_STATE") || blockKeys[i].startsWith("minecraft:grass_block")))
+					{
+						debugWaterCount++;
+						GpuTerrainAttributeTables.BlockAttributes a = table.block(i);
+						StringBuilder sb = new StringBuilder("[rawvk] debugWater sec=" + DhSectionPos.toString(pos) + " detail=" + detail + " idx=" + i + " key=" + blockKeys[i] + " flags=" + Integer.toHexString(a.flags) + " base=0x" + Integer.toHexString(a.baseColor) + " needsTint=" + a.needsPostTint + " tints=");
+						if (a.tintColors != null) { for (int b = 0; b < a.tintColors.length; b++) { sb.append(biomeKeys[b]).append(":0x").append(Integer.toHexString(a.tintColors[b])).append(' '); } }
+						LOGGER.info(sb.toString());
+					}
+				}
+				if (table.water != null && debugWaterCount < 12)
+				{
+					debugWaterCount++;
+					GpuTerrainAttributeTables.BlockAttributes a = table.water;
+					StringBuilder sb = new StringBuilder("[rawvk] debugWater special key=" + a.key + " flags=" + Integer.toHexString(a.flags) + " base=0x" + Integer.toHexString(a.baseColor) + " needsTint=" + a.needsPostTint + " tints=");
+					if (a.tintColors != null) { for (int b = 0; b < a.tintColors.length; b++) { sb.append(biomeKeys[b]).append(":0x").append(Integer.toHexString(a.tintColors[b])).append(' '); } }
+					LOGGER.info(sb.toString());
+				}
+			}
 			for (int i = 0; i < table.blockCount(); i++)
 			{
 				if (table.block(i).apiColorOverride)
