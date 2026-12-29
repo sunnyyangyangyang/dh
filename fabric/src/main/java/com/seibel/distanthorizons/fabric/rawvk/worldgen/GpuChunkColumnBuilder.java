@@ -54,7 +54,7 @@ public final class GpuChunkColumnBuilder
 						forceSingleBlock = !RawChunkPayload.isAir(payload, currentBlock)
 								&& !RawChunkPayload.isSolid(payload, currentBlock)
 								&& !RawChunkPayload.isLiquid(payload, currentBlock)
-								&& RawChunkPayload.opacity(payload, currentBlock) != 15;
+								&& RawChunkPayload.opacity(payload, currentBlock) != 16;
 						count = writePoint(out, base, capacity, count, currentBlock, currentBiome,
 								lastY - y, y + 1 - minY, blockLight, skyLight);
 						currentBiome = newBiome;

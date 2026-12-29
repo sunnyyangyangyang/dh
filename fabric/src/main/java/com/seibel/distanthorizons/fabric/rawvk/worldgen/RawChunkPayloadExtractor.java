@@ -66,7 +66,9 @@ public final class RawChunkPayloadExtractor
 				{
 					for (int xc = 0; xc < 4; xc++)
 					{
-						String key = cw.getBiome(xc << 2, baseY + (yc << 2), zc << 2).getSerialString();
+						// Sample the actual biome container cell (s, yc); the 4x Y factor makes
+						// QuartPos.fromBlock inside ChunkWrapper.getBiome land on block Y = minY + 16*s + yc.
+						String key = cw.getBiome(xc << 2, (minY + s * 16 + yc) << 2, zc << 2).getSerialString();
 						biomes[(xc) | (zc << 2) | (yc << 4)] = biomeIndex(key, biomeKeys, biomeIndexByKey);
 					}
 				}

@@ -98,17 +98,22 @@ uint pBlockIndex(int x, int y, int z)
     return pReadPacked(offset, inWord(P_H_BLOCK_BITS), index);
 }
 
+// Reproduces ChunkWrapper.getBiome on MC 26.4.1: quart coords are passed to
+// ChunkAccess.getBiome (block-coord semantics), so the sampled section is
+// (y>>2)>>4 and the local cell Y is (y>>2)&3.
 uint pBiomeIndex(int x, int y, int z, uint column)
 {
     int minY = pMinY();
     int maxY = pMaxY();
     if (y >= maxY || y < minY) return pTopBiome(column);
-    uint rel = uint(y - minY);
-    uint section = rel >> 4;
-    uint localY = rel & 15u;
+    int qy = y >> 2;
+    qy = max(qy, minY);
+    qy = min(qy, maxY - 1);
+    uint section = uint((qy >> 4) - (minY >> 4));
+    uint cellY = uint(qy & 3);
     uint offset = pSectionOffset(section, 1u);
     if (offset == ABSENT) return 0u;
-    uint cellIndex = (uint(x & 15) >> 2) | ((uint(z & 15) >> 2) << 2) | ((localY >> 2) << 4);
+    uint cellIndex = (uint(x & 15) >> 2) | ((uint(z & 15) >> 2) << 2) | (cellY << 4);
     return pReadPacked(offset, inWord(P_H_BIOME_BITS), cellIndex);
 }
 
@@ -135,7 +140,7 @@ uint pBlockFlags(uint blockIndex)
 bool pIsAir(uint blockIndex) { return (pBlockFlags(blockIndex) & BLOCK_FLAG_AIR) != 0u; }
 bool pIsSolid(uint blockIndex) { return (pBlockFlags(blockIndex) & BLOCK_FLAG_SOLID) != 0u; }
 bool pIsLiquid(uint blockIndex) { return (pBlockFlags(blockIndex) & BLOCK_FLAG_LIQUID) != 0u; }
-uint pOpacity(uint blockIndex) { return (pBlockFlags(blockIndex) >> 8) & 15u; }
+uint pOpacity(uint blockIndex) { return (pBlockFlags(blockIndex) >> 8) & 0x1Fu; }
 
 uint writePoint(uint base, uint capacity, uint count, uint blockIndex, uint biomeIndex,
         uint height, uint minYRel, uint blockLight, uint skyLight)
@@ -189,7 +194,7 @@ void main(uint3 tid : SV_DispatchThreadID)
         if (newBiome != currentBiome || newBlock != currentBlock || forceSingleBlock)
         {
             forceSingleBlock = !pIsAir(currentBlock) && !pIsSolid(currentBlock)
-                    && !pIsLiquid(currentBlock) && pOpacity(currentBlock) != 15u;
+                    && !pIsLiquid(currentBlock) && pOpacity(currentBlock) != 16u;
             count = writePoint(base, capacity, count, currentBlock, currentBiome,
                     uint(lastY - y), uint(y + 1 - minY), blockLight, skyLight);
             currentBiome = newBiome;

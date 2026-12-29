@@ -53,7 +53,7 @@ public final class RawChunkPayload
 	public static final int BLOCK_FLAG_SOLID = 2;
 	public static final int BLOCK_FLAG_LIQUID = 4;
 	public static final int BLOCK_OPACITY_SHIFT = 8;
-	public static final int BLOCK_OPACITY_MASK = 0xF;
+	public static final int BLOCK_OPACITY_MASK = 0x1F; // opacity is 0..16 (LodUtil.BLOCK_FULLY_OPAQUE = 16)
 
 	public static boolean isPayload(int[] words)
 	{
@@ -183,15 +183,20 @@ public final class RawChunkPayload
 		{
 			return topBiome(words, column);
 		}
-		int rel = y - minY;
-		int section = rel >>> 4;
-		int localY = rel & 15;
+		// MC 26.4.1 ChunkWrapper.getBiome passes quart coordinates to ChunkAccess.getBiome,
+		// which expects block coordinates. Reproduce that lookup exactly (section from y>>6,
+		// cell Y from (y>>2)&3) so CPU reference and GPU match LodDataBuilder.
+		int qy = y >> 2;
+		if (qy < minY) { qy = minY; }
+		if (qy > maxY - 1) { qy = maxY - 1; }
+		int section = (qy >> 4) - (minY >> 4);
+		int cellY = qy & 3;
 		int offset = sectionOffset(words, section, SECTION_BIOME_OFFSET);
 		if (offset == ABSENT)
 		{
 			return 0;
 		}
-		int cellIndex = ((x & 15) >> 2) | (((z & 15) >> 2) << 2) | ((localY >> 2) << 4);
+		int cellIndex = ((x & 15) >> 2) | (((z & 15) >> 2) << 2) | (cellY << 4);
 		return readPacked(words, offset, biomeBits(words), cellIndex);
 	}
 
