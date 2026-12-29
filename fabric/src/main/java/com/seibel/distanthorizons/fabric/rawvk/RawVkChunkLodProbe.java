@@ -5,12 +5,15 @@ import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
 import com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode;
+import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
 import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
 import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.fullData.FullDataPointIdMap;
+import com.seibel.distanthorizons.core.dataObjects.render.textures.BlockRenderRegistry;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.dataObjects.transformers.LodDataBuilder;
 import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
+import com.seibel.distanthorizons.coreapi.DependencyInjection.OverrideInjector;
 import com.seibel.distanthorizons.core.generation.DhLightingEngine;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
@@ -21,9 +24,11 @@ import com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory;
 import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.chunk.IChunkWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IBiomeWrapper;
+import com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.ILevelWrapper;
 import com.seibel.distanthorizons.fabric.mixins.client.MixinVulkanCommandEncoderAccessor;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumnBuilder;
+import com.seibel.distanthorizons.fabric.rawvk.GpuTerrainAttributeTables;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumns;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
@@ -127,6 +132,8 @@ public final class RawVkChunkLodProbe
 	private static String sectionDbSummary = null;
 	private static String paddedMismatch = null;
 	private static String paddedSummary = null;
+	private static String attributeMismatch = null;
+	private static String attributeSummary = null;
 
 	private RawVkChunkLodProbe() { }
 
@@ -283,6 +290,7 @@ public final class RawVkChunkLodProbe
 				syntheticParentTest.stepExpected[syntheticParentTest.stepExpected.length - 1]
 		});
 		runPaddedSectionTest(sectionResult.words);
+		runAttributeTableTest((IClientLevelWrapper) levelWrapper, sectionResult.words);
 		LOGGER.info("[rawvk] chunk LOD child prepared tests=" + childTests.length
 				+ " propagation=" + (propagationMismatch == null ? "PASS" : "FAIL " + propagationMismatch));
 		LOGGER.info("[rawvk] chunk LOD parent prepared realSteps=" + realParentTest.stepChildren.length
@@ -608,6 +616,15 @@ public final class RawVkChunkLodProbe
 			else if (paddedSummary != null)
 			{
 				LOGGER.info("[rawvk] chunk LOD padded section PASS " + paddedSummary);
+			}
+			if (attributeMismatch != null)
+			{
+				failed = true;
+				LOGGER.error("[rawvk] chunk LOD attribute table FAIL: " + attributeMismatch);
+			}
+			else if (attributeSummary != null)
+			{
+				LOGGER.info("[rawvk] chunk LOD attribute table PASS " + attributeSummary);
 			}
 			if (lodMismatch != null)
 			{
@@ -2257,6 +2274,104 @@ public final class RawVkChunkLodProbe
 		{
 			paddedMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
 		}
+	}
+	private static void runAttributeTableTest(IClientLevelWrapper level, int[] section)
+	{
+		try
+		{
+			AbstractDhApiRenderDefinition renderDefinition = OverrideInjector.INSTANCE.get(AbstractDhApiRenderDefinition.class);
+			if (renderDefinition == null)
+			{
+				attributeMismatch = "no render definition";
+				return;
+			}
+			int blockCount = GpuLodSection.blockPaletteCount(section);
+			int biomeCount = GpuLodSection.biomePaletteCount(section);
+			String[] blockKeys = new String[blockCount];
+			String[] biomeKeys = new String[biomeCount];
+			for (int i = 0; i < blockCount; i++) blockKeys[i] = GpuLodSection.blockKey(section, i);
+			for (int i = 0; i < biomeCount; i++) biomeKeys[i] = GpuLodSection.biomeKey(section, i);
+			GpuTerrainAttributeTables table = new GpuTerrainAttributeTables(level, renderDefinition, blockKeys, biomeKeys);
+			if (table.blockCount() != blockCount || table.biomeCount() != biomeCount)
+			{
+				attributeMismatch = "table size mismatch";
+				return;
+			}
+			IWrapperFactory factory = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
+			HashSet<IBlockStateWrapper> snow = getProbeSnowSet(level, factory);
+			var ignored = factory.getRendererIgnoredBlocks(level);
+			var caveIgnored = factory.getRendererIgnoredCaveBlocks(level);
+			var waterSurface = factory.getWaterSurfaceReplacementBlocks(level);
+			var waterSubsurface = factory.getWaterSubsurfaceReplacementBlocks(level);
+			int modelCount = 0;
+			HashSet<Integer> setIds = new HashSet<>();
+			for (int i = 0; i < blockCount; i++)
+			{
+				IBlockStateWrapper block = factory.deserializeBlockStateWrapper(blockKeys[i], level);
+				GpuTerrainAttributeTables.BlockAttributes entry = table.block(i);
+				int flags = 0;
+				if (block.isAir()) flags |= GpuTerrainAttributeTables.F_AIR;
+				if (block.isSolid()) flags |= GpuTerrainAttributeTables.F_SOLID;
+				if (block.isLiquid()) flags |= GpuTerrainAttributeTables.F_LIQUID;
+				if (block.getOpacity() >= 16) flags |= GpuTerrainAttributeTables.F_OPAQUE;
+				if (block.isWaterlogged()) flags |= GpuTerrainAttributeTables.F_WATERLOGGED;
+				if (block.isIceBlock()) flags |= GpuTerrainAttributeTables.F_ICE;
+				if (ignored != null && ignored.contains(block)) flags |= GpuTerrainAttributeTables.F_IGNORED;
+				if (caveIgnored != null && caveIgnored.contains(block)) flags |= GpuTerrainAttributeTables.F_CAVE_IGNORED;
+				if (snow.contains(block)) flags |= GpuTerrainAttributeTables.F_SNOW;
+				if (waterSurface != null && waterSurface.contains(block)) flags |= GpuTerrainAttributeTables.F_WATER_SURFACE;
+				if (waterSubsurface != null && waterSubsurface.contains(block)) flags |= GpuTerrainAttributeTables.F_WATER_SUBSURFACE;
+				boolean air = block.isAir();
+				short setId = air ? BlockRenderRegistry.FLAT_SET_ID : BlockRenderRegistry.INSTANCE.getOrRegisterBlockStateSetId(block, level);
+				int blockId = air ? 0 : renderDefinition.getBlockId(block);
+				boolean expUsesModel = !air && BlockRenderRegistry.usesModel(block);
+				boolean expApiOverride = !air && block.allowApiColorOverride();
+				boolean expNeedsPostTint = !air && level.getBlockNeedsPostTinting(block);
+				if (!entry.key.equals(blockKeys[i]) || entry.flags != flags || entry.opacity != block.getOpacity()
+						|| entry.materialId != block.getMaterialId() || entry.fluidAmount != block.getFluidAmount()
+						|| entry.usesModel != expUsesModel
+						|| entry.apiColorOverride != expApiOverride
+						|| entry.needsPostTint != expNeedsPostTint
+						|| entry.setId != setId || entry.blockId != blockId)
+				{
+					attributeMismatch = "block " + i + " (" + blockKeys[i] + ") mismatch flags " + entry.flags + "/" + flags;
+					return;
+				}
+				if (entry.usesModel) modelCount++;
+				setIds.add((int) entry.setId);
+			}
+			for (int i = 0; i < biomeCount; i++)
+			{
+				if (!table.biomeKey(i).equals(biomeKeys[i]))
+				{
+					attributeMismatch = "biome " + i + " key mismatch";
+					return;
+				}
+			}
+			attributeSummary = "blocks=" + blockCount + " biomes=" + biomeCount
+					+ " modelBlocks=" + modelCount + " setIds=" + setIds.size();
+		}
+		catch (Throwable t)
+		{
+			attributeMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
+			LOGGER.error("[rawvk] attribute table exception", t);
+		}
+	}
+
+	private static HashSet<IBlockStateWrapper> getProbeSnowSet(IClientLevelWrapper level, IWrapperFactory factory)
+	{
+		HashSet<IBlockStateWrapper> built = new HashSet<>();
+		String[] names = { "minecraft:snow", "minecraft:snow_layer" };
+		for (String name : names)
+		{
+			for (int layers = 1; layers <= 3; layers++)
+			{
+				IBlockStateWrapper wrapper = factory.deserializeBlockStateWrapperOrGetDefault(
+						name + "_STATE_{layers:" + layers + "}", level);
+				if (wrapper.getSerialString().contains("layers")) built.add(wrapper);
+			}
+		}
+		return built;
 	}
 	private static void checkParentTest(String label, ParentTestData data, ParentGpuBuffers gpu)
 	{
