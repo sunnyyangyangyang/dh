@@ -28,6 +28,26 @@ public final class GpuWorldgenManager
 {
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
 	private static final long MAX_PENDING_PAYLOAD_BYTES = 256L * 1024 * 1024;
+	/** Test-only filter: -Drawvk.gpuWorldgenOnly=<sectionX>,<sectionZ> handles only that detail-0 section. */
+	private static final int ONLY_X;
+	private static final int ONLY_Z;
+	static
+	{
+		int ox = Integer.MIN_VALUE;
+		int oz = 0;
+		String spec = System.getProperty("rawvk.gpuWorldgenOnly", "");
+		if (!spec.isEmpty())
+		{
+			String[] parts = spec.split(",");
+			if (parts.length == 2)
+			{
+				ox = Integer.parseInt(parts[0].trim());
+				oz = Integer.parseInt(parts[1].trim());
+			}
+		}
+		ONLY_X = ox;
+		ONLY_Z = oz;
+	}
 	private static final int MAX_QUEUED_GPU_JOBS = 32;
 	private static final int MAX_REL_DETAIL = 8;
 	private static final int MAX_DOWNSAMPLE_REL_DETAIL = 6;
@@ -121,6 +141,15 @@ public final class GpuWorldgenManager
 		if (RawVkRuntime.device() == null)
 		{
 			return false;
+		}
+		if (ONLY_X != Integer.MIN_VALUE)
+		{
+			int sx = chunkWrapper.getChunkPos().getX() >> 2;
+			int sz = chunkWrapper.getChunkPos().getZ() >> 2;
+			if (sx != ONLY_X || sz != ONLY_Z)
+			{
+				return false;
+			}
 		}
 		try
 		{
@@ -224,7 +253,7 @@ public final class GpuWorldgenManager
 			RawVkGpuWorldgen.submit(RawVkGpuWorldgen.leafJob(plan.payloadConcat, plan.payloadBases,
 					plan.chunkXs, plan.chunkZs, existing, plan.meta, plan.seedWords, plan.height, plan.minY,
 					plan.scratchWordsPerChunk,
-					result -> schedule(() -> finishLeaf(st, pos, p, snapChangedMask, snapHashes, result))));
+					result -> schedule(() -> finishLeaf(st, pos, p, snapChangedMask, snapHashes, payloads, result))));
 		}
 		catch (Throwable t)
 		{
@@ -234,12 +263,26 @@ public final class GpuWorldgenManager
 		}
 	}
 
-	private static void finishLeaf(LevelState st, long pos, SectionPending p, int changedMask, int[] hashes, int[] result)
+	private static void finishLeaf(LevelState st, long pos, SectionPending p, int changedMask, int[] hashes, int[][] snapshotPayloads, int[] result)
 	{
 		st.busy.remove(Long.valueOf(pos));
 		if (result == null)
 		{
 			st.failed.incrementAndGet();
+			// Put the consumed snapshot back so a failed GPU job does not lose chunk updates.
+			// If newer payloads arrived for the same slot while we were busy, keep the newer ones.
+			synchronized (p)
+			{
+				for (int i = 0; i < 16; i++)
+				{
+					if (snapshotPayloads[i] != null && p.payloads[i] == null)
+					{
+						p.payloads[i] = snapshotPayloads[i];
+						p.hashes[i] = hashes[i];
+						PENDING_PAYLOAD_BYTES.addAndGet((long) snapshotPayloads[i].length * 4L);
+					}
+				}
+			}
 			if (p.hasPayloads()) { scheduleLeafIfIdle(st, pos, p); }
 			return;
 		}

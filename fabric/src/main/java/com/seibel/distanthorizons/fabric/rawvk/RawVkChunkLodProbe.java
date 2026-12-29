@@ -644,7 +644,7 @@ public final class RawVkChunkLodProbe
 					}
 					else
 					{
-						VK12.vkCmdDispatch(cmd, GpuLodRenderColumns.WIDTH, GpuLodRenderColumns.WIDTH, 1);
+						VK12.vkCmdDispatch(cmd, 5, 5, 1);
 					}
 				}
 				computeBarrier(cmd);
@@ -1727,7 +1727,7 @@ public final class RawVkChunkLodProbe
 			gpu.metaHandles[i] = resourceHeap.createStorageBuffer(vk, gpu.metas[i].deviceAddress(), gpu.metas[i].size());
 		}
 		long stride = 2L + 2L * (data.height + 2L);
-		long scratchWords = GpuLodSection.COLUMN_COUNT * stride;
+		long scratchWords = GpuLodSection.COLUMN_COUNT * stride + 1L;
 		gpu.scratch = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		gpu.scratchHandle = resourceHeap.createStorageBuffer(vk, gpu.scratch.deviceAddress(), gpu.scratch.size());
 		return gpu;
@@ -1743,7 +1743,7 @@ public final class RawVkChunkLodProbe
 			for (int step = 0; step < steps; step++)
 			{
 				int parentHandle = (step == 0) ? gpu.dummyParentHandle : gpu.outputHandles[step - 1];
-				for (int pass = 0; pass < 3; pass++)
+				for (int pass = 0; pass < 5; pass++)
 				{
 					ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
 					RawVkPushData.putHandle(push, 0, parentHandle);
@@ -1756,7 +1756,7 @@ public final class RawVkChunkLodProbe
 					push.position(48);
 					push.flip();
 					RawVkPushData.push(cmd, push, stack);
-					if (pass == 1)
+					if (pass == 2 || pass == 3)
 					{
 						VK12.vkCmdDispatch(cmd, 1, 1, 1);
 					}
@@ -1913,7 +1913,7 @@ public final class RawVkChunkLodProbe
 		copyInts(gpu.meta.mappedPointer(), test.meta);
 		gpu.metaHandle = resourceHeap.createStorageBuffer(vk, gpu.meta.deviceAddress(), gpu.meta.size());
 		long stride = 2L + 2L * (test.height + 2L);
-		long scratchWords = GpuLodSection.COLUMN_COUNT * stride;
+		long scratchWords = GpuLodSection.COLUMN_COUNT * stride + 1L;
 		gpu.scratch = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		gpu.scratchHandle = resourceHeap.createStorageBuffer(vk, gpu.scratch.deviceAddress(), gpu.scratch.size());
 		return gpu;
@@ -1925,7 +1925,7 @@ public final class RawVkChunkLodProbe
 		{
 			resourceHeap.bindResource(cmd, stack);
 			VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, childPipeline);
-			for (int pass = 0; pass < 3; pass++)
+			for (int pass = 0; pass < 5; pass++)
 			{
 				ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
 				RawVkPushData.putHandle(push, 0, gpu.parentHandle);
@@ -1938,7 +1938,7 @@ public final class RawVkChunkLodProbe
 				push.position(48);
 				push.flip();
 				RawVkPushData.push(cmd, push, stack);
-				if (pass == 1) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
+				if (pass == 2 || pass == 3) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
 				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
 				computeBarrier(cmd);
 			}

@@ -61,58 +61,97 @@ int signedGen(uint v)
     return (v >= 128u) ? (int(v) - 256) : int(v);
 }
 
-void pass0()
+groupshared uint gScanSum[256];
+groupshared int gScanMinGen[256];
+groupshared uint gScanMaxComp[256];
+
+void columnInfo(uint col, uint changedMask, bool hasOld, uint capacity, uint oldTable, uint genStep, uint compression,
+        out uint count, out uint gen, out uint comp)
 {
+    uint cx = col & 63u;
+    uint cz = col >> 6;
+    uint slot = (cx >> 4) | ((cz >> 4) << 2);
+    bool changed = ((changedMask >> slot) & 1u) != 0u;
+    count = 0u; gen = 0u; comp = 0u;
+    if (changed)
+    {
+        uint chunkEntry = M_CHUNK_TABLE + slot * 4u;
+        uint scratchBase = metaWord(chunkEntry);
+        uint localColumn = (cx & 15u) | ((cz & 15u) << 4);
+        uint colBase = scratchBase + GCL1_HEADER_WORDS + localColumn * (1u + 2u * capacity);
+        count = scratchWord(colBase) & 0xFFFFu;
+        gen = genStep;
+        comp = compression;
+    }
+    else if (hasOld)
+    {
+        uint w1 = oldWord(oldTable + col * 2u + 1u);
+        count = w1 & 0xFFFFu;
+        gen = (w1 >> 16) & 0xFFu;
+        comp = (w1 >> 24) & 0xFFu;
+    }
+}
+
+void pass0(uint3 tid)
+{
+    uint t = tid.x + tid.y * 16u;
     uint changedMask = metaWord(M_CHANGED_MASK);
     bool hasOld = metaWord(M_HAS_OLD) != 0u;
     uint capacity = metaWord(M_HEIGHT) + 2u;
     uint oldTable = hasOld ? oldWord(15u) : 0u;
-    uint outTable = outGet(15u);
-    uint outPoints = outGet(16u);
     uint genStep = metaWord(M_GEN_STEP) & 0xFFu;
     uint compression = metaWord(M_COMPRESSION) & 0xFFu;
-    uint total = 0u;
-    int minGen = 1000;
-    uint maxComp = 0u;
-    for (uint col = 0u; col < COLUMN_COUNT; col++)
+    uint baseCol = t * 16u;
+    uint sum = 0u;
+    int lmin = 1000;
+    uint lmax = 0u;
+    for (uint k = 0u; k < 16u; k++)
     {
-        uint cx = col & 63u;
-        uint cz = col >> 6;
-        uint slot = (cx >> 4) | ((cz >> 4) << 2);
-        bool changed = ((changedMask >> slot) & 1u) != 0u;
-        uint count = 0u;
-        uint gen = 0u;
-        uint comp = 0u;
-        if (changed)
-        {
-            uint chunkEntry = M_CHUNK_TABLE + slot * 4u;
-            uint scratchBase = metaWord(chunkEntry);
-            uint localColumn = (cx & 15u) | ((cz & 15u) << 4);
-            uint colBase = scratchBase + GCL1_HEADER_WORDS + localColumn * (1u + 2u * capacity);
-            count = scratchWord(colBase) & 0xFFFFu;
-            gen = genStep;
-            comp = compression;
-        }
-        else if (hasOld)
-        {
-            uint w1 = oldWord(oldTable + col * 2u + 1u);
-            count = w1 & 0xFFFFu;
-            gen = (w1 >> 16) & 0xFFu;
-            comp = (w1 >> 24) & 0xFFu;
-        }
-        outSet(outTable + col * 2u, outPoints + total * 2u);
-        outSet(outTable + col * 2u + 1u, (count & 0xFFFFu) | (gen << 16) | (comp << 24));
-        total += count;
+        uint count; uint gen; uint comp;
+        columnInfo(baseCol + k, changedMask, hasOld, capacity, oldTable, genStep, compression, count, gen, comp);
+        sum += count;
         int sg = signedGen(gen);
-        if (sg < minGen) { minGen = sg; }
-        if (comp > maxComp) { maxComp = comp; }
+        if (sg < lmin) { lmin = sg; }
+        if (comp > lmax) { lmax = comp; }
     }
-    uint newFlags = outGet(2u) & ~1u;
-    outSet(2u, newFlags | (total == 0u ? 1u : 0u));
-    outSet(9u, total);
-    outSet(17u, outPoints + total * 2u);
-    outSet(18u, uint(minGen) & 0xFFu);
-    outSet(19u, maxComp);
+    gScanSum[t] = sum;
+    gScanMinGen[t] = lmin;
+    gScanMaxComp[t] = lmax;
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0u)
+    {
+        uint running = 0u;
+        int mg = 1000;
+        uint mc = 0u;
+        for (uint i = 0u; i < 256u; i++)
+        {
+            uint s = gScanSum[i];
+            gScanSum[i] = running;
+            running += s;
+            if (gScanMinGen[i] < mg) { mg = gScanMinGen[i]; }
+            if (gScanMaxComp[i] > mc) { mc = gScanMaxComp[i]; }
+        }
+        uint outPoints = outGet(16u);
+        uint newFlags = outGet(2u) & ~1u;
+        outSet(2u, newFlags | (running == 0u ? 1u : 0u));
+        outSet(9u, running);
+        outSet(17u, outPoints + running * 2u);
+        outSet(18u, uint(mg) & 0xFFu);
+        outSet(19u, mc);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint running = gScanSum[t];
+    uint outTable = outGet(15u);
+    uint outPoints = outGet(16u);
+    for (uint k = 0u; k < 16u; k++)
+    {
+        uint col = baseCol + k;
+        uint count; uint gen; uint comp;
+        columnInfo(col, changedMask, hasOld, capacity, oldTable, genStep, compression, count, gen, comp);
+        outSet(outTable + col * 2u, outPoints + running * 2u);
+        outSet(outTable + col * 2u + 1u, (count & 0xFFFFu) | (gen << 16) | (comp << 24));
+        running += count;
+    }
 }
 
 void pass1(uint3 tid)
@@ -124,10 +163,9 @@ void pass1(uint3 tid)
     uint oldTable = hasOld ? oldWord(15u) : 0u;
     uint oldBlockRemapBase = metaWord(M_OLD_BLOCK_REMAP);
     uint oldBiomeRemapBase = metaWord(M_OLD_BIOME_REMAP);
-    uint threadId = tid.x + tid.y * 16u;
-    for (uint i = 0u; i < 16u; i++)
+    if (tid.x >= 64u || tid.y >= 64u) { return; }
     {
-        uint col = threadId + i * 256u;
+        uint col = tid.x + tid.y * 64u;
         uint cx = col & 63u;
         uint cz = col >> 6;
         uint slot = (cx >> 4) | ((cz >> 4) << 2);
@@ -178,14 +216,6 @@ void pass1(uint3 tid)
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    if (p.pass == 0u)
-    {
-        if (tid.x != 0u || tid.y != 0u) { return; }
-        pass0();
-    }
-    else
-    {
-        if (tid.x >= 16u || tid.y >= 16u) { return; }
-        pass1(tid);
-    }
+    if (p.pass == 0u) { pass0(tid); }
+    else { pass1(tid); }
 }

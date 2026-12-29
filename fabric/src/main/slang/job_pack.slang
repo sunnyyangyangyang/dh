@@ -270,13 +270,14 @@ void runPass1(uint gx, uint gz)
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
+[numthreads(16, 16, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
     if (p.pass == 0u)
     {
-        runPass0();
+        if (tid.x == 0u && tid.y == 0u) { runPass0(); }
         return;
     }
+    if (tid.x >= GRID || tid.y >= GRID) { return; }
     runPass1(tid.x, tid.y);
 }

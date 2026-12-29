@@ -48,15 +48,14 @@ public final class RawVkGpuWorldgen
 	public static final int OP_PARENT = 1;
 	public static final int OP_CHILD = 2;
 	private static final int SLOT_COUNT = 12;
-	private static final int MAX_JOBS_PER_FRAME = 8;
+	private static final int MAX_JOBS_PER_FRAME = SLOT_COUNT;
 	private static final int HEAP_STORAGE_BUFFERS = 128;
 	private static final int BUF_A = 0;
 	private static final int BUF_B = 1;
 	private static final int BUF_META = 2;
 	private static final int BUF_OUT = 3;
-	private static final int BUF_COUNT = 4;
-	private static final java.util.ArrayList<RawVkHostBuffer> RETIRED_SCRATCH = new java.util.ArrayList<>();
-	private static final java.util.ArrayList<Integer> RETIRED_SCRATCH_HANDLES = new java.util.ArrayList<>();
+	private static final int BUF_SCRATCH = 4;
+	private static final int BUF_COUNT = 5;
 
 	public static final class Job
 	{
@@ -107,7 +106,7 @@ public final class RawVkGpuWorldgen
 	public static Job parentJob(int[] existingParent, int[] childWords, int[] meta, int[] seedWords,
 			int height, Consumer<int[]> callback)
 	{
-		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L));
+		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L)) + 1L;
 		return new Job(OP_PARENT, existingParent, childWords, meta, seedWords,
 				null, null, null, null, height, 0, (int) scratchWords, callback);
 	}
@@ -115,7 +114,7 @@ public final class RawVkGpuWorldgen
 	public static Job childJob(int[] parentWords, int[] existingChild, int[] meta, int[] seedWords,
 			int height, Consumer<int[]> callback)
 	{
-		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L));
+		long scratchWords = (long) GpuLodSection.COLUMN_COUNT * (2L + 2L * (height + 2L)) + 1L;
 		return new Job(OP_CHILD, parentWords, existingChild, meta, seedWords,
 				null, null, null, null, height, 0, (int) scratchWords, callback);
 	}
@@ -144,8 +143,6 @@ public final class RawVkGpuWorldgen
 	private static long parentPipeline = 0L;
 	private static long childPipeline = 0L;
 	private static Slot[] slots = null;
-	private static RawVkHostBuffer sharedScratch = null;
-	private static int sharedScratchHandle = -1;
 	private static long frameCounter = 0L;
 	private static long lastStatsFrame = 0L;
 
@@ -239,21 +236,21 @@ public final class RawVkGpuWorldgen
 		{
 			heap.bindResource(cmd, stack);
 		}
-		for (Slot slot : recorded)
+		try
 		{
-			try
+			recordBatch(cmd, recorded);
+		}
+		catch (Throwable t)
+		{
+			LOGGER.error("[rawvk] GPU worldgen record failed", t);
+			for (Slot slot : recorded)
 			{
-				recordJob(cmd, slot);
-			}
-			catch (Throwable t)
-			{
-				LOGGER.error("[rawvk] GPU worldgen record failed", t);
 				slot.busy = false;
 				Job failed = slot.active;
 				slot.active = null;
 				if (failed != null) { failJob(failed, t); }
-				recorded.remove(slot);
 			}
+			recorded.clear();
 		}
 		if (!recorded.isEmpty())
 		{
@@ -299,8 +296,8 @@ public final class RawVkGpuWorldgen
 				ensureBuffer(slot, BUF_B, 4);
 				MemoryUtil.memSet(slot.buffers[BUF_B].mappedPointer(), 0, slot.buffers[BUF_B].size());
 			}
-			ensureScratch(job.scratchWords);
-			long scratchPtr = sharedScratch.mappedPointer();
+			ensureBuffer(slot, BUF_SCRATCH, job.scratchWords);
+			long scratchPtr = slot.buffers[BUF_SCRATCH].mappedPointer();
 			int wordsPerChunk = GpuChunkColumns.wordsForHeight(job.height);
 			for (int i = 0; i < job.chunkXs.length; i++)
 			{
@@ -337,7 +334,7 @@ public final class RawVkGpuWorldgen
 				ensureBuffer(slot, BUF_B, 4);
 				MemoryUtil.memSet(slot.buffers[BUF_B].mappedPointer(), 0, slot.buffers[BUF_B].size());
 			}
-			ensureScratch(job.scratchWords);
+			ensureBuffer(slot, BUF_SCRATCH, job.scratchWords);
 		}
 		ensureBuffer(slot, BUF_META, job.meta.length);
 		copyInts(slot.buffers[BUF_META].mappedPointer(), job.meta);
@@ -345,23 +342,6 @@ public final class RawVkGpuWorldgen
 		long outPtr = slot.buffers[BUF_OUT].mappedPointer();
 		MemoryUtil.memSet(outPtr, 0, slot.buffers[BUF_OUT].size());
 		copyInts(outPtr, job.seedWords);
-	}
-
-	private static void ensureScratch(int words)
-	{
-		long bytes = (long) words * 4L;
-		if (sharedScratch != null && sharedScratch.size() >= bytes)
-		{
-			return;
-		}
-		long newSize = sharedScratch == null ? Math.max(bytes, 4096L) : Math.max(bytes, sharedScratch.size() * 2L);
-		if (sharedScratch != null)
-		{
-			RETIRED_SCRATCH.add(sharedScratch);
-			if (sharedScratchHandle >= 0) { RETIRED_SCRATCH_HANDLES.add(Integer.valueOf(sharedScratchHandle)); }
-		}
-		sharedScratch = RawVkHostBuffer.create(vk, physicalDevice, newSize, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-		sharedScratchHandle = heap.createStorageBuffer(vk, sharedScratch.deviceAddress(), sharedScratch.size());
 	}
 
 	private static void ensureBuffer(Slot slot, int index, int words)
@@ -389,42 +369,58 @@ public final class RawVkGpuWorldgen
 		}
 	}
 
-	private static void recordJob(VkCommandBuffer cmd, Slot slot)
+	private static void recordBatch(VkCommandBuffer cmd, ArrayList<Slot> recorded)
 	{
-		Job job = slot.active;
-		if (job.op == OP_LEAF)
+		ArrayList<Slot> leafSlots = new ArrayList<>();
+		ArrayList<Slot> updaterSlots = new ArrayList<>();
+		for (Slot slot : recorded)
 		{
-			if (job.chunkXs.length > 0)
+			if (slot.active.op == OP_LEAF) { leafSlots.add(slot); }
+			else { updaterSlots.add(slot); }
+		}
+		if (!leafSlots.isEmpty()) { recordLeafBatch(cmd, leafSlots); }
+		if (!updaterSlots.isEmpty()) { recordUpdaterBatch(cmd, updaterSlots); }
+	}
+
+	private static void recordLeafBatch(VkCommandBuffer cmd, ArrayList<Slot> leafSlots)
+	{
+		boolean anyChunks = false;
+		VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, chunkPipeline);
+		for (Slot slot : leafSlots)
+		{
+			Job job = slot.active;
+			if (job.chunkXs.length == 0) { continue; }
+			anyChunks = true;
+			try (MemoryStack stack = MemoryStack.stackPush())
 			{
-				try (MemoryStack stack = MemoryStack.stackPush())
+				int wordsPerChunk = GpuChunkColumns.wordsForHeight(job.height);
+				for (int i = 0; i < job.chunkXs.length; i++)
 				{
-					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, chunkPipeline);
-					int wordsPerChunk = GpuChunkColumns.wordsForHeight(job.height);
-					for (int i = 0; i < job.chunkXs.length; i++)
-					{
-						ByteBuffer push = stack.malloc(32).order(ByteOrder.nativeOrder());
-						RawVkPushData.putHandle(push, 0, slot.handles[BUF_A]);
-						RawVkPushData.putHandle(push, 8, sharedScratchHandle);
-						push.putInt(16, job.payloadBases[i]);
-						push.putInt(20, i * wordsPerChunk);
-						push.putInt(24, 0);
-						push.putInt(28, 0);
-						push.position(32);
-						push.flip();
-						RawVkPushData.push(cmd, push, stack);
-						VK12.vkCmdDispatch(cmd, 1, 1, 1);
-					}
+					ByteBuffer push = stack.malloc(32).order(ByteOrder.nativeOrder());
+					RawVkPushData.putHandle(push, 0, slot.handles[BUF_A]);
+					RawVkPushData.putHandle(push, 8, slot.handles[BUF_SCRATCH]);
+					push.putInt(16, job.payloadBases[i]);
+					push.putInt(20, i * wordsPerChunk);
+					push.putInt(24, 0);
+					push.putInt(28, 0);
+					push.position(32);
+					push.flip();
+					RawVkPushData.push(cmd, push, stack);
+					VK12.vkCmdDispatch(cmd, 1, 1, 1);
 				}
-				computeBarrier(cmd);
 			}
-			for (int pass = 0; pass < 2; pass++)
+		}
+		if (anyChunks) { computeBarrier(cmd); }
+		VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, rebuildPipeline);
+		for (int pass = 0; pass < 2; pass++)
+		{
+			for (Slot slot : leafSlots)
 			{
 				try (MemoryStack stack = MemoryStack.stackPush())
 				{
-					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, rebuildPipeline);
 					ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
 					RawVkPushData.putHandle(push, 0, slot.handles[BUF_B]);
-					RawVkPushData.putHandle(push, 8, sharedScratchHandle);
+					RawVkPushData.putHandle(push, 8, slot.handles[BUF_SCRATCH]);
 					RawVkPushData.putHandle(push, 16, slot.handles[BUF_OUT]);
 					RawVkPushData.putHandle(push, 24, slot.handles[BUF_META]);
 					push.putInt(32, pass);
@@ -434,48 +430,51 @@ public final class RawVkGpuWorldgen
 					push.position(48);
 					push.flip();
 					RawVkPushData.push(cmd, push, stack);
-					VK12.vkCmdDispatch(cmd, 1, 1, 1);
+					VK12.vkCmdDispatch(cmd, pass == 0 ? 1 : 4, pass == 0 ? 1 : 4, 1);
 				}
-				computeBarrier(cmd);
 			}
-			return;
-		}
-		long pipeline = (job.op == OP_PARENT) ? parentPipeline : childPipeline;
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-			for (int pass = 0; pass < 3; pass++)
-			{
-				ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
-				RawVkPushData.putHandle(push, 0, slot.handles[BUF_A]);
-				RawVkPushData.putHandle(push, 8, slot.handles[BUF_B]);
-				RawVkPushData.putHandle(push, 16, slot.handles[BUF_OUT]);
-				RawVkPushData.putHandle(push, 24, sharedScratchHandle);
-				RawVkPushData.putHandle(push, 32, slot.handles[BUF_META]);
-				push.putInt(40, pass);
-				push.putInt(44, 0);
-				push.position(48);
-				push.flip();
-				RawVkPushData.push(cmd, push, stack);
-				if (pass == 1) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
-				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
-				computeBarrier(cmd);
-			}
+			computeBarrier(cmd);
 		}
 	}
 
+	private static void recordUpdaterBatch(VkCommandBuffer cmd, ArrayList<Slot> updaterSlots)
+	{
+		long boundPipeline = -1L;
+		for (int pass = 0; pass < 5; pass++)
+		{
+			for (Slot slot : updaterSlots)
+			{
+				Job job = slot.active;
+				long pipeline = (job.op == OP_PARENT) ? parentPipeline : childPipeline;
+				if (pipeline != boundPipeline)
+				{
+					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+					boundPipeline = pipeline;
+				}
+				try (MemoryStack stack = MemoryStack.stackPush())
+				{
+					ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
+					RawVkPushData.putHandle(push, 0, slot.handles[BUF_A]);
+					RawVkPushData.putHandle(push, 8, slot.handles[BUF_B]);
+					RawVkPushData.putHandle(push, 16, slot.handles[BUF_OUT]);
+					RawVkPushData.putHandle(push, 24, slot.handles[BUF_SCRATCH]);
+					RawVkPushData.putHandle(push, 32, slot.handles[BUF_META]);
+					push.putInt(40, pass);
+					push.putInt(44, 0);
+					push.position(48);
+					push.flip();
+					RawVkPushData.push(cmd, push, stack);
+				}
+				if (pass == 2 || pass == 3) { VK12.vkCmdDispatch(cmd, 1, 1, 1); }
+				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
+			}
+			computeBarrier(cmd);
+		}
+	}
+
+
 	private static void finishFrame(ArrayList<Slot> recorded)
 	{
-		if (!RETIRED_SCRATCH.isEmpty())
-		{
-			for (RawVkHostBuffer old : RETIRED_SCRATCH) { try { old.destroy(); } catch (Throwable ignored) { } }
-			RETIRED_SCRATCH.clear();
-			for (Integer oldHandle : RETIRED_SCRATCH_HANDLES)
-			{
-				heap.retire(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, oldHandle.intValue(), frameCounter + 4L);
-			}
-			RETIRED_SCRATCH_HANDLES.clear();
-		}
 		for (Slot slot : recorded)
 		{
 			Job job = slot.active;
@@ -502,7 +501,8 @@ public final class RawVkGpuWorldgen
 				if (result == null)
 				{
 					FAILED.incrementAndGet();
-					LOGGER.warn("[rawvk] GPU worldgen output invalid: totalWords=" + totalWords + " capacity=" + capacity);
+					LOGGER.warn("[rawvk] GPU worldgen output invalid: op=" + (job.op == OP_LEAF ? "leaf" : job.op == OP_PARENT ? "parent" : "child")
+							+ " height=" + job.height + " totalWords=" + totalWords + " capacity=" + capacity);
 				}
 			}
 			catch (Throwable t)
@@ -533,7 +533,9 @@ public final class RawVkGpuWorldgen
 	{
 		try
 		{
-			release();
+			// On the very first init there are no old resources, and jobs submitted before the
+			// first frame must stay queued instead of being drained as failed.
+			if (deviceRef != null || slots != null) { release(); }
 			VkDevice newVk = device.vkDevice();
 			VkPhysicalDevice newPhysicalDevice = RawVkRuntime.physicalDevice();
 			if (newPhysicalDevice == null) { return false; }
@@ -575,10 +577,6 @@ public final class RawVkGpuWorldgen
 		{
 			failJob(job, null);
 		}
-		if (sharedScratch != null) { try { sharedScratch.destroy(); } catch (Throwable ignored) { } sharedScratch = null; sharedScratchHandle = -1; }
-		for (RawVkHostBuffer old : RETIRED_SCRATCH) { try { old.destroy(); } catch (Throwable ignored) { } }
-		RETIRED_SCRATCH.clear();
-		RETIRED_SCRATCH_HANDLES.clear();
 		if (slots != null)
 		{
 			for (Slot slot : slots)

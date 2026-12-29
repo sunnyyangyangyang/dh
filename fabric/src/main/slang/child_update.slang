@@ -166,24 +166,28 @@ int checkOcclusionScratch(uint centerWord1, uint adjacentCol, int adjacentIndex)
     return ~adjacentIndex;
 }
 
-void cullHiddenDatapoints()
+uint scratchFlagIndex() { return COLUMN_COUNT * columnStride(); }
+void markScratchFlag()
+{
+    DescriptorHandle<RWStructuredBuffer<uint>> b = (DescriptorHandle<RWStructuredBuffer<uint>>)p.scratchBuf;
+    InterlockedOr((*b)[scratchFlagIndex()], 1u);
+}
+
+void cullColumn(uint centerCol)
 {
     uint stride = columnStride();
-    for (uint x = 0u; x < 64u; x++)
+    uint x = centerCol & 63u;
+    uint z = centerCol >> 6;
+    uint centerBase = centerCol * stride;
+    int centerCount = int(scratchGet(centerBase));
+    if (centerCount <= 1)
     {
-        for (uint z = 0u; z < 64u; z++)
-        {
-            uint centerCol = x + z * 64u;
-            uint centerBase = centerCol * stride;
-            int centerCount = int(scratchGet(centerBase));
-            if (centerCount <= 1)
-            {
-                continue;
-            }
-            if (x == 0u || x == 63u || z == 0u || z == 63u)
-            {
-                continue;
-            }
+        return;
+    }
+    if (x == 0u || x == 63u || z == 0u || z == 63u)
+    {
+        return;
+    }
             uint posXCol = (x + 1u) + z * 64u;
             uint negXCol = (x - 1u) + z * 64u;
             uint posZCol = x + (z + 1u) * 64u;
@@ -194,7 +198,7 @@ void cullHiddenDatapoints()
             int negZCount = int(scratchGet(negZCol * stride));
             if (posXCount == 0 || negXCount == 0 || posZCount == 0 || negZCount == 0)
             {
-                continue;
+                return;
             }
             int posXIndex = posXCount - 1;
             int negXIndex = negXCount - 1;
@@ -248,8 +252,6 @@ void cullHiddenDatapoints()
                 centerCount--;
                 scratchSet(centerBase, uint(centerCount));
             }
-        }
-    }
 }
 
 void pass0(uint3 tid)
@@ -260,6 +262,7 @@ void pass0(uint3 tid)
     {
         return;
     }
+    if (px == 0u && pz == 0u) { scratchSet(scratchFlagIndex(), 0u); }
     uint column = px + pz * 64u;
     uint stride = columnStride();
     uint scratchBase = column * stride;
@@ -299,50 +302,110 @@ void pass0(uint3 tid)
     scratchSet(scratchBase + 1u, 0xFFu | (parentComp << 8u));
 }
 
-void pass1()
+groupshared uint gScanSum[256];
+groupshared int gScanMinGen[256];
+groupshared uint gScanMaxComp[256];
+
+void pass1(uint3 tid)
 {
-    bool changed = false;
-    for (uint col = 0u; col < COLUMN_COUNT; col++)
+    uint px = tid.x;
+    uint pz = tid.y;
+    if (px >= 64u || pz >= 64u) { return; }
+    if (childColumnEmpty(px + pz * 64u)) { markScratchFlag(); }
+}
+
+void pass2(uint3 tid)
+{
+    // Culling a column depends only on its negX/negZ neighbors (processed earlier in CPU
+    // x-outer/z-inner order) and never on posX/posZ. Processing anti-diagonals
+    // (x + z = const) in order, with all columns of one diagonal in parallel, therefore
+    // produces exactly the same result as the CPU's sequential order.
+    uint t = tid.x + tid.y * 16u;
+    if (scratchGet(scratchFlagIndex()) == 0u) { return; }
+    if (metaWord(M_WORLD_COMPRESSION) == 0u) { return; }
+    for (uint s = 0u; s <= 126u; s++)
     {
-        if (childColumnEmpty(col))
+        if (t < 64u)
         {
-            changed = true;
-            break;
+            uint z = t;
+            if (z <= s)
+            {
+                uint x = s - z;
+                if (x < 64u)
+                {
+                    cullColumn(x + z * 64u);
+                }
+            }
         }
+        GroupMemoryBarrierWithGroupSync();
     }
-    if (changed && metaWord(M_WORLD_COMPRESSION) != 0u)
-    {
-        cullHiddenDatapoints();
-    }
+}
+
+void pass3(uint3 tid)
+{
+    uint t = tid.x + tid.y * 16u;
     uint stride = columnStride();
-    uint table = outGet(15u);
-    uint points = outGet(16u);
-    uint total = 0u;
-    int minGen = 1000;
-    uint maxComp = 0u;
-    for (uint col = 0u; col < COLUMN_COUNT; col++)
+    uint baseCol = t * 16u;
+    uint sum = 0u;
+    int lmin = 1000;
+    uint lmax = 0u;
+    for (uint k = 0u; k < 16u; k++)
     {
+        uint col = baseCol + k;
         uint base = col * stride;
         uint count = scratchGet(base) & 0xFFFFu;
         uint gc = scratchGet(base + 1u);
         uint gen = gc & 0xFFu;
         uint comp = (gc >> 8) & 0xFFu;
-        outSet(table + col * 2u, points + total * 2u);
-        outSet(table + col * 2u + 1u, count | (gen << 16) | (comp << 24));
-        total += count;
+        sum += count;
         int sg = (gen >= 128u) ? int(gen) - 256 : int(gen);
-        if (sg < minGen) { minGen = sg; }
-        if (comp > maxComp) { maxComp = comp; }
+        if (sg < lmin) { lmin = sg; }
+        if (comp > lmax) { lmax = comp; }
     }
-    uint newFlags = outGet(2u) & ~1u;
-    outSet(2u, newFlags | (total == 0u ? 1u : 0u));
-    outSet(9u, total);
-    outSet(17u, points + total * 2u);
-    outSet(18u, uint(minGen) & 0xFFu);
-    outSet(19u, maxComp);
+    gScanSum[t] = sum;
+    gScanMinGen[t] = lmin;
+    gScanMaxComp[t] = lmax;
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0u)
+    {
+        uint running = 0u;
+        int mg = 1000;
+        uint mc = 0u;
+        for (uint i = 0u; i < 256u; i++)
+        {
+            uint s = gScanSum[i];
+            gScanSum[i] = running;
+            running += s;
+            if (gScanMinGen[i] < mg) { mg = gScanMinGen[i]; }
+            if (gScanMaxComp[i] > mc) { mc = gScanMaxComp[i]; }
+        }
+        uint points = outGet(16u);
+        uint newFlags = outGet(2u) & ~1u;
+        outSet(2u, newFlags | (running == 0u ? 1u : 0u));
+        outSet(9u, running);
+        outSet(17u, points + running * 2u);
+        outSet(18u, uint(mg) & 0xFFu);
+        outSet(19u, mc);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint running = gScanSum[t];
+    uint table = outGet(15u);
+    uint points = outGet(16u);
+    for (uint k = 0u; k < 16u; k++)
+    {
+        uint col = baseCol + k;
+        uint base = col * stride;
+        uint count = scratchGet(base) & 0xFFFFu;
+        uint gc = scratchGet(base + 1u);
+        uint gen = gc & 0xFFu;
+        uint comp = (gc >> 8) & 0xFFu;
+        outSet(table + col * 2u, points + running * 2u);
+        outSet(table + col * 2u + 1u, count | (gen << 16) | (comp << 24));
+        running += count;
+    }
 }
 
-void pass2(uint3 tid)
+void pass4(uint3 tid)
 {
     uint px = tid.x;
     uint pz = tid.y;
@@ -372,19 +435,9 @@ void pass2(uint3 tid)
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    if (p.pass == 0u)
-    {
-        pass0(tid);
-    }
-    else if (p.pass == 1u)
-    {
-        if (tid.x == 0u && tid.y == 0u)
-        {
-            pass1();
-        }
-    }
-    else if (p.pass == 2u)
-    {
-        pass2(tid);
-    }
+    if (p.pass == 0u) { pass0(tid); }
+    else if (p.pass == 1u) { pass1(tid); }
+    else if (p.pass == 2u) { pass2(tid); }
+    else if (p.pass == 3u) { pass3(tid); }
+    else if (p.pass == 4u) { pass4(tid); }
 }

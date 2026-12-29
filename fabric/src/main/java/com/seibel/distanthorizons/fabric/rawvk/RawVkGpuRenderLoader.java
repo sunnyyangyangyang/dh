@@ -537,7 +537,7 @@ public final class RawVkGpuRenderLoader
 				}
 				else
 				{
-					VK12.vkCmdDispatch(cmd, GpuLodRenderColumns.WIDTH, GpuLodRenderColumns.WIDTH, 1);
+					VK12.vkCmdDispatch(cmd, 5, 5, 1);
 				}
 			}
 			computeBarrier(cmd);

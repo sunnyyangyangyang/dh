@@ -229,8 +229,11 @@ public final class GpuLodUpdaterPlanner
 			}
 			else
 			{
-				maxPoints += GpuLodSection.columnCount(child, c0) + GpuLodSection.columnCount(child, c1)
+				// Merging four child columns at different surfaces can split runs (air/block alternation),
+				// so the merged count can exceed the sum of child counts (up to 2*sum+1), bounded by section height.
+				long childSum = (long) GpuLodSection.columnCount(child, c0) + GpuLodSection.columnCount(child, c1)
 						+ GpuLodSection.columnCount(child, c2) + GpuLodSection.columnCount(child, c3);
+				maxPoints += Math.min((long) height + 2L, 2L * childSum + 1L);
 			}
 		}
 		int tempSeedProbe = GpuLodSection.HEADER_WORDS + pal.blockKeys.length + pal.biomeKeys.length
