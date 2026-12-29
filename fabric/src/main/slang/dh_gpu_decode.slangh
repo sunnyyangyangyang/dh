@@ -150,13 +150,18 @@ int dh_getWaterSurface256(uint cornerDrops, float2 xz)
     return int(floor(256.0 - drop + 0.5));
 }
 
-DhVertex dh_decodeVertex(uint vertexIndex, int recordSlot)
+float4 dh_sampleLightMap(uint meta)
 {
-    int corner = int(vertexIndex & 3u);
-    uint4 firstWords;
-    uint4 lastWords;
-    dh_readRecordSelect(recordSlot, int(vertexIndex >> 2u), firstWords, lastWords);
+    uint lights = meta & 0xFFu;
+    float skyLight = (float(lights / 16u) + 0.5) / 16.0;
+    float blockLight = (fmod(float(lights), 16.0) + 0.5) / 16.0;
+    DescriptorHandle<Texture2D<float4>> lightMap = (DescriptorHandle<Texture2D<float4>>)root.lightMapImage;
+    DescriptorHandle<SamplerState> lightMapSampler = (DescriptorHandle<SamplerState>)root.lightMapSampler;
+    return (*lightMap).SampleLevel((*lightMapSampler), float2(skyLight, blockLight), 0.0);
+}
 
+DhVertex dh_decodeVertexFromRecord(uint corner, uint4 firstWords, uint4 lastWords)
+{
     uint directionAndFlags = (lastWords.w >> 8u) & 0xFFu;
     uint direction = directionAndFlags & DH_RECORD_DIRECTION_MASK;
     float3 blockPos = float3(float(firstWords.x & 0xFFFFu), float(firstWords.x >> 16u), float(firstWords.y & 0xFFFFu));
@@ -234,4 +239,12 @@ DhVertex dh_decodeVertex(uint vertexIndex, int recordSlot)
     }
 
     return vertex;
+}
+
+DhVertex dh_decodeVertex(uint vertexIndex, int recordSlot)
+{
+    uint4 firstWords;
+    uint4 lastWords;
+    dh_readRecordSelect(recordSlot, int(vertexIndex >> 2u), firstWords, lastWords);
+    return dh_decodeVertexFromRecord(vertexIndex & 3u, firstWords, lastWords);
 }

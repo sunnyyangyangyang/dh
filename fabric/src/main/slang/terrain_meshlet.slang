@@ -36,9 +36,8 @@ float2 TAAJitter(float2 coord, float w)
     return coord + offset;
 }
 
-TerrainVarying computeTerrainVertex(uint vertexId, int recordSlot, int3 modelOffset)
+TerrainVarying computeTerrainVertex(DhVertex vertex, int3 modelOffset, float4 lightMapColor)
 {
-    DhVertex vertex = dh_decodeVertex(vertexId, recordSlot);
     float3 vPosition = vertex.position;
     uint meta = vertex.meta;
 
@@ -71,12 +70,6 @@ TerrainVarying computeTerrainVertex(uint vertexId, int recordSlot, int3 modelOff
         vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
     }
 
-    uint lights = meta & 0xFFu;
-    float skyLight = (float(lights / 16u) + 0.5) / 16.0;
-    float blockLight = (fmod(float(lights), 16.0) + 0.5) / 16.0;
-    DescriptorHandle<Texture2D<float4>> lightMap = (DescriptorHandle<Texture2D<float4>>)root.lightMapImage;
-    DescriptorHandle<SamplerState> lightMapSampler = (DescriptorHandle<SamplerState>)root.lightMapSampler;
-    float4 lightMapColor = (*lightMap).SampleLevel((*lightMapSampler), float2(skyLight, blockLight), 0.0);
     float4 vertexColor = float4(lightMapColor.xyz, 1.0);
     if (root.vertShared.uIsWhiteWorld == 0)
     {
@@ -123,9 +116,15 @@ void meshMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
     if (lane >= remaining) return;
     uint quad = groupBase + lane;
     uint baseVertex = lane * 4u;
+    // All four corners share one record and one lightmap sample: read them once per quad.
+    uint4 firstWords;
+    uint4 lastWords;
+    dh_readRecordSelect(recordSlot, int(quad), firstWords, lastWords);
+    float4 lightMapColor = dh_sampleLightMap(lastWords.w & 0xFFu);
     for (uint c = 0u; c < 4u; c++)
     {
-        verts[baseVertex + c] = computeTerrainVertex(quad * 4u + c, recordSlot, modelOffset);
+        DhVertex vertex = dh_decodeVertexFromRecord(c, firstWords, lastWords);
+        verts[baseVertex + c] = computeTerrainVertex(vertex, modelOffset, lightMapColor);
     }
     uint base = lane * 4u;
     tris[lane * 2u + 0u] = uint3(base, base + 1u, base + 2u);
