@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
+import com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode;
 import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
 import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.fullData.FullDataPointIdMap;
@@ -26,12 +27,15 @@ import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumnBuilder;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumns;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionBlob;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionChildUpdater;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionRepo;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionParentUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadExtractor;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadWriter;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -116,6 +120,8 @@ public final class RawVkChunkLodProbe
 	private static ChildTestData[] childTests = null;
 	private static ChildGpuBuffers[] childGpu = null;
 	private static String propagationMismatch = null;
+	private static String sectionDbMismatch = null;
+	private static String sectionDbSummary = null;
 
 	private RawVkChunkLodProbe() { }
 
@@ -266,6 +272,11 @@ public final class RawVkChunkLodProbe
 		syntheticParentTest = buildSyntheticParentTest(levelWrapper, sectionResult.words, compressionMode);
 		childTests = buildChildTests(levelWrapper, sectionResult.words, realParentTest, syntheticParentTest, compressionMode);
 		propagationMismatch = runPropagationTests(compressionMode, syntheticParentTest);
+		runSectionDbGoldenTest(new int[][] {
+				sectionResult.words,
+				realParentTest.stepExpected[realParentTest.stepExpected.length - 1],
+				syntheticParentTest.stepExpected[syntheticParentTest.stepExpected.length - 1]
+		});
 		LOGGER.info("[rawvk] chunk LOD child prepared tests=" + childTests.length
 				+ " propagation=" + (propagationMismatch == null ? "PASS" : "FAIL " + propagationMismatch));
 		LOGGER.info("[rawvk] chunk LOD parent prepared realSteps=" + realParentTest.stepChildren.length
@@ -573,6 +584,15 @@ public final class RawVkChunkLodProbe
 			else if (childTests != null)
 			{
 				LOGGER.info("[rawvk] chunk LOD propagation flags PASS upSteps=11 downSteps=20 guard=1");
+			}
+			if (sectionDbMismatch != null)
+			{
+				failed = true;
+				LOGGER.error("[rawvk] chunk LOD db golden FAIL: " + sectionDbMismatch);
+			}
+			else if (sectionDbSummary != null)
+			{
+				LOGGER.info("[rawvk] chunk LOD db golden PASS " + sectionDbSummary);
 			}
 			if (lodMismatch != null)
 			{
@@ -1918,6 +1938,106 @@ public final class RawVkChunkLodProbe
 		err = testPropagationGuard(compressionMode);
 		if (err != null) return "guard: " + err;
 		return null;
+	}
+	private static void deleteDbFiles(File dbFile)
+	{
+		new File(dbFile.getPath()).delete();
+		new File(dbFile.getPath() + "-wal").delete();
+		new File(dbFile.getPath() + "-shm").delete();
+	}
+
+	private static void runSectionDbGoldenTest(int[][] sections)
+	{
+		File dbFile = new File("rawvk-lod-db-golden.sqlite");
+		deleteDbFiles(dbFile);
+		EDhApiDataCompressionMode[] modes = {
+				EDhApiDataCompressionMode.UNCOMPRESSED,
+				EDhApiDataCompressionMode.LZ4,
+				EDhApiDataCompressionMode.Z_STD_BLOCK,
+				EDhApiDataCompressionMode.LZMA2
+		};
+		try (GpuLodSectionRepo repo = new GpuLodSectionRepo(dbFile))
+		{
+			StringBuilder summary = new StringBuilder();
+			for (EDhApiDataCompressionMode mode : modes)
+			{
+				long rawBytes = 0L;
+				long blobBytes = 0L;
+				long saveNs = 0L;
+				long loadNs = 0L;
+				for (int[] words : sections)
+				{
+					long t0 = System.nanoTime();
+					int bytes = repo.save(words, mode);
+					long t1 = System.nanoTime();
+					GpuLodSectionRepo.LoadedSection loaded = repo.loadRecord(
+							GpuLodSection.detail(words), GpuLodSection.sectionX(words), GpuLodSection.sectionZ(words));
+					long t2 = System.nanoTime();
+					saveNs += t1 - t0;
+					loadNs += t2 - t1;
+					rawBytes += (long) words.length * 4L;
+					blobBytes += bytes;
+					if (loaded == null)
+					{
+						sectionDbMismatch = "missing row mode=" + mode + " detail=" + GpuLodSection.detail(words)
+								+ " x=" + GpuLodSection.sectionX(words) + " z=" + GpuLodSection.sectionZ(words);
+						return;
+					}
+					if (!Arrays.equals(words, loaded.words))
+					{
+						sectionDbMismatch = "words mismatch mode=" + mode + " detail=" + GpuLodSection.detail(words)
+								+ " x=" + GpuLodSection.sectionX(words) + " z=" + GpuLodSection.sectionZ(words);
+						return;
+					}
+					if (loaded.dataChecksum != GpuLodSectionBlob.hash(words)
+							|| loaded.compressionModeValue != mode.value
+							|| loaded.generationStep != (GpuLodSection.genStep(words) & 0xFF)
+							|| loaded.applyToParent != GpuLodSection.hasFlag(words, GpuLodSection.FLAG_APPLY_TO_PARENT)
+							|| loaded.applyToChildren != GpuLodSection.hasFlag(words, GpuLodSection.FLAG_APPLY_TO_CHILDREN)
+							|| loaded.regenerateLeaf != GpuLodSection.hasFlag(words, GpuLodSection.FLAG_REGENERATE_LEAF))
+					{
+						sectionDbMismatch = "metadata mismatch mode=" + mode + " detail=" + GpuLodSection.detail(words);
+						return;
+					}
+				}
+				summary.append(mode.name()).append('=').append(blobBytes).append("B/").append(rawBytes).append('B')
+						.append("(").append(String.format("%.1f", 100.0 * blobBytes / Math.max(1L, rawBytes))).append("%) ")
+						.append("save=").append(String.format("%.2f", saveNs / 1_000_000.0)).append("ms ")
+						.append("load=").append(String.format("%.2f", loadNs / 1_000_000.0)).append("ms; ");
+			}
+			if (repo.count() != sections.length)
+			{
+				sectionDbMismatch = "row count=" + repo.count() + " expected=" + sections.length;
+				return;
+			}
+			int[] copy = sections[0].clone();
+			GpuLodSection.setFlag(copy, GpuLodSection.FLAG_APPLY_TO_PARENT, true);
+			GpuLodSection.setFlag(copy, GpuLodSection.FLAG_APPLY_TO_CHILDREN, true);
+			GpuLodSection.setFlag(copy, GpuLodSection.FLAG_REGENERATE_LEAF, true);
+			repo.save(copy, EDhApiDataCompressionMode.Z_STD_BLOCK);
+			GpuLodSectionRepo.LoadedSection updated = repo.loadRecord(
+					GpuLodSection.detail(copy), GpuLodSection.sectionX(copy), GpuLodSection.sectionZ(copy));
+			if (updated == null || !Arrays.equals(copy, updated.words)
+					|| !updated.applyToParent || !updated.applyToChildren || !updated.regenerateLeaf)
+			{
+				sectionDbMismatch = "upsert flag metadata mismatch";
+				return;
+			}
+			if (repo.count() != sections.length)
+			{
+				sectionDbMismatch = "upsert changed row count";
+				return;
+			}
+			sectionDbSummary = "sections=" + sections.length + " " + summary;
+		}
+		catch (Throwable t)
+		{
+			sectionDbMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
+		}
+		finally
+		{
+			deleteDbFiles(dbFile);
+		}
 	}
 	private static void checkParentTest(String label, ParentTestData data, ParentGpuBuffers gpu)
 	{
