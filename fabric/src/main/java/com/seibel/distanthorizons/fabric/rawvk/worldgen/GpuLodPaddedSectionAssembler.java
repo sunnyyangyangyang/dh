@@ -179,6 +179,9 @@ public final class GpuLodPaddedSectionAssembler
 		words[GpuLodSection.H_TOTAL_WORDS] = totalWords;
 		words[GpuLodSection.H_GEN_STEP] = GpuLodSection.genStep(center);
 		words[GpuLodSection.H_COMPRESSION_MODE] = GpuLodSection.compressionMode(center);
+		int neighborMask = 0;
+		for (int i = 0; i < 8; i++) { if (usable[i]) neighborMask |= 1 << i; }
+		words[GpuLodPaddedSection.H_NEIGHBOR_MASK] = neighborMask;
 		System.arraycopy(blockFlagsOut, 0, words, blockFlagsOffset, blockFlagsOut.length);
 		RawChunkPayloadWriter.writeStrings(words, blockStringsOffset, blockKeysOut);
 		RawChunkPayloadWriter.writeStrings(words, biomeStringsOffset, biomeKeysOut);

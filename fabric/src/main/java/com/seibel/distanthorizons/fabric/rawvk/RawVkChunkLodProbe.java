@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
+import com.seibel.distanthorizons.api.enums.config.EDhApiBlocksToAvoid;
 import com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode;
 import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
 import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
@@ -40,6 +41,7 @@ import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionBlob;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionChildUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodPaddedSection;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodPaddedSectionAssembler;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodRenderColumns;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionRepo;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionParentUpdater;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
@@ -140,6 +142,24 @@ public final class RawVkChunkLodProbe
 	private static String attributeSummary = null;
 	private static String renderMismatch = null;
 	private static String renderSummary = null;
+	private static final String RENDER_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/render_transform.spv";
+	private static long renderPipeline = 0L;
+	private static int[] renderGpuPadded = null;
+	private static int[] renderGpuBlockWords = null;
+	private static int[] renderGpuTintWords = null;
+	private static int[] renderGpuParams = null;
+	private static int[] renderGpuExpected = null;
+	private static String gpuRenderSummary = null;
+	private static RawVkHostBuffer renderInputBuffer = null;
+	private static RawVkHostBuffer renderBlockBuffer = null;
+	private static RawVkHostBuffer renderTintBuffer = null;
+	private static RawVkHostBuffer renderParamBuffer = null;
+	private static RawVkHostBuffer renderOutputBuffer = null;
+	private static int renderInputHandle = -1;
+	private static int renderBlockHandle = -1;
+	private static int renderTintHandle = -1;
+	private static int renderParamHandle = -1;
+	private static int renderOutputHandle = -1;
 
 	private RawVkChunkLodProbe() { }
 
@@ -381,7 +401,7 @@ public final class RawVkChunkLodProbe
 	private static void uploadAndDispatch(VulkanDevice device, VkPhysicalDevice physicalDevice)
 	{
 		VkDevice vk = device.vkDevice();
-		resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0, 64, 0);
+		resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0, 128, 0);
 		for (int i = 0; i < 2; i++)
 		{
 			int[] payload = payloads[i];
@@ -447,10 +467,32 @@ public final class RawVkChunkLodProbe
 		{
 			childGpu[i] = createChildGpuBuffers(vk, physicalDevice, childTests[i]);
 		}
+		if (renderGpuExpected != null)
+		{
+			renderInputBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) renderGpuPadded.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(renderInputBuffer.mappedPointer(), renderGpuPadded);
+			renderBlockBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) renderGpuBlockWords.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(renderBlockBuffer.mappedPointer(), renderGpuBlockWords);
+			renderTintBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) renderGpuTintWords.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(renderTintBuffer.mappedPointer(), renderGpuTintWords);
+			renderParamBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) renderGpuParams.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			copyInts(renderParamBuffer.mappedPointer(), renderGpuParams);
+			renderOutputBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) renderGpuExpected.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			MemoryUtil.memSet(renderOutputBuffer.mappedPointer(), 0, renderOutputBuffer.size());
+			renderInputHandle = resourceHeap.createStorageBuffer(vk, renderInputBuffer.deviceAddress(), renderInputBuffer.size());
+			renderBlockHandle = resourceHeap.createStorageBuffer(vk, renderBlockBuffer.deviceAddress(), renderBlockBuffer.size());
+			renderTintHandle = resourceHeap.createStorageBuffer(vk, renderTintBuffer.deviceAddress(), renderTintBuffer.size());
+			renderParamHandle = resourceHeap.createStorageBuffer(vk, renderParamBuffer.deviceAddress(), renderParamBuffer.size());
+			renderOutputHandle = resourceHeap.createStorageBuffer(vk, renderOutputBuffer.deviceAddress(), renderOutputBuffer.size());
+		}
 		pipeline = createComputePipeline(vk, SHADER_SPV);
 		sectionPipeline = createComputePipeline(vk, SECTION_SHADER_SPV);
 		parentPipeline = createComputePipeline(vk, PARENT_SHADER_SPV);
 		childPipeline = createComputePipeline(vk, CHILD_SHADER_SPV);
+		if (renderGpuExpected != null)
+		{
+			renderPipeline = createComputePipeline(vk, RENDER_SHADER_SPV);
+		}
 		Object encoder = device.createCommandEncoder();
 		VkCommandBuffer cmd = ((MixinVulkanCommandEncoderAccessor) encoder).rawvk$currentCommandBuffer();
 		if (cmd == null)
@@ -516,6 +558,27 @@ public final class RawVkChunkLodProbe
 		for (int i = 0; i < childTests.length; i++)
 		{
 			recordChildUpdate(cmd, childGpu[i], childTests[i]);
+		}
+		if (renderPipeline != 0L)
+		{
+			try (MemoryStack stack = MemoryStack.stackPush())
+			{
+				resourceHeap.bindResource(cmd, stack);
+				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, renderPipeline);
+				ByteBuffer push = stack.malloc(48).order(ByteOrder.nativeOrder());
+				RawVkPushData.putHandle(push, 0, renderInputHandle);
+				RawVkPushData.putHandle(push, 8, renderBlockHandle);
+				RawVkPushData.putHandle(push, 16, renderTintHandle);
+				RawVkPushData.putHandle(push, 24, renderOutputHandle);
+				RawVkPushData.putHandle(push, 32, renderParamHandle);
+				push.putInt(40, 0);
+				push.putInt(44, 0);
+				push.position(48);
+				push.flip();
+				RawVkPushData.push(cmd, push, stack);
+				VK12.vkCmdDispatch(cmd, GpuLodRenderColumns.WIDTH, GpuLodRenderColumns.WIDTH, 1);
+			}
+			computeBarrier(cmd);
 		}
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
@@ -641,6 +704,49 @@ public final class RawVkChunkLodProbe
 			else if (renderSummary != null)
 			{
 				LOGGER.info("[rawvk] chunk LOD render transform PASS " + renderSummary);
+			}
+			if (renderOutputBuffer != null && renderGpuExpected != null)
+			{
+				int[] actual = new int[renderGpuExpected.length];
+				readInts(renderOutputBuffer.mappedPointer(), actual);
+				int mismatchCount = 0;
+				StringBuilder detail = new StringBuilder();
+				int maxSlices = renderGpuExpected[GpuLodRenderColumns.H_VERTICAL_SLICES];
+				int pointsBase = renderGpuExpected[GpuLodRenderColumns.H_POINTS_OFFSET];
+				for (int i = 0; i < renderGpuExpected.length; i++)
+				{
+					if (renderGpuExpected[i] == actual[i]) { continue; }
+					mismatchCount++;
+					if (mismatchCount <= 6)
+					{
+						String where;
+						if (i < 32) { where = "header[" + i + "]"; }
+						else if (i < pointsBase)
+						{
+							int rel = i - 32;
+							int col = rel / 4;
+							where = "col(" + (col % GpuLodRenderColumns.WIDTH) + "," + (col / GpuLodRenderColumns.WIDTH) + ").w" + (rel % 4);
+						}
+						else
+						{
+							int rel = i - pointsBase;
+							int col = rel / (maxSlices * 4);
+							int rem = rel % (maxSlices * 4);
+							where = "pt(" + (col % GpuLodRenderColumns.WIDTH) + "," + (col / GpuLodRenderColumns.WIDTH) + ").s" + (rem / 4) + ".w" + (rem % 4);
+						}
+						detail.append(where).append(" exp=0x").append(Integer.toHexString(renderGpuExpected[i]))
+								.append(" act=0x").append(Integer.toHexString(actual[i])).append("; ");
+					}
+				}
+				if (mismatchCount > 0)
+				{
+					failed = true;
+					LOGGER.error("[rawvk] chunk LOD GPU render transform FAIL: words=" + mismatchCount + " " + detail);
+				}
+				else
+				{
+					LOGGER.info("[rawvk] chunk LOD GPU render transform PASS " + gpuRenderSummary);
+				}
 			}
 			if (lodMismatch != null)
 			{
@@ -2518,12 +2624,116 @@ public final class RawVkChunkLodProbe
 			}
 			renderSummary = "slices=" + maxSlices + " points=" + pointCount + " palette=" + ref.getPaletteSize()
 					+ " setIds=" + ref.hasSetIds();
+			prepareGpuRenderTest(level, renderDefinition, table, section, ref);
 		}
 		catch (Throwable t)
 		{
 			renderMismatch = "exception " + t.getClass().getSimpleName() + ": " + t.getMessage();
 			LOGGER.error("[rawvk] render transform exception", t);
 		}
+	}
+
+	private static void prepareGpuRenderTest(IClientLevelWrapper level, AbstractDhApiRenderDefinition renderDefinition,
+			GpuTerrainAttributeTables table, int[] section, ColumnRenderSource ref)
+	{
+		int maxSlices = ref.maxVerticalSliceCount;
+		int detail = GpuLodSection.detail(section);
+		int sectionX = GpuLodSection.sectionX(section);
+		int sectionZ = GpuLodSection.sectionZ(section);
+		int minY = level.getMinHeight();
+		int height = GpuLodSection.height(section);
+		boolean modelsDrawn = BlockRenderRegistry.modelsDrawnAtDetailLevel((byte) detail, renderDefinition);
+		boolean caveCulling = Config.Client.Advanced.Graphics.Culling.enableCaveCulling.get()
+				&& !level.hasCeiling() && !level.getDimensionType().isTheEnd();
+		boolean ignoreNonColliding = Config.Client.Advanced.Graphics.Culling.blocksToIgnore.get() == EDhApiBlocksToAvoid.NON_COLLIDING;
+		boolean colorBelow = Config.Client.Advanced.Graphics.Culling.tintWithAvoidedBlocks.get();
+		int radius = Config.Client.Advanced.Graphics.Quality.lodBiomeBlending.get();
+		int caveCullMaxY = Config.Client.Advanced.Graphics.Culling.caveCullingHeight.get() - minY;
+		int cfgFlags = (caveCulling ? 1 : 0)
+				| (ignoreNonColliding ? 2 : 0)
+				| (colorBelow ? 4 : 0)
+				| (modelsDrawn ? 8 : 0)
+				| (ref.hasSetIds() ? 16 : 0)
+				| (ref.usesTextures() ? 32 : 0);
+		GpuLodPaddedSectionAssembler.Result paddedResult = GpuLodPaddedSectionAssembler.assemble(
+				section, null, null, null, null, null, null, null, null);
+		int[] padded = paddedResult.words;
+		GpuTerrainAttributeTables.GpuTables gpuTables = table.packGpu();
+		int[] params = new int[16];
+		params[0] = detail;
+		params[1] = sectionX;
+		params[2] = sectionZ;
+		params[3] = minY;
+		params[4] = height;
+		params[5] = maxSlices;
+		params[6] = table.biomeCount();
+		params[7] = table.blockCount();
+		params[8] = radius;
+		params[9] = caveCullMaxY;
+		params[10] = cfgFlags;
+		params[11] = 0;
+		int[] expected = new int[GpuLodRenderColumns.wordsFor(maxSlices)];
+		boolean sectionEmpty = GpuLodSection.hasFlag(section, GpuLodSection.FLAG_EMPTY);
+		expected[GpuLodRenderColumns.H_MAGIC] = GpuLodRenderColumns.MAGIC;
+		expected[GpuLodRenderColumns.H_VERSION] = GpuLodRenderColumns.VERSION;
+		int headerFlags = (sectionEmpty ? GpuLodRenderColumns.FLAG_EMPTY : 0)
+				| (ref.hasSetIds() ? GpuLodRenderColumns.FLAG_HAS_SET_IDS : 0)
+				| (ref.usesTextures() ? GpuLodRenderColumns.FLAG_USES_TEXTURES : 0)
+				| (modelsDrawn ? GpuLodRenderColumns.FLAG_MODELS_DRAWN : 0);
+		expected[GpuLodRenderColumns.H_FLAGS] = headerFlags;
+		expected[GpuLodRenderColumns.H_DETAIL] = detail;
+		expected[GpuLodRenderColumns.H_SECTION_X] = sectionX;
+		expected[GpuLodRenderColumns.H_SECTION_Z] = sectionZ;
+		expected[GpuLodRenderColumns.H_MIN_Y] = minY;
+		expected[GpuLodRenderColumns.H_HEIGHT] = height;
+		expected[GpuLodRenderColumns.H_WIDTH] = GpuLodRenderColumns.WIDTH;
+		expected[GpuLodRenderColumns.H_COLUMN_COUNT] = GpuLodRenderColumns.COLUMN_COUNT;
+		expected[GpuLodRenderColumns.H_VERTICAL_SLICES] = maxSlices;
+		expected[GpuLodRenderColumns.H_TOTAL_WORDS] = expected.length;
+		expected[GpuLodRenderColumns.H_COLUMN_TABLE_OFFSET] = GpuLodRenderColumns.HEADER_WORDS;
+		int pointsOffset = GpuLodRenderColumns.HEADER_WORDS + GpuLodRenderColumns.COLUMN_COUNT * GpuLodRenderColumns.COLUMN_TABLE_WORDS;
+		expected[GpuLodRenderColumns.H_POINTS_OFFSET] = pointsOffset;
+		int pointCount = 0;
+		if (!sectionEmpty)
+		{
+			for (int x = 0; x < ColumnRenderSource.WIDTH; x++)
+			{
+				for (int z = 0; z < ColumnRenderSource.WIDTH; z++)
+				{
+					int gx = x + 1;
+					int gz = z + 1;
+					int colIdx = GpuLodRenderColumns.columnIndex(gx, gz);
+					int cbase = GpuLodRenderColumns.HEADER_WORDS + colIdx * GpuLodRenderColumns.COLUMN_TABLE_WORDS;
+					long voidData = ref.voidRenderDataContainer.getLong(x * ColumnRenderSource.WIDTH + z);
+					expected[cbase] = (int) voidData;
+					expected[cbase + 1] = (int) (voidData >>> 32);
+					expected[cbase + 2] = 1 | (ref.columnDrawsModels(x, z) ? 2 : 0);
+					for (int i = 0; i < maxSlices; i++)
+					{
+						int p = pointsOffset + (colIdx * maxSlices + i) * 4;
+						long data = ref.getDataPoint(x, z, i);
+						expected[p] = (int) data;
+						expected[p + 1] = (int) (data >>> 32);
+						if (data != 0 && !RenderDataPointUtil.hasZeroHeight(data))
+						{
+							int pal = ref.getDataPointPaletteIndex(x, z, i);
+							expected[p + 2] = ref.getPaletteBlockId(pal);
+							expected[p + 3] = (ref.getPaletteSetId(pal) & 0xFFFF)
+									| ((ref.getDataPointFluidAmount(x, z, i) & 0xF) << 16)
+									| (ref.isDataPointWaterlogged(x, z, i) ? (1 << 20) : 0);
+							pointCount++;
+						}
+					}
+				}
+			}
+		}
+		renderGpuPadded = padded;
+		renderGpuBlockWords = gpuTables.blockWords;
+		renderGpuTintWords = gpuTables.tintWords;
+		renderGpuParams = params;
+		renderGpuExpected = expected;
+		gpuRenderSummary = "slices=" + maxSlices + " centerCols=4096 points=" + pointCount
+				+ " padWords=" + padded.length + " gpuBlocks=" + gpuTables.blockCount + " biomes=" + gpuTables.biomeCount;
 	}
 
 	private static HashSet<IBlockStateWrapper> getProbeSnowSet(IClientLevelWrapper level, IWrapperFactory factory)
@@ -2614,6 +2824,11 @@ public final class RawVkChunkLodProbe
 				VK12.vkDestroyPipeline(vk, childPipeline, null);
 				childPipeline = 0L;
 			}
+			if (renderPipeline != 0L)
+			{
+				VK12.vkDestroyPipeline(vk, renderPipeline, null);
+				renderPipeline = 0L;
+			}
 			if (resourceHeap != null)
 			{
 				resourceHeap.destroy(vk);
@@ -2636,6 +2851,11 @@ public final class RawVkChunkLodProbe
 			if (sectionScratchBuffer != null) { sectionScratchBuffer.destroy(); sectionScratchBuffer = null; }
 			if (sectionOutputBuffer != null) { sectionOutputBuffer.destroy(); sectionOutputBuffer = null; }
 			if (sectionMetaBuffer != null) { sectionMetaBuffer.destroy(); sectionMetaBuffer = null; }
+			if (renderInputBuffer != null) { renderInputBuffer.destroy(); renderInputBuffer = null; }
+			if (renderBlockBuffer != null) { renderBlockBuffer.destroy(); renderBlockBuffer = null; }
+			if (renderTintBuffer != null) { renderTintBuffer.destroy(); renderTintBuffer = null; }
+			if (renderParamBuffer != null) { renderParamBuffer.destroy(); renderParamBuffer = null; }
+			if (renderOutputBuffer != null) { renderOutputBuffer.destroy(); renderOutputBuffer = null; }
 			if (realParentGpu != null) { destroyParentGpuBuffers(realParentGpu); realParentGpu = null; }
 			if (syntheticParentGpu != null) { destroyParentGpuBuffers(syntheticParentGpu); syntheticParentGpu = null; }
 			if (childGpu != null)

@@ -10,6 +10,8 @@ public final class GpuLodPaddedSection
 	public static final int HEADER_WORDS = GpuLodSection.HEADER_WORDS;
 	public static final int WIDTH = 66;
 	public static final int COLUMN_COUNT = WIDTH * WIDTH;
+	/** Header word (in the shared GLS1 header layout) holding usable-neighbor bits (W,E,N,S,NW,NE,SW,SE). */
+	public static final int H_NEIGHBOR_MASK = 20;
 
 	public static boolean isPadded(int[] words)
 	{

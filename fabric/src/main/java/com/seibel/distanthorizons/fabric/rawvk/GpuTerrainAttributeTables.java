@@ -297,6 +297,68 @@ public final class GpuTerrainAttributeTables
 		}
 	}
 
+	//====================//
+	// GPU table packing  //
+	//====================//
+
+	public static final int GPU_BLOCK_WORDS = 8;
+	public static final int GPU_FLAGS_USES_MODEL = 1 << 8;
+	public static final int GPU_FLAGS_API_OVERRIDE = 1 << 9;
+	public static final int GPU_FLAGS_NEEDS_POST_TINT = 1 << 10;
+	public static final int GPU_FLAGS_WATERLOGGED = 1 << 11;
+
+	public static final class GpuTables
+	{
+		/** 8 words per block reference; the water reference is appended at index blockCount. */
+		public final int[] blockWords;
+		/** biomeCount tint words per block reference (water appended at index blockCount). */
+		public final int[] tintWords;
+		public final int blockCount;
+		public final int biomeCount;
+		public final int waterIndex;
+
+		GpuTables(int[] blockWords, int[] tintWords, int blockCount, int biomeCount, int waterIndex)
+		{
+			this.blockWords = blockWords;
+			this.tintWords = tintWords;
+			this.blockCount = blockCount;
+			this.biomeCount = biomeCount;
+			this.waterIndex = waterIndex;
+		}
+	}
+
+	public GpuTables packGpu()
+	{
+		int waterIndex = this.blocks.length;
+		int refCount = waterIndex + 1;
+		int[] blockWords = new int[refCount * GPU_BLOCK_WORDS];
+		int[] tintWords = new int[refCount * this.biomeKeys.length];
+		for (int i = 0; i < refCount; i++)
+		{
+			BlockAttributes a = (i == waterIndex) ? this.water : this.blocks[i];
+			int base = i * GPU_BLOCK_WORDS;
+			if (a == null) { continue; }
+			blockWords[base] = a.flags;
+			blockWords[base + 1] = a.opacity;
+			blockWords[base + 2] = a.materialId;
+			blockWords[base + 3] = (a.fluidAmount & 0xFF)
+					| (a.usesModel ? GPU_FLAGS_USES_MODEL : 0)
+					| (a.apiColorOverride ? GPU_FLAGS_API_OVERRIDE : 0)
+					| (a.needsPostTint ? GPU_FLAGS_NEEDS_POST_TINT : 0)
+					| ((a.flags & F_WATERLOGGED) != 0 ? GPU_FLAGS_WATERLOGGED : 0);
+			blockWords[base + 4] = a.setId & 0xFFFF;
+			blockWords[base + 5] = a.blockId;
+			blockWords[base + 6] = a.baseColor;
+			blockWords[base + 7] = a.fullFaceMask;
+			int tintBase = i * this.biomeKeys.length;
+			for (int b = 0; b < this.biomeKeys.length; b++)
+			{
+				tintWords[tintBase + b] = (a.tintColors != null && b < a.tintColors.length) ? a.tintColors[b] : TINT_INVALID;
+			}
+		}
+		return new GpuTables(blockWords, tintWords, waterIndex, this.biomeKeys.length, waterIndex);
+	}
+
 	public int blockCount() { return this.blocks.length; }
 	public BlockAttributes block(int index) { return this.blocks[index]; }
 	public Integer blockIndex(String key) { return this.blockIndexByKey.get(key); }
