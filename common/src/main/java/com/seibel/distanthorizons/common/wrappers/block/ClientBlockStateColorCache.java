@@ -736,9 +736,7 @@ public class ClientBlockStateColorCache
 	//===============//
 	//region
 	
-	public int getColor(
-		BiomeWrapper biomeWrapper, FullDataSourceV2 fullDataSource, DhBlockPos blockPos,
-		boolean allowApiOverride)
+	public int getTintColor(BiomeWrapper biomeWrapper, FullDataSourceV2 fullDataSource, DhBlockPos blockPos)
 	{
 		// only get the tint if the block needs to be tinted
 		int tintColor = ClientBlockStateColorCache.INVALID_COLOR;
@@ -748,7 +746,7 @@ public class ClientBlockStateColorCache
 			// don't try tinting blocks that don't support our method of tint getting
 			if (BROKEN_BLOCK_STATES.contains(this.blockState))
 			{
-				return this.baseColor;
+				return ClientBlockStateColorCache.INVALID_COLOR;
 			}
 			
 			
@@ -910,6 +908,19 @@ public class ClientBlockStateColorCache
 			}
 		}
 		
+		return tintColor;
+	}
+	
+	public int getColor(
+		BiomeWrapper biomeWrapper, FullDataSourceV2 fullDataSource, DhBlockPos blockPos,
+		boolean allowApiOverride)
+	{
+		// broken blocks skip tinting (and the API override) entirely
+		if (this.needPostTinting && BROKEN_BLOCK_STATES.contains(this.blockState))
+		{
+			return this.baseColor;
+		}
+		int tintColor = this.getTintColor(biomeWrapper, fullDataSource, blockPos);
 		
 		int returnColor;
 		if (tintColor != ClientBlockStateColorCache.INVALID_COLOR)
@@ -944,6 +955,9 @@ public class ClientBlockStateColorCache
 		
 		return returnColor;
 	}
+	
+	/** @return the block's un-tinted base color (ARGB). */
+	public int getBaseColor() { return this.baseColor; }
 	
 	public boolean getNeedPostTinting() { return this.needPostTinting; }
 	

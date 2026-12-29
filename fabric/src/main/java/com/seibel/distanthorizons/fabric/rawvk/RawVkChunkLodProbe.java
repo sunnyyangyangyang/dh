@@ -18,6 +18,7 @@ import com.seibel.distanthorizons.core.generation.DhLightingEngine;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
+import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPosMutable;
 import com.seibel.distanthorizons.core.util.FullDataPointUtil;
 import com.seibel.distanthorizons.core.util.LodUtil;
 import com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory;
@@ -2348,8 +2349,52 @@ public final class RawVkChunkLodProbe
 					return;
 				}
 			}
+			// color parity against the transformer's level.getBlockColor (incl. biome smoothing)
+			FullDataSourceV2 ds = sectionToFullDataSource(section, level);
+			int sectionDetail = GpuLodSection.detail(section);
+			int colorRadius = Config.Client.Advanced.Graphics.Quality.lodBiomeBlending.get();
+			int baseX = DhSectionPos.getMinCornerBlockX(ds.getPos());
+			int baseZ = DhSectionPos.getMinCornerBlockZ(ds.getPos());
+			int minHeight = level.getMinHeight();
+			int pointsChecked = 0;
+			int tintPoints = 0;
+			HashSet<Integer> colorBlocks = new HashSet<>();
+			DhBlockPosMutable colorPos = new DhBlockPosMutable();
+			for (int c = 0; c < GpuLodSection.COLUMN_COUNT; c++)
+			{
+				int cx = c & 63;
+				int cz = c >>> 6;
+				int count = GpuLodSection.columnCount(section, c);
+				int start = GpuLodSection.columnPointStart(section, c);
+				for (int p = 0; p < count; p++)
+				{
+					int word0 = section[start + p * 2];
+					int word1 = section[start + p * 2 + 1];
+					int blockIdx = word0 & 0xFFFF;
+					if ((table.block(blockIdx).flags & GpuTerrainAttributeTables.F_AIR) != 0) { continue; }
+					int biomeIdx = (word0 >>> 16) & 0xFFFF;
+					int topYRel = ((word1 >>> 12) & 0xFFF) + (word1 & 0xFFF);
+					colorPos.setX(baseX + (cx << sectionDetail));
+					colorPos.setY(minHeight + topYRel - 1);
+					colorPos.setZ(baseZ + (cz << sectionDetail));
+					int ref = level.getBlockColor(colorPos, table.biomeWrapper(biomeIdx), ds, table.blockWrapper(blockIdx), false);
+					int got = GpuTerrainAttributeTables.resolveColor(table, section, cx, cz, blockIdx, biomeIdx, topYRel, colorRadius);
+					if (ref != got)
+					{
+						attributeMismatch = "color mismatch col=" + cx + "," + cz + " p=" + p
+								+ " block=" + blockKeys[blockIdx] + " biome=" + biomeKeys[biomeIdx]
+								+ " ref=0x" + Integer.toHexString(ref) + " got=0x" + Integer.toHexString(got);
+						return;
+					}
+					pointsChecked++;
+					if (table.block(blockIdx).needsPostTint) { tintPoints++; }
+					colorBlocks.add(blockIdx);
+				}
+			}
 			attributeSummary = "blocks=" + blockCount + " biomes=" + biomeCount
-					+ " modelBlocks=" + modelCount + " setIds=" + setIds.size();
+					+ " modelBlocks=" + modelCount + " setIds=" + setIds.size()
+					+ " colorPoints=" + pointsChecked + " colorBlocks=" + colorBlocks.size()
+					+ " tintPoints=" + tintPoints + " radius=" + colorRadius;
 		}
 		catch (Throwable t)
 		{

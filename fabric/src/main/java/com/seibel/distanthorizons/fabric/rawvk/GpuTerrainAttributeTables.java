@@ -1,14 +1,22 @@
 package com.seibel.distanthorizons.fabric.rawvk;
 
 import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
+import com.seibel.distanthorizons.common.wrappers.block.BiomeWrapper;
+import com.seibel.distanthorizons.common.wrappers.block.BlockStateWrapper;
+import com.seibel.distanthorizons.common.wrappers.block.ClientBlockStateColorCache;
+import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.dataObjects.render.textures.BlockRenderRegistry;
 import com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector;
+import com.seibel.distanthorizons.core.pos.DhSectionPos;
+import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPos;
 import com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory;
 import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IBiomeWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper;
+import com.seibel.distanthorizons.coreapi.util.ColorUtil;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
 import java.io.IOException;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 
@@ -26,6 +34,7 @@ public final class GpuTerrainAttributeTables
 	public static final int F_SNOW = 256;
 	public static final int F_WATER_SURFACE = 512;
 	public static final int F_WATER_SUBSURFACE = 1024;
+	public static final int TINT_INVALID = ClientBlockStateColorCache.INVALID_COLOR;
 
 	private static HashSet<IBlockStateWrapper> snowLayerBlockStates = null;
 
@@ -41,9 +50,13 @@ public final class GpuTerrainAttributeTables
 		public final boolean needsPostTint;
 		public final short setId;
 		public final int blockId;
+		public final int baseColor;
+		/** Per-biome tint color ({@link #TINT_INVALID} when the biome tint doesn't resolve). Only valid when {@link #needsPostTint} is set. */
+		public final int[] tintColors;
 
 		BlockAttributes(String key, int flags, int opacity, int materialId, int fluidAmount,
-				boolean usesModel, boolean apiColorOverride, boolean needsPostTint, short setId, int blockId)
+				boolean usesModel, boolean apiColorOverride, boolean needsPostTint, short setId, int blockId,
+				int baseColor, int[] tintColors)
 		{
 			this.key = key;
 			this.flags = flags;
@@ -55,6 +68,8 @@ public final class GpuTerrainAttributeTables
 			this.needsPostTint = needsPostTint;
 			this.setId = setId;
 			this.blockId = blockId;
+			this.baseColor = baseColor;
+			this.tintColors = tintColors;
 		}
 	}
 
@@ -72,11 +87,21 @@ public final class GpuTerrainAttributeTables
 		this.levelWrapper = levelWrapper;
 		this.renderDefinition = renderDefinition;
 		IWrapperFactory factory = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
+		this.biomeKeys = biomeKeys.clone();
+		this.biomeWrappers = new IBiomeWrapper[biomeKeys.length];
+		for (int i = 0; i < biomeKeys.length; i++)
+		{
+			this.biomeWrappers[i] = factory.deserializeBiomeWrapper(biomeKeys[i], levelWrapper);
+		}
 		HashSet<IBlockStateWrapper> snow = getOrCreateSnowLayerBlockStates(levelWrapper, factory);
 		var blockStatesToIgnore = factory.getRendererIgnoredBlocks(levelWrapper);
 		var caveBlockStatesToIgnore = factory.getRendererIgnoredCaveBlocks(levelWrapper);
 		var waterSurface = factory.getWaterSurfaceReplacementBlocks(levelWrapper);
 		var waterSubsurface = factory.getWaterSubsurfaceReplacementBlocks(levelWrapper);
+		// wide detail (1<<3 = 8 blocks per column > max biome-blending radius) disables
+		// smoothing so getTintColor returns the per-(block,biome) resolver color.
+		FullDataSourceV2 wideSource = FullDataSourceV2.createEmpty(
+				DhSectionPos.encode((byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + 3), 0, 0));
 		this.blocks = new BlockAttributes[blockKeys.length];
 		this.blockWrappers = new IBlockStateWrapper[blockKeys.length];
 		this.blockIndexByKey = new HashMap<>();
@@ -101,17 +126,118 @@ public final class GpuTerrainAttributeTables
 			boolean apiOverride = !air && block.allowApiColorOverride();
 			boolean needsPostTint = !air && levelWrapper.getBlockNeedsPostTinting(block);
 			int blockId = air ? 0 : renderDefinition.getBlockId(block);
+			int baseColor = 0;
+			int[] tintColors = new int[biomeKeys.length];
+			Arrays.fill(tintColors, TINT_INVALID);
+			if (!air)
+			{
+				ClientBlockStateColorCache colorCache = new ClientBlockStateColorCache(
+						((BlockStateWrapper) block).blockState, levelWrapper);
+				baseColor = colorCache.getBaseColor();
+				if (needsPostTint)
+				{
+					for (int bi = 0; bi < biomeKeys.length; bi++)
+					{
+						try
+						{
+							tintColors[bi] = colorCache.getTintColor((BiomeWrapper) biomeWrappers[bi], wideSource, DhBlockPos.ZERO);
+						}
+						catch (Throwable t)
+						{
+							tintColors[bi] = TINT_INVALID;
+						}
+					}
+				}
+			}
 			this.blocks[i] = new BlockAttributes(blockKeys[i], flags, block.getOpacity(), block.getMaterialId(),
-					block.getFluidAmount(), usesModel, apiOverride, needsPostTint, setId, blockId);
+					block.getFluidAmount(), usesModel, apiOverride, needsPostTint, setId, blockId,
+					baseColor, tintColors);
 			this.blockWrappers[i] = block;
 			this.blockIndexByKey.put(blockKeys[i], i);
 		}
-		this.biomeKeys = biomeKeys.clone();
-		this.biomeWrappers = new IBiomeWrapper[biomeKeys.length];
-		for (int i = 0; i < biomeKeys.length; i++)
+	}
+
+	/**
+	 * CPU reference for the GPU block-color rule: base color, per-biome tint, and the
+	 * 'fullDataSource.getDataPointAtRelPos' biome smoothing used by AbstractDhTintGetter.
+	 *
+	 * @param topYRel top of the full-data point relative to the section min Y
+	 */
+	public static int resolveColor(GpuTerrainAttributeTables table, int[] section, int colX, int colZ,
+			int blockIndex, int biomeIndex, int topYRel, int smoothingRadius)
+	{
+		BlockAttributes block = table.blocks[blockIndex];
+		if (!block.needsPostTint)
 		{
-			this.biomeWrappers[i] = factory.deserializeBiomeWrapper(biomeKeys[i], levelWrapper);
+			return block.baseColor;
 		}
+		int detail = GpuLodSection.detail(section);
+		int blockWidth = 1 << detail;
+		int tint;
+		if (smoothingRadius <= 0 || blockWidth > smoothingRadius)
+		{
+			tint = block.tintColors[biomeIndex];
+		}
+		else
+		{
+			int sectionMinX = GpuLodSection.sectionX(section) << (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + detail);
+			int sectionMinZ = GpuLodSection.sectionZ(section) << (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + detail);
+			int worldX = sectionMinX + (colX << detail);
+			int worldZ = sectionMinZ + (colZ << detail);
+			int relY = topYRel - 1;
+			int sumR = 0, sumG = 0, sumB = 0, count = 0;
+			for (int x = worldX - smoothingRadius; x <= worldX + smoothingRadius; x++)
+			{
+				int relX = (x - sectionMinX) >> detail;
+				if (relX < 0 || relX >= GpuLodSection.SECTION_WIDTH) { continue; }
+				for (int z = worldZ - smoothingRadius; z <= worldZ + smoothingRadius; z++)
+				{
+					int relZ = (z - sectionMinZ) >> detail;
+					if (relZ < 0 || relZ >= GpuLodSection.SECTION_WIDTH) { continue; }
+					int sampleBiome = biomeAt(section, relX, relZ, relY);
+					if (sampleBiome < 0) { continue; }
+					int sampleTint = block.tintColors[sampleBiome];
+					if (sampleTint == TINT_INVALID) { return block.baseColor; }
+					sumR += ColorUtil.getRed(sampleTint);
+					sumG += ColorUtil.getGreen(sampleTint);
+					sumB += ColorUtil.getBlue(sampleTint);
+					count++;
+				}
+			}
+			if (count == 0)
+			{
+				tint = block.tintColors[biomeIndex];
+			}
+			else
+			{
+				tint = ColorUtil.argbToInt(255, sumR / count, sumG / count, sumB / count);
+			}
+		}
+		if (tint == TINT_INVALID)
+		{
+			return block.baseColor;
+		}
+		return ColorUtil.multiplyARGBwithRGB(block.baseColor, tint);
+	}
+
+	/** Biome palette index of the section column point containing relY, or -1. */
+	private static int biomeAt(int[] section, int relX, int relZ, int relY)
+	{
+		int column = relX + relZ * GpuLodSection.SECTION_WIDTH;
+		int count = GpuLodSection.columnCount(section, column);
+		int start = GpuLodSection.columnPointStart(section, column);
+		for (int i = 0; i < count; i++)
+		{
+			int word0 = section[start + i * 2];
+			int word1 = section[start + i * 2 + 1];
+			int height = word1 & 0xFFF;
+			int minY = (word1 >>> 12) & 0xFFF;
+			if (minY <= relY && relY < minY + height)
+			{
+				return (word0 >>> 16) & 0xFFFF;
+			}
+		}
+		return -1;
 	}
 
 	private static HashSet<IBlockStateWrapper> getOrCreateSnowLayerBlockStates(IClientLevelWrapper levelWrapper, IWrapperFactory factory)
