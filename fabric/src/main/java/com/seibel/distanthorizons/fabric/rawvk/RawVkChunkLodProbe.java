@@ -4,6 +4,8 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper;
+import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
+import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.dataObjects.transformers.LodDataBuilder;
 import com.seibel.distanthorizons.core.generation.DhLightingEngine;
@@ -18,6 +20,8 @@ import com.seibel.distanthorizons.core.wrapperInterfaces.world.ILevelWrapper;
 import com.seibel.distanthorizons.fabric.mixins.client.MixinVulkanCommandEncoderAccessor;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumnBuilder;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuChunkColumns;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSection;
+import com.seibel.distanthorizons.fabric.rawvk.worldgen.GpuLodSectionAssembler;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayload;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadExtractor;
 import com.seibel.distanthorizons.fabric.rawvk.worldgen.RawChunkPayloadWriter;
@@ -73,6 +77,23 @@ public final class RawVkChunkLodProbe
 	private static double extractMs = 0.0;
 	private static double cpuBuildMs = 0.0;
 	private static long payloadBytes = 0L;
+	private static final String SECTION_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/section_pack.spv";
+	private static RawVkHostBuffer sectionInputBuffer = null;
+	private static RawVkHostBuffer sectionScratchBuffer = null;
+	private static RawVkHostBuffer sectionOutputBuffer = null;
+	private static RawVkHostBuffer sectionMetaBuffer = null;
+	private static int sectionInputHandle = -1;
+	private static int sectionScratchHandle = -1;
+	private static int sectionOutputHandle = -1;
+	private static int sectionMetaHandle = -1;
+	private static int[] sectionInputBase = null;
+	private static int sectionChunkScratchWords = 0;
+	private static long sectionPipeline = 0L;
+	private static int[] sectionExpected = null;
+	private static int[] sectionMeta = null;
+	private static int[][] sectionChunkPayloads = null;
+	private static int sectionHeight = 0;
+	private static int sectionPointCount = 0;
 
 	private RawVkChunkLodProbe() { }
 
@@ -141,6 +162,21 @@ public final class RawVkChunkLodProbe
 		{
 			return;
 		}
+		int sectionX = centerCx >> 2;
+		int sectionZ = centerCz >> 2;
+		LevelChunk[] sectionChunks = new LevelChunk[16];
+		for (int lz = 0; lz < 4; lz++)
+		{
+			for (int lx = 0; lx < 4; lx++)
+			{
+				LevelChunk chunk = level.getChunkSource().getChunkNow(sectionX * 4 + lx, sectionZ * 4 + lz);
+				if (chunk == null)
+				{
+					return;
+				}
+				sectionChunks[lx + lz * 4] = chunk;
+			}
+		}
 		ChunkWrapper center = null;
 		ArrayList<IChunkWrapper> nearby = new ArrayList<>(9);
 		for (int i = 0; i < 9; i++)
@@ -179,6 +215,26 @@ public final class RawVkChunkLodProbe
 		int[] cpuSyn = buildCpuExpected(payloadSyn);
 		payloads = new int[][] { payloadReal, payloadSyn };
 		expectedOutputs = new int[][] { cpuReal, cpuSyn };
+
+		int[][] sectionPayloads = new int[16][];
+		for (int ci = 0; ci < 16; ci++)
+		{
+			ChunkWrapper wrapper = new ChunkWrapper(sectionChunks[ci], levelWrapper);
+			sectionPayloads[ci] = RawChunkPayloadExtractor.extract(levelWrapper, wrapper);
+		}
+		int genStep = EDhApiWorldGenerationStep.LIGHT.value;
+		int compressionMode = Config.Common.LodBuilding.worldCompression.get().value;
+		GpuLodSectionAssembler.Result sectionResult = GpuLodSectionAssembler.assemble(sectionPayloads, genStep, compressionMode);
+		sectionChunkPayloads = sectionPayloads;
+		sectionExpected = sectionResult.words;
+		sectionHeight = sectionResult.height;
+		sectionPointCount = GpuLodSection.pointCount(sectionResult.words);
+		sectionMeta = buildSectionMeta(sectionResult.blockRemaps, sectionResult.biomeRemaps,
+				sectionResult.minY, sectionResult.height, genStep, compressionMode);
+		LOGGER.info("[rawvk] chunk LOD section prepared chunks=16 words=" + sectionResult.words.length
+				+ " points=" + sectionPointCount
+				+ " blockPalette=" + GpuLodSection.blockPaletteCount(sectionResult.words)
+				+ " biomePalette=" + GpuLodSection.biomePaletteCount(sectionResult.words));
 
 		uploadAndDispatch(device, physicalDevice);
 	}
@@ -255,7 +311,7 @@ public final class RawVkChunkLodProbe
 	private static void uploadAndDispatch(VulkanDevice device, VkPhysicalDevice physicalDevice)
 	{
 		VkDevice vk = device.vkDevice();
-		resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0, 4, 0);
+		resourceHeap = DescriptorHeap.createResource(vk, physicalDevice, 0, 8, 0);
 		for (int i = 0; i < 2; i++)
 		{
 			int[] payload = payloads[i];
@@ -271,7 +327,51 @@ public final class RawVkChunkLodProbe
 			outputHandles[i] = resourceHeap.createStorageBuffer(vk,
 					outputBuffers[i].deviceAddress(), outputBuffers[i].size());
 		}
+		sectionChunkScratchWords = GpuChunkColumns.wordsForHeight(sectionHeight);
+		sectionInputBase = new int[16];
+		int totalInputWords = 0;
+		for (int i = 0; i < 16; i++)
+		{
+			totalInputWords += sectionChunkPayloads[i].length;
+		}
+		int[] concatenated = new int[totalInputWords];
+		int inputCursor = 0;
+		for (int i = 0; i < 16; i++)
+		{
+			sectionInputBase[i] = inputCursor;
+			System.arraycopy(sectionChunkPayloads[i], 0, concatenated, inputCursor, sectionChunkPayloads[i].length);
+			inputCursor += sectionChunkPayloads[i].length;
+		}
+		sectionInputBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) totalInputWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		copyInts(sectionInputBuffer.mappedPointer(), concatenated);
+		long scratchWords = (long) sectionChunkScratchWords * 16L;
+		sectionScratchBuffer = RawVkHostBuffer.create(vk, physicalDevice, scratchWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		MemoryUtil.memSet(sectionScratchBuffer.mappedPointer(), 0, sectionScratchBuffer.size());
+		for (int i = 0; i < 16; i++)
+		{
+			int[] header = new int[GpuChunkColumns.HEADER_WORDS];
+			GpuChunkColumns.writeHeader(header, RawChunkPayload.chunkX(sectionChunkPayloads[i]), RawChunkPayload.chunkZ(sectionChunkPayloads[i]),
+					RawChunkPayload.minY(sectionChunkPayloads[i]), RawChunkPayload.height(sectionChunkPayloads[i]));
+			long ptr = sectionScratchBuffer.mappedPointer() + (long) i * sectionChunkScratchWords * 4L;
+			for (int w = 0; w < header.length; w++)
+			{
+				MemoryUtil.memPutInt(ptr + (long) w * 4L, header[w]);
+			}
+		}
+		int sectionPointsOffset = GpuLodSection.pointsOffset(sectionExpected);
+		long maxPoints = (long) GpuLodSection.COLUMN_COUNT * GpuChunkColumns.pointCapacity(sectionHeight);
+		long maxSectionWords = (long) sectionPointsOffset + maxPoints * 2L;
+		sectionOutputBuffer = RawVkHostBuffer.create(vk, physicalDevice, maxSectionWords * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		MemoryUtil.memSet(sectionOutputBuffer.mappedPointer(), 0, sectionOutputBuffer.size());
+		copyInts(sectionOutputBuffer.mappedPointer(), sectionExpected);
+		sectionMetaBuffer = RawVkHostBuffer.create(vk, physicalDevice, (long) sectionMeta.length * 4L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		copyInts(sectionMetaBuffer.mappedPointer(), sectionMeta);
+		sectionInputHandle = resourceHeap.createStorageBuffer(vk, sectionInputBuffer.deviceAddress(), sectionInputBuffer.size());
+		sectionScratchHandle = resourceHeap.createStorageBuffer(vk, sectionScratchBuffer.deviceAddress(), sectionScratchBuffer.size());
+		sectionOutputHandle = resourceHeap.createStorageBuffer(vk, sectionOutputBuffer.deviceAddress(), sectionOutputBuffer.size());
+		sectionMetaHandle = resourceHeap.createStorageBuffer(vk, sectionMetaBuffer.deviceAddress(), sectionMetaBuffer.size());
 		pipeline = createComputePipeline(vk, SHADER_SPV);
+		sectionPipeline = createComputePipeline(vk, SECTION_SHADER_SPV);
 		Object encoder = device.createCommandEncoder();
 		VkCommandBuffer cmd = ((MixinVulkanCommandEncoderAccessor) encoder).rawvk$currentCommandBuffer();
 		if (cmd == null)
@@ -297,6 +397,40 @@ public final class RawVkChunkLodProbe
 				RawVkPushData.push(cmd, push, stack);
 				VK12.vkCmdDispatch(cmd, 1, 1, 1);
 			}
+			for (int i = 0; i < 16; i++)
+			{
+				ByteBuffer push = stack.malloc(32).order(ByteOrder.nativeOrder());
+				RawVkPushData.putHandle(push, 0, sectionInputHandle);
+				RawVkPushData.putHandle(push, 8, sectionScratchHandle);
+				push.putInt(16, sectionInputBase[i]);
+				push.putInt(20, i * sectionChunkScratchWords);
+				push.putInt(24, 0);
+				push.putInt(28, 0);
+				push.position(32);
+				push.flip();
+				RawVkPushData.push(cmd, push, stack);
+				VK12.vkCmdDispatch(cmd, 1, 1, 1);
+			}
+		}
+		computeBarrier(cmd);
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			resourceHeap.bindResource(cmd, stack);
+			VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, sectionPipeline);
+			for (int pass = 0; pass < 2; pass++)
+			{
+				ByteBuffer push = stack.malloc(32).order(ByteOrder.nativeOrder());
+				RawVkPushData.putHandle(push, 0, sectionScratchHandle);
+				RawVkPushData.putHandle(push, 8, sectionOutputHandle);
+				RawVkPushData.putHandle(push, 16, sectionMetaHandle);
+				push.putInt(24, pass);
+				push.putInt(28, 0);
+				push.position(32);
+				push.flip();
+				RawVkPushData.push(cmd, push, stack);
+				VK12.vkCmdDispatch(cmd, 1, 1, 1);
+				computeBarrier(cmd);
+			}
 			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
 			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 			barrier.srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT);
@@ -307,6 +441,20 @@ public final class RawVkChunkLodProbe
 		}
 		state = 1;
 		RenderSystem.queueFencedTask(RawVkChunkLodProbe::finish);
+	}
+
+	private static void computeBarrier(VkCommandBuffer cmd)
+	{
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
+			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			barrier.srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT);
+			barrier.dstStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			barrier.dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
+			VkDependencyInfo dependency = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(barrier);
+			KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependency);
+		}
 	}
 
 	private static void finish()
@@ -329,6 +477,21 @@ public final class RawVkChunkLodProbe
 				else
 				{
 					LOGGER.info("[rawvk] chunk LOD parity PASS " + label + " words=" + expected.length);
+				}
+			}
+			if (sectionExpected != null)
+			{
+				int[] actual = new int[sectionExpected.length];
+				readInts(sectionOutputBuffer.mappedPointer(), actual);
+				String mismatch = compareSectionOutputs(sectionExpected, actual);
+				if (mismatch != null)
+				{
+					failed = true;
+					LOGGER.error("[rawvk] chunk LOD section parity FAIL: " + mismatch);
+				}
+				else
+				{
+					LOGGER.info("[rawvk] chunk LOD section parity PASS words=" + sectionExpected.length + " points=" + sectionPointCount);
 				}
 			}
 			if (lodMismatch != null)
@@ -385,6 +548,41 @@ public final class RawVkChunkLodProbe
 							+ " expected=[" + Integer.toHexString(expected[pos]) + "," + Integer.toHexString(expected[pos + 1]) + "]"
 							+ " actual=[" + Integer.toHexString(actual[pos]) + "," + Integer.toHexString(actual[pos + 1]) + "]";
 				}
+			}
+		}
+		return null;
+	}
+
+	private static String compareSectionOutputs(int[] expected, int[] actual)
+	{
+		if (expected.length != actual.length)
+		{
+			return "output length expected=" + expected.length + " actual=" + actual.length;
+		}
+		int columnTableOffset = GpuLodSection.columnTableOffset(expected);
+		int pointsOffset = GpuLodSection.pointsOffset(expected);
+		for (int i = 0; i < expected.length; i++)
+		{
+			if (expected[i] != actual[i])
+			{
+				String where;
+				if (i < GpuLodSection.HEADER_WORDS)
+				{
+					where = "header word " + i;
+				}
+				else if (i >= pointsOffset)
+				{
+					where = "point word " + (i - pointsOffset) + " (point " + ((i - pointsOffset) / 2) + ")";
+				}
+				else if (i >= columnTableOffset)
+				{
+					where = "column table word " + (i - columnTableOffset) + " (column " + ((i - columnTableOffset) / 2) + ")";
+				}
+				else
+				{
+					where = "palette word " + i;
+				}
+				return where + " expected=0x" + Integer.toHexString(expected[i]) + " actual=0x" + Integer.toHexString(actual[i]);
 			}
 		}
 		return null;
@@ -540,6 +738,41 @@ public final class RawVkChunkLodProbe
 		buffer.asIntBuffer().get(out);
 	}
 
+
+	private static int[] buildSectionMeta(int[][] blockRemaps, int[][] biomeRemaps,
+			int minY, int height, int genStep, int compressionMode)
+	{
+		int scratchWordsPerChunk = GpuChunkColumns.wordsForHeight(height);
+		int metaLength = 8 + 16 * 4;
+		for (int i = 0; i < 16; i++)
+		{
+			metaLength += blockRemaps[i].length + biomeRemaps[i].length;
+		}
+		int[] meta = new int[metaLength];
+		meta[0] = 16;
+		meta[1] = minY;
+		meta[2] = height;
+		meta[3] = genStep;
+		meta[4] = compressionMode;
+		int pos = 8 + 16 * 4;
+		for (int i = 0; i < 16; i++)
+		{
+			int entry = 8 + i * 4;
+			meta[entry] = i * scratchWordsPerChunk;
+			meta[entry + 1] = pos;
+			System.arraycopy(blockRemaps[i], 0, meta, pos, blockRemaps[i].length);
+			pos += blockRemaps[i].length;
+		}
+		for (int i = 0; i < 16; i++)
+		{
+			int entry = 8 + i * 4;
+			meta[entry + 2] = pos;
+			System.arraycopy(biomeRemaps[i], 0, meta, pos, biomeRemaps[i].length);
+			pos += biomeRemaps[i].length;
+		}
+		return meta;
+	}
+
 	private static void cleanup()
 	{
 		VulkanDevice device = RawVkRuntime.device();
@@ -550,6 +783,11 @@ public final class RawVkChunkLodProbe
 			{
 				VK12.vkDestroyPipeline(vk, pipeline, null);
 				pipeline = 0L;
+			}
+			if (sectionPipeline != 0L)
+			{
+				VK12.vkDestroyPipeline(vk, sectionPipeline, null);
+				sectionPipeline = 0L;
 			}
 			if (resourceHeap != null)
 			{
@@ -569,6 +807,10 @@ public final class RawVkChunkLodProbe
 					outputBuffers[i] = null;
 				}
 			}
+			if (sectionInputBuffer != null) { sectionInputBuffer.destroy(); sectionInputBuffer = null; }
+			if (sectionScratchBuffer != null) { sectionScratchBuffer.destroy(); sectionScratchBuffer = null; }
+			if (sectionOutputBuffer != null) { sectionOutputBuffer.destroy(); sectionOutputBuffer = null; }
+			if (sectionMetaBuffer != null) { sectionMetaBuffer.destroy(); sectionMetaBuffer = null; }
 		}
 	}
 
