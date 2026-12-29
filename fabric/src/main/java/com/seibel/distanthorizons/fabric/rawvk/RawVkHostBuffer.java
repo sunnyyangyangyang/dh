@@ -1,5 +1,7 @@
 package com.seibel.distanthorizons.fabric.rawvk;
 
+import com.seibel.distanthorizons.core.logging.DhLogger;
+import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
@@ -19,6 +21,8 @@ import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
  */
 public final class RawVkHostBuffer
 {
+	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
+	private static boolean memoryTypesLogged = false;
 	private final VkDevice vk;
 	private final long buffer;
 	private final long memory;
@@ -48,7 +52,19 @@ public final class RawVkHostBuffer
 			VkPhysicalDeviceMemoryProperties memoryProperties = VkPhysicalDeviceMemoryProperties.calloc(stack);
 			VK12.vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
 			int memoryType = findMemoryType(memoryProperties, requirements.memoryTypeBits(),
-					VK12.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK12.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+					VK12.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK12.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+					VK12.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			if (Boolean.getBoolean("rawvk.logMemoryTypes") && !memoryTypesLogged)
+			{
+				memoryTypesLogged = true;
+				StringBuilder sb = new StringBuilder("[rawvk] Vulkan memory types for host buffers (chosen=" + memoryType + "):");
+				for (int i = 0; i < memoryProperties.memoryTypeCount(); i++)
+				{
+					sb.append(" type").append(i).append("=0x").append(Integer.toHexString(memoryProperties.memoryTypes(i).propertyFlags()))
+							.append("/heap").append(memoryProperties.memoryTypes(i).heapIndex());
+				}
+				LOGGER.info(sb.toString());
+			}
 			VkMemoryAllocateInfo allocateInfo = VkMemoryAllocateInfo.calloc(stack)
 					.sType$Default()
 					.allocationSize(requirements.size())
@@ -85,8 +101,19 @@ public final class RawVkHostBuffer
 		VK12.vkFreeMemory(this.vk, this.memory, null);
 	}
 
-	private static int findMemoryType(VkPhysicalDeviceMemoryProperties properties, int typeBits, int required)
+	private static int findMemoryType(VkPhysicalDeviceMemoryProperties properties, int typeBits, int required, int preferred)
 	{
+		if (preferred != 0)
+		{
+			for (int i = 0; i < properties.memoryTypeCount(); i++)
+			{
+				int flags = properties.memoryTypes(i).propertyFlags();
+				if ((typeBits & (1 << i)) != 0 && (flags & required) == required && (flags & preferred) == preferred)
+				{
+					return i;
+				}
+			}
+		}
 		for (int i = 0; i < properties.memoryTypeCount(); i++)
 		{
 			if ((typeBits & (1 << i)) != 0 && (properties.memoryTypes(i).propertyFlags() & required) == required)

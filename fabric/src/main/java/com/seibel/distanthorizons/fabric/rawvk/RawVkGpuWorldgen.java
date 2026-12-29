@@ -27,6 +27,7 @@ import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
@@ -47,9 +48,23 @@ public final class RawVkGpuWorldgen
 	public static final int OP_LEAF = 0;
 	public static final int OP_PARENT = 1;
 	public static final int OP_CHILD = 2;
-	private static final int SLOT_COUNT = 12;
+	private static final int SLOT_COUNT = 32;
 	private static final int MAX_JOBS_PER_FRAME = SLOT_COUNT;
-	private static final int HEAP_STORAGE_BUFFERS = 128;
+	private static final int HEAP_STORAGE_BUFFERS = 224;
+	private static final int BATCH_MIN_JOBS = 24;
+	private static final long BATCH_MAX_WAIT_NANOS = 200_000_000L;
+	/** Opt-in GPU timestamp diagnostics (-Drawvk.gpuWorldgenTiming=true). */
+	private static final boolean TIMING = Boolean.getBoolean("rawvk.gpuWorldgenTiming");
+	private static final int TS_MARKS = 10;
+	private static final int TS_SLOTS = 64;
+	private static long tsQueryPool = 0L;
+	private static float tsPeriod = 1.0f;
+	private static long tsBatchCounter = 0L;
+	private static final double[] TS_SUMS = new double[TS_MARKS - 1];
+	private static long TS_BATCHES = 0L;
+	private static long TS_JOBS = 0L;
+	private static long TS_LEAF = 0L;
+	private static long TS_UPD = 0L;
 	private static final int BUF_A = 0;
 	private static final int BUF_B = 1;
 	private static final int BUF_META = 2;
@@ -71,6 +86,7 @@ public final class RawVkGpuWorldgen
 		public final int height;
 		public final int minY;
 		public final int scratchWords;
+		public final long submitNanos;
 		public final Consumer<int[]> callback;
 
 		private Job(int op, int[] inputA, int[] inputB, int[] meta, int[] seedWords,
@@ -89,6 +105,7 @@ public final class RawVkGpuWorldgen
 			this.height = height;
 			this.minY = minY;
 			this.scratchWords = scratchWords;
+			this.submitNanos = System.nanoTime();
 			this.callback = callback;
 		}
 	}
@@ -188,9 +205,21 @@ public final class RawVkGpuWorldgen
 		}
 		frameCounter++;
 		heap.reclaim(frameCounter);
-		if (READY.isEmpty())
+		Job head = READY.peek();
+		if (head == null)
 		{
 			maybeLogStats();
+			return;
+		}
+		// Batch many small sections into one command buffer so their per-stage dispatches fill the GPU.
+		// A job only waits until BATCH_MIN_JOBS are queued or the oldest job has waited BATCH_MAX_WAIT_NANOS.
+		if (READY.size() < BATCH_MIN_JOBS && System.nanoTime() - head.submitNanos < BATCH_MAX_WAIT_NANOS)
+		{
+			maybeLogStats();
+			return;
+		}
+		if (findFreeSlot() == null)
+		{
 			return;
 		}
 		Object encoder = device.createCommandEncoder();
@@ -236,9 +265,15 @@ public final class RawVkGpuWorldgen
 		{
 			heap.bindResource(cmd, stack);
 		}
+		int tsSlot = -1;
+		if (TIMING && tsQueryPool != 0L)
+		{
+			tsSlot = (int) (++tsBatchCounter % TS_SLOTS);
+			VK12.vkCmdResetQueryPool(cmd, tsQueryPool, tsSlot * TS_MARKS, TS_MARKS);
+		}
 		try
 		{
-			recordBatch(cmd, recorded);
+			recordBatch(cmd, recorded, tsSlot);
 		}
 		catch (Throwable t)
 		{
@@ -255,9 +290,35 @@ public final class RawVkGpuWorldgen
 		if (!recorded.isEmpty())
 		{
 			ArrayList<Slot> done = recorded;
-			RenderSystem.queueFencedTask(() -> finishFrame(done));
+			final int snapTsSlot = tsSlot;
+			RenderSystem.queueFencedTask(() -> finishFrame(done, snapTsSlot));
 		}
 		maybeLogStats();
+	}
+
+	private static void createTsPool(VulkanDevice device)
+	{
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			VkQueryPoolCreateInfo info = VkQueryPoolCreateInfo.calloc(stack).sType$Default()
+					.queryType(VK12.VK_QUERY_TYPE_TIMESTAMP)
+					.queryCount(TS_SLOTS * TS_MARKS);
+			var handle = stack.callocLong(1);
+			int res = VK12.vkCreateQueryPool(vk, info, null, handle);
+			if (res != VK12.VK_SUCCESS)
+			{
+				LOGGER.warn("[rawvk] GPU worldgen timestamp pool creation failed: " + res);
+				tsQueryPool = 0L;
+				return;
+			}
+			tsQueryPool = handle.get(0);
+			tsPeriod = device.getDeviceInfo().timestampPeriod();
+		}
+		catch (Throwable t)
+		{
+			LOGGER.warn("[rawvk] GPU worldgen timing disabled: " + t);
+			tsQueryPool = 0L;
+		}
 	}
 
 	private static void failJob(Job job, Throwable t)
@@ -369,8 +430,9 @@ public final class RawVkGpuWorldgen
 		}
 	}
 
-	private static void recordBatch(VkCommandBuffer cmd, ArrayList<Slot> recorded)
+	private static void recordBatch(VkCommandBuffer cmd, ArrayList<Slot> recorded, int tsSlot)
 	{
+		writeTs(cmd, tsSlot, 0);
 		ArrayList<Slot> leafSlots = new ArrayList<>();
 		ArrayList<Slot> updaterSlots = new ArrayList<>();
 		for (Slot slot : recorded)
@@ -378,11 +440,20 @@ public final class RawVkGpuWorldgen
 			if (slot.active.op == OP_LEAF) { leafSlots.add(slot); }
 			else { updaterSlots.add(slot); }
 		}
-		if (!leafSlots.isEmpty()) { recordLeafBatch(cmd, leafSlots); }
-		if (!updaterSlots.isEmpty()) { recordUpdaterBatch(cmd, updaterSlots); }
+		if (!leafSlots.isEmpty()) { recordLeafBatch(cmd, leafSlots, tsSlot); }
+		else { writeTs(cmd, tsSlot, 1); writeTs(cmd, tsSlot, 2); writeTs(cmd, tsSlot, 3); }
+		if (!updaterSlots.isEmpty()) { recordUpdaterBatch(cmd, updaterSlots, tsSlot); }
+		else { for (int m = 4; m <= 8; m++) { writeTs(cmd, tsSlot, m); } }
+		writeTs(cmd, tsSlot, 9);
 	}
 
-	private static void recordLeafBatch(VkCommandBuffer cmd, ArrayList<Slot> leafSlots)
+	private static void writeTs(VkCommandBuffer cmd, int slot, int mark)
+	{
+		if (slot < 0 || tsQueryPool == 0L) { return; }
+		KHRSynchronization2.vkCmdWriteTimestamp2KHR(cmd, RawVkGpuTimestamps.STAGE_COMPUTE, tsQueryPool, slot * TS_MARKS + mark);
+	}
+
+	private static void recordLeafBatch(VkCommandBuffer cmd, ArrayList<Slot> leafSlots, int tsSlot)
 	{
 		boolean anyChunks = false;
 		VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, chunkPipeline);
@@ -411,6 +482,7 @@ public final class RawVkGpuWorldgen
 			}
 		}
 		if (anyChunks) { computeBarrier(cmd); }
+		writeTs(cmd, tsSlot, 1);
 		VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, rebuildPipeline);
 		for (int pass = 0; pass < 2; pass++)
 		{
@@ -434,10 +506,11 @@ public final class RawVkGpuWorldgen
 				}
 			}
 			computeBarrier(cmd);
+			writeTs(cmd, tsSlot, 2 + pass);
 		}
 	}
 
-	private static void recordUpdaterBatch(VkCommandBuffer cmd, ArrayList<Slot> updaterSlots)
+	private static void recordUpdaterBatch(VkCommandBuffer cmd, ArrayList<Slot> updaterSlots, int tsSlot)
 	{
 		long boundPipeline = -1L;
 		for (int pass = 0; pass < 5; pass++)
@@ -469,12 +542,22 @@ public final class RawVkGpuWorldgen
 				else { VK12.vkCmdDispatch(cmd, 4, 4, 1); }
 			}
 			computeBarrier(cmd);
+			writeTs(cmd, tsSlot, 4 + pass);
 		}
 	}
 
 
-	private static void finishFrame(ArrayList<Slot> recorded)
+	private static void finishFrame(ArrayList<Slot> recorded, int tsSlot)
 	{
+		int leafJobs = 0;
+		int updJobs = 0;
+		for (Slot slot : recorded)
+		{
+			if (slot.active != null)
+			{
+				if (slot.active.op == OP_LEAF) { leafJobs++; } else { updJobs++; }
+			}
+		}
 		for (Slot slot : recorded)
 		{
 			Job job = slot.active;
@@ -514,14 +597,56 @@ public final class RawVkGpuWorldgen
 			try { if (job.callback != null) { job.callback.accept(result); } }
 			catch (Throwable t) { LOGGER.warn("[rawvk] GPU worldgen callback failed: " + t, t); }
 		}
+		if (TIMING) { collectTiming(tsSlot, leafJobs, updJobs); }
+	}
+
+	private static void collectTiming(int tsSlot, int leafJobs, int updJobs)
+	{
+		if (tsQueryPool == 0L || tsSlot < 0) { return; }
+		try (MemoryStack stack = MemoryStack.stackPush())
+		{
+			ByteBuffer values = stack.malloc(TS_MARKS * 8);
+			int r = VK12.vkGetQueryPoolResults(vk, tsQueryPool, tsSlot * TS_MARKS, TS_MARKS, values, 8L, VK12.VK_QUERY_RESULT_64_BIT);
+			if (r != VK12.VK_SUCCESS) { return; }
+			long prev = values.getLong(0);
+			for (int i = 1; i < TS_MARKS; i++)
+			{
+				long cur = values.getLong(i * 8);
+				long d = cur - prev;
+				if (d > 0L) { TS_SUMS[i - 1] += d * (double) tsPeriod / 1_000_000.0; }
+				prev = cur;
+			}
+			TS_BATCHES++;
+			TS_JOBS += leafJobs + updJobs;
+			TS_LEAF += leafJobs;
+			TS_UPD += updJobs;
+		}
+		catch (Throwable ignored) { }
 	}
 
 	private static void maybeLogStats()
 	{
-		if (frameCounter - lastStatsFrame < 600L) { return; }
+		if (frameCounter - lastStatsFrame < (TIMING ? 120L : 600L)) { return; }
 		lastStatsFrame = frameCounter;
 		if (SUBMITTED.get() == 0L) { return; }
 		LOGGER.info("[rawvk] GPU worldgen stats: " + statsString());
+		if (TIMING && TS_BATCHES > 0L)
+		{
+			StringBuilder sb = new StringBuilder();
+			sb.append("[rawvk] GPU worldgen timing: batches=").append(TS_BATCHES)
+					.append(" jobsPerBatch=").append(String.format("%.1f", (double) TS_JOBS / TS_BATCHES))
+					.append(" leafPerBatch=").append(String.format("%.1f", (double) TS_LEAF / TS_BATCHES))
+					.append(" updPerBatch=").append(String.format("%.1f", (double) TS_UPD / TS_BATCHES))
+					.append(" ms[leafChunks,leafScan,leafCopy,updP0,updP1,updP2,updP3,updP4]=");
+			for (int i = 0; i < TS_SUMS.length; i++)
+			{
+				if (i > 0) { sb.append(','); }
+				sb.append(String.format("%.2f", TS_SUMS[i] / TS_BATCHES));
+			}
+			LOGGER.info(sb.toString());
+			for (int i = 0; i < TS_SUMS.length; i++) { TS_SUMS[i] = 0.0; }
+			TS_BATCHES = 0L; TS_JOBS = 0L; TS_LEAF = 0L; TS_UPD = 0L;
+		}
 	}
 
 	private static boolean deviceIsCurrent(VulkanDevice device)
@@ -549,6 +674,7 @@ public final class RawVkGpuWorldgen
 			slots = new Slot[SLOT_COUNT];
 			for (int i = 0; i < SLOT_COUNT; i++) { slots[i] = new Slot(); }
 			deviceRef = device;
+			if (TIMING) { createTsPool(device); } else { tsQueryPool = 0L; }
 			frameCounter = 0L;
 			lastStatsFrame = 0L;
 			LOGGER.info("[rawvk] GPU worldgen pipeline initialized");
@@ -590,6 +716,8 @@ public final class RawVkGpuWorldgen
 		}
 		if (vk != null)
 		{
+			if (tsQueryPool != 0L) { try { VK12.vkDestroyQueryPool(vk, tsQueryPool, null); } catch (Throwable ignored) { } }
+			tsQueryPool = 0L;
 			try { if (chunkPipeline != 0L) { VK12.vkDestroyPipeline(vk, chunkPipeline, null); } } catch (Throwable ignored) { }
 			try { if (rebuildPipeline != 0L) { VK12.vkDestroyPipeline(vk, rebuildPipeline, null); } } catch (Throwable ignored) { }
 			try { if (parentPipeline != 0L) { VK12.vkDestroyPipeline(vk, parentPipeline, null); } } catch (Throwable ignored) { }

@@ -31,24 +31,28 @@ public final class GpuWorldgenManager
 	/** Test-only filter: -Drawvk.gpuWorldgenOnly=<sectionX>,<sectionZ> handles only that detail-0 section. */
 	private static final int ONLY_X;
 	private static final int ONLY_Z;
+	private static final int ONLY_RADIUS;
 	static
 	{
 		int ox = Integer.MIN_VALUE;
 		int oz = 0;
+		int radius = 0;
 		String spec = System.getProperty("rawvk.gpuWorldgenOnly", "");
 		if (!spec.isEmpty())
 		{
 			String[] parts = spec.split(",");
-			if (parts.length == 2)
+			if (parts.length >= 2)
 			{
 				ox = Integer.parseInt(parts[0].trim());
 				oz = Integer.parseInt(parts[1].trim());
+				if (parts.length >= 3) { radius = Integer.parseInt(parts[2].trim()); }
 			}
 		}
 		ONLY_X = ox;
 		ONLY_Z = oz;
+		ONLY_RADIUS = Math.max(0, radius);
 	}
-	private static final int MAX_QUEUED_GPU_JOBS = 32;
+	private static final int MAX_QUEUED_GPU_JOBS = 128;
 	private static final int MAX_REL_DETAIL = 8;
 	private static final int MAX_DOWNSAMPLE_REL_DETAIL = 6;
 
@@ -146,7 +150,7 @@ public final class GpuWorldgenManager
 		{
 			int sx = chunkWrapper.getChunkPos().getX() >> 2;
 			int sz = chunkWrapper.getChunkPos().getZ() >> 2;
-			if (sx != ONLY_X || sz != ONLY_Z)
+			if (Math.abs(sx - ONLY_X) > ONLY_RADIUS || Math.abs(sz - ONLY_Z) > ONLY_RADIUS)
 			{
 				return false;
 			}
