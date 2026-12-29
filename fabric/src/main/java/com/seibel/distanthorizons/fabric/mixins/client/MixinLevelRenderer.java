@@ -373,6 +373,7 @@ public class MixinLevelRenderer
 		// raw VK 实验探针：在 DH 自己的颜色/深度纹理上追加一个 Slang 三角形，验证互操作
 		RawVkProbe.render();
 		RawVkDebugDump.tick();
+		com.seibel.distanthorizons.fabric.rawvk.RawVkChunkLodProbe.tick();
 	}
 	
 	/**
