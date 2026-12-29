@@ -144,7 +144,7 @@ public final class RawChunkPayloadWriter
 		return Math.max(1, 32 - Integer.numberOfLeadingZeros(Math.max(1, count - 1)));
 	}
 
-	private static int stringWords(String[] keys)
+	static int stringWords(String[] keys)
 	{
 		int words = 0;
 		for (String key : keys)
@@ -155,7 +155,7 @@ public final class RawChunkPayloadWriter
 		return words;
 	}
 
-	private static void writeStrings(int[] words, int base, String[] keys)
+	static void writeStrings(int[] words, int base, String[] keys)
 	{
 		int pos = base;
 		for (String key : keys)
