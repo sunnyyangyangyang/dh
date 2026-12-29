@@ -16,6 +16,9 @@ import com.seibel.distanthorizons.core.wrapperInterfaces.chunk.IChunkWrapper;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkGpuWorldgen;
 import com.seibel.distanthorizons.fabric.rawvk.RawVkRuntime;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.DelayQueue;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -58,21 +61,41 @@ public final class GpuWorldgenManager
 
 	private static final ConcurrentHashMap<IDhLevel, LevelState> LEVELS = new ConcurrentHashMap<>();
 	private static final ConcurrentLinkedQueue<Runnable> TASKS = new ConcurrentLinkedQueue<>();
-	private static final ConcurrentLinkedQueue<Runnable> RETRY = new ConcurrentLinkedQueue<>();
+	private static final DelayQueue<DelayedTask> RETRY = new DelayQueue<>();
 	private static final Object WAKE_LOCK = new Object();
 	private static final AtomicLong PENDING_PAYLOAD_BYTES = new AtomicLong();
-	private static final Thread WORKER;
+	private static final int WORKER_COUNT = Math.max(1, Integer.getInteger("rawvk.gpuWorldgenWorkers", 4));
+	private static final long LEAF_DEBOUNCE_NANOS = 80_000_000L;
+	private static final long RETRY_DELAY_NANOS = 5_000_000L;
+	private static final Thread[] WORKERS;
 
 	static
 	{
-		Thread worker = null;
-		if (RawVkGpuWorldgen.ENABLED)
+		Thread[] workers = new Thread[RawVkGpuWorldgen.ENABLED ? WORKER_COUNT : 0];
+		for (int i = 0; i < workers.length; i++)
 		{
-			worker = new Thread(GpuWorldgenManager::workerLoop, "rawvk-gpu-worldgen");
+			Thread worker = new Thread(GpuWorldgenManager::workerLoop, "rawvk-gpu-worldgen-" + i);
 			worker.setDaemon(true);
 			worker.start();
+			workers[i] = worker;
 		}
-		WORKER = worker;
+		WORKERS = workers;
+	}
+
+	private static final class DelayedTask implements Runnable, Delayed
+	{
+		final Runnable task;
+		final long readyAtNanos;
+
+		DelayedTask(long delayNanos, Runnable task)
+		{
+			this.task = task;
+			this.readyAtNanos = System.nanoTime() + Math.max(0L, delayNanos);
+		}
+
+		@Override public long getDelay(TimeUnit unit) { return unit.convert(this.readyAtNanos - System.nanoTime(), TimeUnit.NANOSECONDS); }
+		@Override public int compareTo(Delayed other) { return Long.compare(this.readyAtNanos, ((DelayedTask) other).readyAtNanos); }
+		@Override public void run() { this.task.run(); }
 	}
 
 	private GpuWorldgenManager() { }
@@ -83,6 +106,7 @@ public final class GpuWorldgenManager
 		final int[][] payloads = new int[16][];
 		final int[] hashes = new int[16];
 		volatile boolean scheduled = false;
+		volatile long lastEnqueueNanos = 0L;
 
 		SectionPending(long pos) { this.pos = pos; }
 
@@ -198,6 +222,7 @@ public final class GpuWorldgenManager
 			delta = bytes - (old == null ? 0L : (long) old.length * 4L);
 			p.payloads[slot] = payload;
 			p.hashes[slot] = chunkHash;
+			p.lastEnqueueNanos = System.nanoTime();
 		}
 		PENDING_PAYLOAD_BYTES.addAndGet(delta);
 		scheduleLeafIfIdle(st, pos, p);
@@ -210,12 +235,24 @@ public final class GpuWorldgenManager
 			if (p.scheduled) { return; }
 			p.scheduled = true;
 		}
-		schedule(() -> startLeaf(st, pos, p));
+		scheduleDelayed(() -> startLeafDebounced(st, pos, p), LEAF_DEBOUNCE_NANOS);
+	}
+
+	/** Waits until no new chunk payload arrived for LEAF_DEBOUNCE_NANOS so a section's 16 chunks build in one leaf job. */
+	private static void startLeafDebounced(LevelState st, long pos, SectionPending p)
+	{
+		long age = System.nanoTime() - p.lastEnqueueNanos;
+		if (age < LEAF_DEBOUNCE_NANOS)
+		{
+			scheduleDelayed(() -> startLeafDebounced(st, pos, p), LEAF_DEBOUNCE_NANOS - age);
+			return;
+		}
+		startLeaf(st, pos, p);
 	}
 
 	private static void startLeaf(LevelState st, long pos, SectionPending p)
 	{
-		if (st.busy.containsKey(Long.valueOf(pos)))
+		if (st.busy.putIfAbsent(Long.valueOf(pos), Boolean.TRUE) != null)
 		{
 			retry(() -> startLeaf(st, pos, p));
 			return;
@@ -240,10 +277,13 @@ public final class GpuWorldgenManager
 				}
 			}
 			p.scheduled = false;
-			if (!any) { return; }
+			if (!any)
+			{
+				st.busy.remove(Long.valueOf(pos));
+				return;
+			}
 		}
 		PENDING_PAYLOAD_BYTES.addAndGet(-snapshotBytes);
-		st.busy.put(Long.valueOf(pos), Boolean.TRUE);
 		try
 		{
 			int[] existing = st.store.get(pos);
@@ -269,7 +309,6 @@ public final class GpuWorldgenManager
 
 	private static void finishLeaf(LevelState st, long pos, SectionPending p, int changedMask, int[] hashes, int[][] snapshotPayloads, int[] result)
 	{
-		st.busy.remove(Long.valueOf(pos));
 		if (result == null)
 		{
 			st.failed.incrementAndGet();
@@ -287,6 +326,7 @@ public final class GpuWorldgenManager
 					}
 				}
 			}
+			st.busy.remove(Long.valueOf(pos));
 			if (p.hasPayloads()) { scheduleLeafIfIdle(st, pos, p); }
 			return;
 		}
@@ -311,6 +351,7 @@ public final class GpuWorldgenManager
 		{
 			scheduleChildPhase(st, pos, result);
 		}
+		st.busy.remove(Long.valueOf(pos));
 	}
 
 	private static void propagateParent(LevelState st, long childPos, int[] childWords)
@@ -345,9 +386,9 @@ public final class GpuWorldgenManager
 
 	private static void finishParent(LevelState st, long parentPos, int[] oldParent, int offX, int offZ, int[] newParent)
 	{
-		st.busy.remove(Long.valueOf(parentPos));
 		if (newParent == null)
 		{
+			st.busy.remove(Long.valueOf(parentPos));
 			st.failed.incrementAndGet();
 			return;
 		}
@@ -379,6 +420,7 @@ public final class GpuWorldgenManager
 			st.failed.incrementAndGet();
 			LOGGER.warn("[rawvk] GPU worldgen parent save failed " + DhSectionPos.toString(parentPos) + ": " + t, t);
 		}
+		st.busy.remove(Long.valueOf(parentPos));
 	}
 
 	private static void scheduleChildPhase(LevelState st, long parentPos, int[] parentWords)
@@ -433,9 +475,9 @@ public final class GpuWorldgenManager
 
 	private static void finishChild(LevelState st, long childPos, boolean dataChanged, int[] result)
 	{
-		st.busy.remove(Long.valueOf(childPos));
 		if (result == null)
 		{
+			st.busy.remove(Long.valueOf(childPos));
 			st.failed.incrementAndGet();
 			return;
 		}
@@ -462,6 +504,7 @@ public final class GpuWorldgenManager
 			st.failed.incrementAndGet();
 			LOGGER.warn("[rawvk] GPU worldgen child save failed " + DhSectionPos.toString(childPos) + ": " + t, t);
 		}
+		st.busy.remove(Long.valueOf(childPos));
 	}
 
 	private static void clearFlagAndSave(LevelState st, long pos, int flag)
@@ -548,10 +591,15 @@ public final class GpuWorldgenManager
 		synchronized (WAKE_LOCK) { WAKE_LOCK.notifyAll(); }
 	}
 
+	private static void scheduleDelayed(Runnable task, long delayNanos)
+	{
+		RETRY.add(new DelayedTask(delayNanos, task));
+		synchronized (WAKE_LOCK) { WAKE_LOCK.notifyAll(); }
+	}
+
 	private static void retry(Runnable task)
 	{
-		RETRY.add(task);
-		synchronized (WAKE_LOCK) { WAKE_LOCK.notifyAll(); }
+		scheduleDelayed(task, RETRY_DELAY_NANOS);
 	}
 
 	private static void workerLoop()
@@ -574,7 +622,7 @@ public final class GpuWorldgenManager
 						task = RETRY.poll();
 						if (task == null)
 						{
-							try { WAKE_LOCK.wait(10L); }
+							try { WAKE_LOCK.wait(5L); }
 							catch (InterruptedException e) { return; }
 							long now = System.nanoTime();
 							if (now - lastStats > 15_000_000_000L)

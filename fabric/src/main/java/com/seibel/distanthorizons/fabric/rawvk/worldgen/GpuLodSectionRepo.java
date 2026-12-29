@@ -153,6 +153,17 @@ public final class GpuLodSectionRepo implements AutoCloseable
 
 	public LoadedSection loadRecord(int detail, int posX, int posZ) throws SQLException, IOException
 	{
+		byte compressionValue;
+		byte[] blob;
+		int expectedChecksum;
+		int minY;
+		int height;
+		byte generationStep;
+		int applyParent;
+		int applyChildren;
+		int regenerate;
+		long created;
+		long modified;
 		synchronized (this.lock)
 		{
 			String sql = "SELECT FormatVersion, MinY, Height, DataChecksum, GenerationStep, CompressionMode, Data, "
@@ -170,33 +181,41 @@ public final class GpuLodSectionRepo implements AutoCloseable
 					{
 						return null;
 					}
-					byte compressionValue = rs.getByte("CompressionMode");
-					EDhApiDataCompressionMode mode = compressionModeFromValue(compressionValue);
-					if (mode == null)
-					{
-						throw new IOException("unknown compression mode value " + (compressionValue & 0xFF));
-					}
-					byte[] blob = rs.getBytes("Data");
-					int[] words = GpuLodSectionBlob.decode(blob, mode);
-					int expectedChecksum = rs.getInt("DataChecksum");
-					if (GpuLodSectionBlob.hash(words) != expectedChecksum)
-					{
-						throw new IOException("GpuLodSection checksum mismatch");
-					}
-					if (GpuLodSection.detail(words) != detail || GpuLodSection.sectionX(words) != posX
-							|| GpuLodSection.sectionZ(words) != posZ
-							|| GpuLodSection.minY(words) != rs.getInt("MinY")
-							|| GpuLodSection.height(words) != rs.getInt("Height"))
-					{
-						throw new IOException("GpuLodSection row key/header mismatch");
-					}
-					return new LoadedSection(words, expectedChecksum, Byte.toUnsignedInt(rs.getByte("GenerationStep")),
-							compressionValue, blob.length,
-							rs.getInt("ApplyToParent") != 0, rs.getInt("ApplyToChildren") != 0, rs.getInt("Regenerate") != 0,
-							rs.getLong("CreatedUnixDateTime"), rs.getLong("LastModifiedUnixDateTime"));
+					compressionValue = rs.getByte("CompressionMode");
+					blob = rs.getBytes("Data");
+					expectedChecksum = rs.getInt("DataChecksum");
+					minY = rs.getInt("MinY");
+					height = rs.getInt("Height");
+					generationStep = rs.getByte("GenerationStep");
+					applyParent = rs.getInt("ApplyToParent");
+					applyChildren = rs.getInt("ApplyToChildren");
+					regenerate = rs.getInt("Regenerate");
+					created = rs.getLong("CreatedUnixDateTime");
+					modified = rs.getLong("LastModifiedUnixDateTime");
 				}
 			}
 		}
+		// Decompress and validate outside the DB lock so worker threads can load in parallel.
+		EDhApiDataCompressionMode mode = compressionModeFromValue(compressionValue);
+		if (mode == null)
+		{
+			throw new IOException("unknown compression mode value " + (compressionValue & 0xFF));
+		}
+		int[] words = GpuLodSectionBlob.decode(blob, mode);
+		if (GpuLodSectionBlob.hash(words) != expectedChecksum)
+		{
+			throw new IOException("GpuLodSection checksum mismatch");
+		}
+		if (GpuLodSection.detail(words) != detail || GpuLodSection.sectionX(words) != posX
+				|| GpuLodSection.sectionZ(words) != posZ
+				|| GpuLodSection.minY(words) != minY
+				|| GpuLodSection.height(words) != height)
+		{
+			throw new IOException("GpuLodSection row key/header mismatch");
+		}
+		return new LoadedSection(words, expectedChecksum, Byte.toUnsignedInt(generationStep),
+				compressionValue, blob.length,
+				applyParent != 0, applyChildren != 0, regenerate != 0, created, modified);
 	}
 
 	public int count() throws SQLException
