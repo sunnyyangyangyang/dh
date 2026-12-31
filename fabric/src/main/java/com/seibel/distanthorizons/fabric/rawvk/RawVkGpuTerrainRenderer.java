@@ -139,13 +139,53 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean LOD_SELECTION_ENABLED = !"false".equals(System.getProperty("rawvk.gpuLodSelect", "true"));
 	/** GPU meshing (compute quad generation) is on by default; -Drawvk.gpuMesh=false falls back to CPU ColumnRenderBufferBuilder. */
 	private static final boolean GPU_MESH_ENABLED = !"false".equals(System.getProperty("rawvk.gpuMesh", "true"));
-	/** VK_EXT_mesh_shader terrain draw path; -Drawvk.meshShader=false keeps the indexed vertex path. */
-	private static final boolean MESH_SHADER_ENABLED = !"false".equals(System.getProperty("rawvk.meshShader", "true"));
+	/** VK_EXT_mesh_shader terrain draw path is opt-in; the indexed vertex path is faster on this GPU. */
+	private static final boolean MESH_SHADER_ENABLED = Boolean.getBoolean("rawvk.meshShader");
 	/** Incremental GPU scene updates; -Drawvk.incrementalScene=false rebuilds the full scene on every change. */
 	private static final boolean INCREMENTAL_SCENE_ENABLED = !"false".equals(System.getProperty("rawvk.incrementalScene", "true"));
 	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
 	/** Optional HZB cull statistics (atomic counters in count buffer words 6..14); -Drawvk.hzbStats=true. */
 	private static final boolean HZB_STATS = Boolean.getBoolean("rawvk.hzbStats");
+	/** Log client frame gaps above the threshold with DH context (-Drawvk.frameSpikes=true). */
+	private static final boolean FRAME_SPIKE_LOG = Boolean.getBoolean("rawvk.frameSpikes");
+	private static final double FRAME_SPIKE_MS = Double.parseDouble(System.getProperty("rawvk.frameSpikeMs", "25"));
+	private long lastOpaqueFrameNs = 0L;
+	private long lastOpaqueRenderNs = 0L;
+	private long frameOtherPassesNs = 0L;
+	private long lastGcCount = 0L;
+	private long lastGcTimeMs = 0L;
+	private static final java.util.concurrent.atomic.AtomicLong GC_PAUSE_COUNT = new java.util.concurrent.atomic.AtomicLong();
+	private static final java.util.concurrent.atomic.AtomicLong GC_PAUSE_MS = new java.util.concurrent.atomic.AtomicLong();
+	private static volatile long lastClientTickNs = 0L;
+	static
+	{
+		if (FRAME_SPIKE_LOG) { initGcPauseListener(); }
+	}
+	public static void reportClientTickNs(long ns) { lastClientTickNs = ns; }
+	private static void initGcPauseListener()
+	{
+		try
+		{
+			for (java.lang.management.GarbageCollectorMXBean bean : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans())
+			{
+				String name = bean.getName();
+				if (name != null && name.toLowerCase(java.util.Locale.ROOT).contains("concurrent")) { continue; }
+				if (!(bean instanceof javax.management.NotificationEmitter)) { continue; }
+				((javax.management.NotificationEmitter) bean).addNotificationListener((notification, handback) -> {
+					if (!com.sun.management.GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION.equals(notification.getType())) { return; }
+					try
+					{
+						com.sun.management.GarbageCollectionNotificationInfo info = com.sun.management.GarbageCollectionNotificationInfo.from(
+								(javax.management.openmbean.CompositeData) notification.getUserData());
+						GC_PAUSE_COUNT.incrementAndGet();
+						GC_PAUSE_MS.addAndGet(Math.max(0L, info.getGcInfo().getDuration()));
+					}
+					catch (Throwable ignored) { }
+				}, null, null);
+			}
+		}
+		catch (Throwable ignored) { }
+	}
 	/** Long-flight investigation debug dumps; -Drawvk.flightDebug=true. */
 	private static final boolean FLIGHT_DEBUG = Boolean.getBoolean("rawvk.flightDebug");
 	/** Bound the GPU transparent indirect draw by the select count instead of zeroing trailing commands; -Drawvk.transIndirectCount=false restores the old path. */
@@ -179,6 +219,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int MESH_COUNTS_WORDS = RawVkGpuMesher.MESH_COUNTS_WORDS;
 	private static final int MESH_INPUT_ARENA_BYTES = RawVkGpuMesher.INPUT_ARENA_BYTES;
 	private static final int MESH_MAX_JOBS_PER_FRAME = 16;
+	/** Per-frame GPU mesh job dispatch cap; lower values smooth load bursts (-Drawvk.meshJobsPerFrame=N). */
+	private static final int MESH_JOBS_PER_FRAME = Math.max(1, Math.min(MESH_MAX_JOBS_PER_FRAME, Integer.getInteger("rawvk.meshJobsPerFrame", 16)));
 	private static final int MESH_RETIRE_FRAMES = 5; // FRAME_SLOTS (4) + 1
 	private static final int MESH_STATS_DELAY = 3; // settled after two submissions in flight
 	private static final int MESH_PAGE_RECORDS = RawVkGpuMesher.PAGE_RECORDS;
@@ -339,10 +381,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private final ArrayList<int[]>[] sceneWrapperFree = new ArrayList[] { new ArrayList<>(), new ArrayList<>(), new ArrayList<>() };
 	private final int[] sceneNodeScratch = new int[SCENE_NODE_WORDS];
 	private long sceneFullRebuilds = 0L;
+	private long sceneRebuildsInWindow = 0L;
+	private long sceneRebuildNsInWindow = 0L;
+	private long sceneRebuildMaxNsInWindow = 0L;
 	private long sceneIncrementalUpdates = 0L;
 	private long sceneEventsApplied = 0L;
 	private int sceneHzbFrames = 0;
 	private final long[] hzbStatsTotals = new long[17];
+	private final long[] hzbQuadTotals = new long[3];
 	private int hzbStatsFrames = 0;
 	private int sceneTreeCenterX = Integer.MIN_VALUE;
 	private int sceneTreeCenterZ = Integer.MIN_VALUE;
@@ -396,8 +442,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int meshSlabCount = 0;
 	private RawVkHostBuffer meshSlabHandleBuffer = null;
 	private int meshSlabTableHandle = -1;
-	private final int[] meshPageStack = new int[RawVkGpuMesher.MAX_PAGES];
-	private int meshPageStackCount = 0;
+	/** Free page runs (sorted by start, coalesced within each slab) for the mesh record arena. */
+	private final int[] meshFreeRunStart = new int[RawVkGpuMesher.MAX_PAGES];
+	private final int[] meshFreeRunLen = new int[RawVkGpuMesher.MAX_PAGES];
+	private final boolean[] meshPageIsFree = new boolean[RawVkGpuMesher.MAX_PAGES];
+	private int meshFreeRunCount = 0;
+	private int meshFreePageCount = 0;
 	private int meshPageAssigned = 0;
 	private int meshPagePeakAssigned = 0;
 	private final int[] meshSlotScratchPages = new int[MESH_SLOT_PAGES];
@@ -583,7 +633,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		java.util.Arrays.fill(this.slotPageAlloc, 0);
 		this.retiredMeshSlabs.clear();
 		this.meshSlabCount = 0;
-		this.meshPageStackCount = 0;
+		this.meshFreeRunCount = 0;
+		this.meshFreePageCount = 0;
+		java.util.Arrays.fill(this.meshPageIsFree, false);
 		this.meshPageAssigned = 0;
 		this.meshPagePeakAssigned = 0;
 		this.meshAllocFailLogged = false;
@@ -1068,6 +1120,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		RenderParam renderEventParam = (RenderParam) apiRenderEventParam;
 		boolean opaquePass = (terrainPass != EDhApiTerrainRenderPass.TRANSPARENT);
+		long renderStartNs = FRAME_SPIKE_LOG ? System.nanoTime() : 0L;
 
 		try
 		{
@@ -1090,6 +1143,40 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				this.frameCounter++;
 				this.frameSlotIndex = Math.floorMod(this.frameCounter, FRAME_SLOTS);
+				if (FRAME_SPIKE_LOG)
+				{
+					long nowNs = System.nanoTime();
+					long gcCount = GC_PAUSE_COUNT.get();
+					long gcTimeMs = GC_PAUSE_MS.get();
+					long tickMs = lastClientTickNs / 1_000_000L;
+					if (this.lastOpaqueFrameNs != 0L)
+					{
+						double dtMs = (nowNs - this.lastOpaqueFrameNs) / 1e6;
+						double opaqueRenderMs = this.lastOpaqueRenderNs / 1e6;
+						double otherPassesMs = this.frameOtherPassesNs / 1e6;
+						if (dtMs >= FRAME_SPIKE_MS)
+						{
+							LOGGER.info("[rawvk] frame spike: dtMs=" + String.format(java.util.Locale.ROOT, "%.1f", dtMs)
+									+ " opaqueRenderMs=" + String.format(java.util.Locale.ROOT, "%.2f", opaqueRenderMs)
+									+ " otherPassesMs=" + String.format(java.util.Locale.ROOT, "%.2f", otherPassesMs)
+									+ " outsideMs=" + String.format(java.util.Locale.ROOT, "%.1f", dtMs - opaqueRenderMs - otherPassesMs)
+									+ " gcPauseCount=" + (gcCount - this.lastGcCount)
+									+ " gcPauseMs=" + (gcTimeMs - this.lastGcTimeMs)
+									+ " tickMs=" + tickMs
+									+ " frame=" + this.frameCounter
+									+ " sceneEvents=" + SCENE_EVENTS.size()
+									+ " fullRebuilds=" + this.sceneFullRebuilds
+									+ " incremental=" + this.sceneIncrementalUpdates
+									+ " rebuildsWindow=" + this.sceneRebuildsInWindow
+									+ " meshPending=" + RawVkGpuMesher.PENDING.size()
+									+ " slabs=" + this.meshSlabCount);
+						}
+					}
+					this.lastOpaqueFrameNs = nowNs;
+					this.lastGcCount = gcCount;
+					this.lastGcTimeMs = gcTimeMs;
+					this.frameOtherPassesNs = 0L;
+				}
 				if (FLIGHT_DEBUG && this.flightGpuCaptureFrame >= 0 && this.frameCounter >= this.flightGpuCaptureFrame + 3)
 				{
 					this.dumpFlightGpuFrame(this.flightGpuCaptureSlot, this.flightGpuCaptureFrame, this.flightGpuDumpPath);
@@ -1108,6 +1195,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					{
 						this.hzbStatsTotals[9 + i] += MemoryUtil.memGetInt(countPtr + (long) (16 + i) * 4L) & 0xFFFFFFFFL;
 						MemoryUtil.memPutInt(countPtr + (long) (16 + i) * 4L, 0);
+					}
+					for (int i = 0; i < 3; i++)
+					{
+						this.hzbQuadTotals[i] += MemoryUtil.memGetInt(countPtr + (long) (24 + i) * 4L) & 0xFFFFFFFFL;
+						MemoryUtil.memPutInt(countPtr + (long) (24 + i) * 4L, 0);
 					}
 					this.hzbStatsFrames++;
 				}
@@ -1607,6 +1699,21 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			GPU_LOD_ACTIVE = false;
 			LOGGER.error("[rawvk] GPU-driven terrain renderer failed, falling back to per-draw raw path", t);
 		}
+		finally
+		{
+			if (FRAME_SPIKE_LOG && renderStartNs != 0L)
+			{
+				long renderNs = System.nanoTime() - renderStartNs;
+				if (terrainPass == EDhApiTerrainRenderPass.OPAQUE)
+				{
+					this.lastOpaqueRenderNs = renderNs;
+				}
+				else
+				{
+					this.frameOtherPassesNs += renderNs;
+				}
+			}
+		}
 	}
 
 	// ==================== Stage 4b GPU meshing ====================
@@ -1671,7 +1778,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.frameJobCount = 0;
 		this.frameDispatched = false;
 		int ci = 0;
-		while (ci < this.carryJobs.size() && this.frameJobCount < MESH_MAX_JOBS_PER_FRAME)
+		while (ci < this.carryJobs.size() && this.frameJobCount < MESH_JOBS_PER_FRAME)
 		{
 			RawVkGpuMesher.GpuMeshJob job = this.carryJobs.get(ci);
 			int slot = this.carryJobSlots.get(ci).intValue();
@@ -1684,7 +1791,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			this.carryJobs.subList(0, ci).clear();
 			this.carryJobSlots.subList(0, ci).clear();
 		}
-		while (this.frameJobCount < MESH_MAX_JOBS_PER_FRAME)
+		while (this.frameJobCount < MESH_JOBS_PER_FRAME)
 		{
 			RawVkGpuMesher.GpuMeshJob job = RawVkGpuMesher.PENDING.peek();
 			if (job == null)
@@ -1771,13 +1878,15 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					+ " capHits=" + this.meshCapHits + " excessRecords=" + this.meshOverflowRecords
 					+ " lost=" + lost
 					+ " pagesAssigned=" + this.meshPageAssigned + " peakPages=" + this.meshPagePeakAssigned
-					+ " freePages=" + this.meshPageStackCount + " slabs=" + this.meshSlabCount
+					+ " freePages=" + this.meshFreePageCount + " freeRuns=" + this.meshFreeRunCount + " slabs=" + this.meshSlabCount
 					+ " recordMiB=" + ((long) this.meshSlabCount * RawVkGpuMesher.SLAB_RECORDS * MESH_RECORD_BYTES / (1024L * 1024L))
 					+ " pageTableKB=" + ((long) RawVkGpuMesher.MESH_COUNTS_WORDS * 4L / 1024L));
 			String loadTiming = LodRenderSection.rawvkLoadTimingSummary();
 			if (loadTiming != null)
 			{
 				LOGGER.info("[rawvk] load timing: " + loadTiming);
+				String packTiming = RawVkGpuMesher.rawvkMeshPackTimingSummary();
+				if (packTiming != null) { LOGGER.info("[rawvk] mesh pack timing: " + packTiming); }
 			}
 		}
 	}
@@ -1833,57 +1942,160 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	/** Reserves the maximum page set for every pass of a slot and fills its page table. */
 	private boolean allocateSlotPages(int slot)
 	{
+		long basePtr = this.meshCountsBuffer.mappedPointer()
+				+ (long) (MESH_PAGE_TABLE_BASE_WORD + slot * MESH_SLOT_PAGES) * 4L;
+		this.slotPageAlloc[slot * 3] = 0;
+		this.slotPageAlloc[slot * 3 + 1] = 0;
+		this.slotPageAlloc[slot * 3 + 2] = 0;
 		int n = 0;
 		for (int pass = 0; pass < 3; pass++)
 		{
 			int pages = MESH_PASS_PAGES[pass];
-			for (int p = 0; p < pages; p++)
+			int got = this.allocMeshPages(pages, n);
+			if (got < pages)
 			{
-				int page = this.allocMeshPage();
-				if (page < 0)
+				for (int i = 0; i < n + got; i++)
 				{
-					for (int i = 0; i < n; i++)
-					{
-						this.freeMeshPage(this.meshSlotScratchPages[i]);
-					}
-					return false;
+					this.freeMeshPage(this.meshSlotScratchPages[i]);
 				}
-				this.meshSlotScratchPages[n++] = page;
+				return false;
 			}
-		}
-		long basePtr = this.meshCountsBuffer.mappedPointer()
-				+ (long) (MESH_PAGE_TABLE_BASE_WORD + slot * MESH_SLOT_PAGES) * 4L;
-		int k = 0;
-		for (int pass = 0; pass < 3; pass++)
-		{
-			int pages = MESH_PASS_PAGES[pass];
+			// allocMeshPages prefers a single physically contiguous run, so page runs stay
+			// merged into one draw item instead of fragmenting into many small ones.
 			long passPtr = basePtr + (long) MESH_PASS_PAGE_OFFSET[pass] * 4L;
 			for (int p = 0; p < pages; p++)
 			{
-				// allocateSlotPages pops from a LIFO stack, so a fresh slab yields descending
-				// page ids; write them reversed so a run is physically contiguous ascending
-				MemoryUtil.memPutInt(passPtr + p * 4L, this.meshSlotScratchPages[k + pages - 1 - p]);
+				MemoryUtil.memPutInt(passPtr + p * 4L, this.meshSlotScratchPages[n + p]);
 			}
-			k += pages;
+			n += pages;
 			this.slotPageAlloc[slot * 3 + pass] = pages;
 		}
 		return true;
 	}
 
-	private int allocMeshPage()
+	/** Allocates up to {@code count} pages, preferring one physically contiguous run. Writes ids to scratch. */
+	private int allocMeshPages(int count, int outOffset)
 	{
-		if (this.meshPageStackCount == 0 && !this.allocMeshSlab())
+		while (this.meshFreePageCount < count)
 		{
-			return -1;
+			if (!this.allocMeshSlab())
+			{
+				if (!this.meshAllocFailLogged)
+				{
+					this.meshAllocFailLogged = true;
+					LOGGER.warn("[rawvk] GPU mesh slab alloc failed (slabs=" + this.meshSlabCount
+							+ " freePages=" + this.meshFreePageCount + " freeRuns=" + this.meshFreeRunCount
+							+ " assigned=" + this.meshPageAssigned + ")");
+				}
+				break;
+			}
 		}
-		int page = this.meshPageStack[--this.meshPageStackCount];
-		this.meshSlabUsedPages[page / MESH_SLAB_PAGES]++;
-		this.meshPageAssigned++;
-		if (this.meshPageAssigned > this.meshPagePeakAssigned)
+		int got = 0;
+		while (got < count)
 		{
-			this.meshPagePeakAssigned = this.meshPageAssigned;
+			int remaining = count - got;
+			int best = -1;
+			for (int i = 0; i < this.meshFreeRunCount; i++)
+			{
+				if (this.meshFreeRunLen[i] >= remaining) { best = i; break; }
+			}
+			if (best < 0)
+			{
+				int bestLen = 0;
+				for (int i = 0; i < this.meshFreeRunCount; i++)
+				{
+					if (this.meshFreeRunLen[i] > bestLen) { bestLen = this.meshFreeRunLen[i]; best = i; }
+				}
+			}
+			if (best < 0) { break; }
+			int runLen = this.meshFreeRunLen[best];
+			int runStart = this.meshFreeRunStart[best];
+			int take = Math.min(runLen, remaining);
+			for (int p = 0; p < take; p++)
+			{
+				int page = runStart + p;
+				if (this.meshPageIsFree[page])
+				{
+					LOGGER.warn("[rawvk] free page list contains already-free page " + page);
+					continue;
+				}
+				this.meshPageIsFree[page] = true;
+				this.meshSlotScratchPages[outOffset + got + p] = page;
+				this.meshSlabUsedPages[page / MESH_SLAB_PAGES]++;
+				this.meshPageAssigned++;
+				if (this.meshPageAssigned > this.meshPagePeakAssigned)
+				{
+					this.meshPagePeakAssigned = this.meshPageAssigned;
+				}
+			}
+			this.meshFreePageCount -= take;
+			if (take == runLen)
+			{
+				this.removeMeshFreeRun(best);
+			}
+			else
+			{
+				this.meshFreeRunStart[best] = runStart + take;
+				this.meshFreeRunLen[best] = runLen - take;
+			}
+			got += take;
 		}
-		return page;
+		return got;
+	}
+
+	/** Adds a free page run, coalescing adjacent runs inside the same slab. */
+	private void addMeshFreeRun(int start, int len)
+	{
+		if (len <= 0) { return; }
+		int slab = start / MESH_SLAB_PAGES;
+		int insertPos = 0;
+		while (insertPos < this.meshFreeRunCount && this.meshFreeRunStart[insertPos] < start) { insertPos++; }
+		if (insertPos > 0)
+		{
+			int pi = insertPos - 1;
+			if (this.meshFreeRunStart[pi] / MESH_SLAB_PAGES == slab
+					&& this.meshFreeRunStart[pi] + this.meshFreeRunLen[pi] == start)
+			{
+				this.meshFreeRunLen[pi] += len;
+				this.meshFreePageCount += len;
+				if (insertPos < this.meshFreeRunCount
+						&& this.meshFreeRunStart[insertPos] / MESH_SLAB_PAGES == slab
+						&& this.meshFreeRunStart[pi] + this.meshFreeRunLen[pi] == this.meshFreeRunStart[insertPos])
+				{
+					this.meshFreeRunLen[pi] += this.meshFreeRunLen[insertPos];
+					this.removeMeshFreeRun(insertPos);
+				}
+				return;
+			}
+		}
+		if (insertPos < this.meshFreeRunCount
+				&& this.meshFreeRunStart[insertPos] / MESH_SLAB_PAGES == slab
+				&& start + len == this.meshFreeRunStart[insertPos])
+		{
+			this.meshFreeRunStart[insertPos] = start;
+			this.meshFreeRunLen[insertPos] += len;
+			this.meshFreePageCount += len;
+			return;
+		}
+		for (int i = this.meshFreeRunCount; i > insertPos; i--)
+		{
+			this.meshFreeRunStart[i] = this.meshFreeRunStart[i - 1];
+			this.meshFreeRunLen[i] = this.meshFreeRunLen[i - 1];
+		}
+		this.meshFreeRunStart[insertPos] = start;
+		this.meshFreeRunLen[insertPos] = len;
+		this.meshFreeRunCount++;
+		this.meshFreePageCount += len;
+	}
+
+	private void removeMeshFreeRun(int index)
+	{
+		for (int i = index; i + 1 < this.meshFreeRunCount; i++)
+		{
+			this.meshFreeRunStart[i] = this.meshFreeRunStart[i + 1];
+			this.meshFreeRunLen[i] = this.meshFreeRunLen[i + 1];
+		}
+		this.meshFreeRunCount--;
 	}
 
 	private void freeMeshPage(int page)
@@ -1898,7 +2110,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			LOGGER.warn("[rawvk] freeing page " + page + " from inactive slab " + slab);
 			return;
 		}
-		this.meshPageStack[this.meshPageStackCount++] = page;
+		if (!this.meshPageIsFree[page])
+		{
+			return;
+		}
+		this.meshPageIsFree[page] = false;
+		this.addMeshFreeRun(page, 1);
 		this.meshPageAssigned--;
 		this.meshSlabUsedPages[slab]--;
 		if (this.meshSlabUsedPages[slab] <= 0)
@@ -1930,11 +2147,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.meshSlabHandles[idx] = handle;
 		this.meshSlabUsedPages[idx] = 0;
 		MemoryUtil.memPutInt(this.meshSlabHandleBuffer.mappedPointer() + (long) idx * 4L, handle);
-		int basePage = idx * MESH_SLAB_PAGES;
-		for (int p = 0; p < MESH_SLAB_PAGES; p++)
-		{
-			this.meshPageStack[this.meshPageStackCount++] = basePage + p;
-		}
+		this.addMeshFreeRun(idx * MESH_SLAB_PAGES, MESH_SLAB_PAGES);
 		this.meshSlabCount++;
 		LOGGER.info("[rawvk] GPU mesh record slab allocated (idx " + idx + ", "
 				+ (slab.size() / (1024 * 1024)) + " MiB, active=" + this.meshSlabCount + ")");
@@ -1948,16 +2161,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			return;
 		}
-		int w = 0;
-		for (int i = 0; i < this.meshPageStackCount; i++)
+		int basePage = slabIndex * MESH_SLAB_PAGES;
+		for (int i = this.meshFreeRunCount - 1; i >= 0; i--)
 		{
-			int page = this.meshPageStack[i];
-			if (page / MESH_SLAB_PAGES != slabIndex)
+			int runStart = this.meshFreeRunStart[i];
+			if (runStart >= basePage && runStart < basePage + MESH_SLAB_PAGES)
 			{
-				this.meshPageStack[w++] = page;
+				this.meshFreePageCount -= this.meshFreeRunLen[i];
+				this.removeMeshFreeRun(i);
 			}
 		}
-		this.meshPageStackCount = w;
 		int handle = this.meshSlabHandles[slabIndex];
 		long freeFrame = this.frameCounter + MESH_RETIRE_FRAMES;
 		if (handle >= 0)
@@ -2196,6 +2409,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private void rebuildGpuScene(RenderParam renderParams, LodQuadTree tree)
 	{
+		long rebuildStart = System.nanoTime();
 		SceneCollector collector = new SceneCollector(tree, this.meshSections);
 		int[] rootSlots = new int[MAX_SCENE_ROOTS];
 		int rootCount = 0;
@@ -2270,6 +2484,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.sceneFullRebuilds++;
 		this.updateTreeSignature(tree);
 		this.publishSceneSlot();
+		{
+			long rebuildNs = System.nanoTime() - rebuildStart;
+			this.sceneRebuildsInWindow++;
+			this.sceneRebuildNsInWindow += rebuildNs;
+			if (rebuildNs > this.sceneRebuildMaxNsInWindow) { this.sceneRebuildMaxNsInWindow = rebuildNs; }
+		}
 		if (!this.sceneRebuiltOnce && collector.nodeCount > 0)
 		{
 			this.sceneRebuiltOnce = true;
@@ -3023,8 +3243,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					+ " wrappers=" + this.sceneWrapperBump[0] + "/" + this.sceneWrapperBump[1] + "/" + this.sceneWrapperBump[2]
 					+ " events=" + this.sceneEventsApplied + " incremental=" + this.sceneIncrementalUpdates
 					+ " fullRebuilds=" + this.sceneFullRebuilds + " hzbOpaque=" + this.sceneHzbFrames + "/240"
+					+ " rebuildAvgMs=" + String.format(java.util.Locale.ROOT, "%.2f", this.sceneRebuildsInWindow > 0 ? this.sceneRebuildNsInWindow / 1e6 / this.sceneRebuildsInWindow : 0.0)
+					+ " rebuildMaxMs=" + String.format(java.util.Locale.ROOT, "%.2f", this.sceneRebuildMaxNsInWindow / 1e6)
+					+ " rebuildsWindow=" + this.sceneRebuildsInWindow
 					+ " meshPending=" + RawVkGpuMesher.PENDING.size());
 			this.sceneHzbFrames = 0;
+			this.sceneRebuildsInWindow = 0L;
+			this.sceneRebuildNsInWindow = 0L;
+			this.sceneRebuildMaxNsInWindow = 0L;
 			if (HZB_STATS && this.hzbStatsFrames > 0)
 			{
 				StringBuilder sb = new StringBuilder("[rawvk] hzb stats avg/frame (frames=" + this.hzbStatsFrames + "): ");
@@ -3045,8 +3271,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				sb.append(" | hzbDiag disabled=" ).append(why[0]).append(" clipW=").append(why[2])
 						.append(" ndcZ=").append(why[3]).append(" rect=").append(why[4])
 						.append(" notOccluded=").append(why[5]).append(" hzbZero=").append(why[6]);
+				sb.append(" | quads=opaque:").append(this.hzbQuadTotals[0] / this.hzbStatsFrames)
+						.append(" nosa:").append(this.hzbQuadTotals[1] / this.hzbStatsFrames)
+						.append(" trans:").append(this.hzbQuadTotals[2] / this.hzbStatsFrames);
 				LOGGER.info(sb.toString());
 				Arrays.fill(this.hzbStatsTotals, 0L);
+				Arrays.fill(this.hzbQuadTotals, 0L);
 				this.hzbStatsFrames = 0;
 			}
 		}
@@ -3969,7 +4199,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		java.util.Arrays.fill(this.slotDispatchFrame, 0);
 		java.util.Arrays.fill(this.slotStatsRead, false);
 		this.retiredMeshSlabs.clear();
-		this.meshPageStackCount = 0;
+		this.meshFreeRunCount = 0;
+		this.meshFreePageCount = 0;
+		java.util.Arrays.fill(this.meshPageIsFree, false);
 		this.meshPageAssigned = 0;
 		this.meshPagePeakAssigned = 0;
 		this.meshAllocFailLogged = false;

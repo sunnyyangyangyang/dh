@@ -40,6 +40,29 @@ public final class RawVkGpuMesher
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
 	private static final IWrapperFactory WRAPPER_FACTORY = SingletonInjector.INSTANCE.get(IWrapperFactory.class);
 	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.gpuMesh", "true"));
+	private static final boolean LOAD_TIMING = Boolean.getBoolean("rawvk.loadTiming");
+	private static final AtomicLong PACK_NS = new AtomicLong();
+	private static final AtomicLong PACK_PAL_NS = new AtomicLong();
+	private static final AtomicLong PACK_ALLOC_NS = new AtomicLong();
+	private static final AtomicLong PACK_TABLE_NS = new AtomicLong();
+	private static final AtomicLong PACK_GRID_NS = new AtomicLong();
+	private static final AtomicLong PACK_CALLS = new AtomicLong();
+	private static final AtomicLong PACK_WORDS = new AtomicLong();
+
+	/** RawVK experiment: GPU mesh job packing phase timings (enabled with -Drawvk.loadTiming=true). */
+	public static String rawvkMeshPackTimingSummary()
+	{
+		if (!LOAD_TIMING) { return null; }
+		long n = Math.max(1L, PACK_CALLS.get());
+		return "packMs(total=" + fmtMs(PACK_NS.get(), n)
+				+ " palette=" + fmtMs(PACK_PAL_NS.get(), n)
+				+ " alloc=" + fmtMs(PACK_ALLOC_NS.get(), n)
+				+ " table=" + fmtMs(PACK_TABLE_NS.get(), n)
+				+ " grid=" + fmtMs(PACK_GRID_NS.get(), n) + ")"
+				+ " packWordsAvg=" + (PACK_WORDS.get() / n)
+				+ " packCalls=" + PACK_CALLS.get();
+	}
+	private static String fmtMs(long ns, long count) { return String.format(java.util.Locale.ROOT, "%.2f", ns / 1_000_000.0 / count); }
 
 	// ---- job word layout (must match terrain_mesh.slang) ----
 	public static final int GRID = 66;
@@ -131,8 +154,10 @@ public final class RawVkGpuMesher
 	private static final AtomicLong INPUT_FULL_COUNT = new AtomicLong();
 
 	// ---- mapped job input arena (loaders write directly; render thread only dispatches offsets) ----
-	// 256 MiB: 128 MiB hit 'input arena full' CPU-fallback bursts during EXTREME zoom/load.
-	public static final int INPUT_ARENA_BYTES = 256 * 1024 * 1024;
+	// 512 MiB: 256 MiB still hit 'input arena full' CPU-fallback bursts at the start of a
+	// 512-chunk EXTREME load (loaders outrun the 16-jobs/frame dispatch; each fallback section
+	// goes through the CPU mesher and costs ~0.2 ms/section amortized).
+	public static final int INPUT_ARENA_BYTES = 512 * 1024 * 1024;
 	private static final Object INPUT_LOCK = new Object();
 	private static long inputArenaPointer = 0L;
 	private static int inputArenaCapacityWords = 0;
@@ -163,6 +188,7 @@ public final class RawVkGpuMesher
 		final int[][][] diagPaletteMap = new int[2][2][];
 		final boolean[] adjUsable = new boolean[4];
 		final boolean[][] diagUsable = new boolean[2][2];
+		long[] pointScratch = new long[128];
 	}
 
 	private static final ThreadLocal<BuilderScratch> SCRATCH = ThreadLocal.withInitial(BuilderScratch::new);
@@ -173,6 +199,7 @@ public final class RawVkGpuMesher
 		final long pointer;
 		WordSink(long pointer) { this.pointer = pointer; }
 		void put(int index, int value) { MemoryUtil.memPutInt(this.pointer + (long) index * 4L, value); }
+		void putLong(int index, long value) { MemoryUtil.memPutLong(this.pointer + (long) index * 4L, value); }
 	}
 
 	public static void initInputArena(long mappedPointer, int capacityBytes)
@@ -416,6 +443,9 @@ public final class RawVkGpuMesher
 					: Integer.MIN_VALUE;
 			int grassMode = Config.Client.Advanced.Graphics.Quality.grassSideRendering.get().ordinal();
 
+			long tStart = LOAD_TIMING ? System.nanoTime() : 0L;
+			long tPhase = tStart;
+			long tPal = 0L, tAlloc = 0L, tTable = 0L, tGrid = 0L;
 			BuilderScratch scratch = SCRATCH.get();
 			ArrayList<BlockRenderSet> sets = scratch.sets;
 			IdentityHashMap<BlockRenderSet, Integer> setIndexBySet = scratch.setIndexBySet;
@@ -453,6 +483,7 @@ public final class RawVkGpuMesher
 				}
 			}
 
+			if (LOAD_TIMING) { long now = System.nanoTime(); tPal = now - tPhase; tPhase = now; }
 			int waterSetIndex = -1;
 			int waterBlockId = 0;
 			if (drawModels)
@@ -499,6 +530,7 @@ public final class RawVkGpuMesher
 				return false;
 			}
 			MemoryUtil.memSet(inputArenaPointer + (long) allocatedBlock.startWord * 4L, 0, (long) totalWords * 4L);
+			if (LOAD_TIMING) { long now = System.nanoTime(); tAlloc = now - tPhase; tPhase = now; }
 			WordSink words = new WordSink(inputArenaPointer + (long) allocatedBlock.startWord * 4L);
 
 			// header
@@ -604,6 +636,7 @@ public final class RawVkGpuMesher
 				modelCursor += set.modelQuads.length;
 			}
 
+			if (LOAD_TIMING) { long now = System.nanoTime(); tTable = now - tPhase; tPhase = now; }
 			// padded column grid + points
 			for (int gz = 0; gz < GRID; gz++)
 			{
@@ -655,22 +688,34 @@ public final class RawVkGpuMesher
 					boolean modelsEnabled = drawModels && src.columnDrawsModels(sx, sz);
 					words.put(co + 2, 1 | (modelsEnabled ? 2 : 0));
 					int po = pointOffset + colIdx * verticalSlices * POINT_WORDS;
-					for (int i = 0; i < verticalSlices; i++)
+					long[] colScratch = scratch.pointScratch;
+					if (colScratch.length < verticalSlices * 2)
+					{
+						colScratch = new long[verticalSlices * 2];
+						scratch.pointScratch = colScratch;
+					}
+					int pointCount = src.packColumnJobWords(sx, sz, verticalSlices, palette, colScratch);
+					for (int i = 0; i < pointCount; i++)
 					{
 						int p = po + i * POINT_WORDS;
-						long data = src.getDataPoint(sx, sz, i);
-						words.put(p, (int) data);
-						words.put(p + 1, (int) (data >>> 32));
-						int pal = src.getDataPointPaletteIndex(sx, sz, i);
-						words.put(p + 2, src.getPaletteBlockId(pal));
-						int setIdx = (palette != null && pal >= 0 && pal < palette.length) ? palette[pal] : 0xFFFF;
-						int fluid = src.getDataPointFluidAmount(sx, sz, i);
-						boolean waterlogged = src.isDataPointWaterlogged(sx, sz, i);
-						words.put(p + 3, (setIdx & 0xFFFF) | ((fluid & 0xF) << 16) | (waterlogged ? 1 << 20 : 0));
+						words.putLong(p, colScratch[i * 2]);
+						words.putLong(p + 2, colScratch[i * 2 + 1]);
 					}
 				}
 			}
 
+			if (LOAD_TIMING)
+			{
+				long now = System.nanoTime();
+				tGrid = now - tPhase;
+				PACK_NS.addAndGet(now - tStart);
+				PACK_PAL_NS.addAndGet(tPal);
+				PACK_ALLOC_NS.addAndGet(tAlloc);
+				PACK_TABLE_NS.addAndGet(tTable);
+				PACK_GRID_NS.addAndGet(tGrid);
+				PACK_CALLS.incrementAndGet();
+				PACK_WORDS.addAndGet(totalWords);
+			}
 			long seq = SEQUENCE.incrementAndGet();
 			boolean hasNoSsao = drawModels && dataDetail == 0;
 			GpuMeshJob job = new GpuMeshJob(source.pos, seq, allocatedBlock, allocatedBlock.startWord,

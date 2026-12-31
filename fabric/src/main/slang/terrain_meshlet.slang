@@ -6,14 +6,12 @@
 struct TerrainVarying
 {
     float4 position : SV_Position;
-    [[vk::location(0)]] float3 vPos;
-    [[vk::location(1)]] float4 vertexColor;
-    [[vk::location(2)]] float3 vertexWorldPos;
-    [[vk::location(3)]] float3 vBlockPos;
-    [[vk::location(4)]] nointerpolation uint vNormalIndex;
-    [[vk::location(5)]] nointerpolation uint vTextureTileId;
-    [[vk::location(7)]] float2 vModelUv;
-    [[vk::location(8)]] nointerpolation uint vUsesModelUv;
+    [[vk::location(0)]] float4 vertexColor;
+    [[vk::location(1)]] float3 vertexWorldPos;
+    [[vk::location(2)]] float3 vBlockPos;
+    // bits 0..2 normal index, 3..18 texture tile id, 19 model-uv flag; packing cuts mesh output bandwidth
+    [[vk::location(3)]] nointerpolation uint vPackedIds;
+    [[vk::location(4)]] float2 vModelUv;
 };
 
 static const float FLAT_MODEL_PULL = 0.001;
@@ -42,12 +40,10 @@ TerrainVarying computeTerrainVertex(DhVertex vertex, int3 modelOffset, float4 li
     uint meta = vertex.meta;
 
     TerrainVarying o;
-    o.vPos = vPosition;
     o.vBlockPos = vPosition;
-    o.vNormalIndex = vertex.normalIndex;
-    o.vTextureTileId = vertex.textureTileId;
+    o.vPackedIds = (vertex.normalIndex & 7u) | ((vertex.textureTileId & 0xFFFFu) << 3u)
+            | (((vertex.flags & DH_MODEL_UV_FLAG) != 0u ? 1u : 0u) << 19u);
     o.vModelUv = vertex.modelUv;
-    o.vUsesModelUv = vertex.flags & DH_MODEL_UV_FLAG;
 
     int3 relOffset = modelOffset - root.vertShared.uCorseCameraPos;
     float3 vertexWorldPos = vPosition + (float3(relOffset) - root.vertShared.uFineCameraPos);
@@ -185,11 +181,12 @@ float bayerMatrix4x4(float2 st)
 float2 blockFaceUv(TerrainVarying input)
 {
     float3 pos = input.vBlockPos;
-    if (input.vNormalIndex == 0u) return float2(pos.x, 1.0 - pos.z); // down
-    if (input.vNormalIndex == 1u) return float2(pos.x, pos.z); // up
-    if (input.vNormalIndex == 2u) return float2(1.0 - pos.x, 1.0 - pos.y); // north
-    if (input.vNormalIndex == 3u) return float2(pos.x, 1.0 - pos.y); // south
-    if (input.vNormalIndex == 4u) return float2(pos.z, 1.0 - pos.y); // west
+    uint normalIndex = input.vPackedIds & 7u;
+    if (normalIndex == 0u) return float2(pos.x, 1.0 - pos.z); // down
+    if (normalIndex == 1u) return float2(pos.x, pos.z); // up
+    if (normalIndex == 2u) return float2(1.0 - pos.x, 1.0 - pos.y); // north
+    if (normalIndex == 3u) return float2(pos.x, 1.0 - pos.y); // south
+    if (normalIndex == 4u) return float2(pos.z, 1.0 - pos.y); // west
     return float2(1.0 - pos.z, 1.0 - pos.y); // east
 }
 
@@ -197,22 +194,24 @@ float2 blockFaceUv(TerrainVarying input)
 float4 fragMain(TerrainVarying input) : SV_Target
 {
     float4 fragColor = input.vertexColor;
+    uint textureTileId = (input.vPackedIds >> 3u) & 0xFFFFu;
+    uint usesModelUv = (input.vPackedIds >> 19u) & 1u;
     DescriptorHandle<Texture2D<float4>> blockAtlas = (DescriptorHandle<Texture2D<float4>>)root.atlasImage;
     DescriptorHandle<SamplerState> blockAtlasSampler = (DescriptorHandle<SamplerState>)root.atlasSampler;
 
-    if (input.vTextureTileId != 0u)
+    if (textureTileId != 0u)
     {
         uint atlasWidth;
         uint atlasHeight;
         (*blockAtlas).GetDimensions(atlasWidth, atlasHeight);
         float2 atlasSize = float2(float(atlasWidth), float(atlasHeight));
-        float2 tileOrigin = float2(float(input.vTextureTileId % 256u), float(input.vTextureTileId / 256u)) * 16.0;
-        float2 faceUv = (input.vUsesModelUv != 0u) ? min(input.vModelUv, float2(0.999, 0.999)) : blockFaceUv(input);
+        float2 tileOrigin = float2(float(textureTileId % 256u), float(textureTileId / 256u)) * 16.0;
+        float2 faceUv = (usesModelUv != 0u) ? min(input.vModelUv, float2(0.999, 0.999)) : blockFaceUv(input);
         float2 tileScale = 16.0 / atlasSize;
         float2 uv = tileOrigin / atlasSize + frac(faceUv) * tileScale;
         float4 tile = (*blockAtlas).SampleGrad((*blockAtlasSampler), uv, ddx(faceUv) * tileScale, ddy(faceUv) * tileScale);
 
-        if (input.vUsesModelUv != 0u
+        if (usesModelUv != 0u
             && (*blockAtlas).Load(int3(int2(tileOrigin + faceUv * 16.0), 0)).a == 0.0)
         {
             discard;
@@ -249,9 +248,9 @@ float4 fragMain(TerrainVarying input) : SV_Target
     }
 
     if (root.fragUniform.uNoiseEnabled != 0
-        && input.vTextureTileId == 0u)
+        && textureTileId == 0u)
     {
-        applyNoise(fragColor, input.vPos, viewDist);
+        applyNoise(fragColor, input.vBlockPos, viewDist);
     }
 
     return fragColor;

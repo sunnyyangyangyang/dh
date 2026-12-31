@@ -66,6 +66,10 @@ void cullMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         {
             InterlockedAdd((*visibleCount)[16u + uint(hzbDiag)], 1u);
         }
+        if (visible)
+        {
+            InterlockedAdd((*visibleCount)[24u + cull.countIndex], uint(item.minIndexCount.w) / 6u);
+        }
     }
 
     uint indexCount = visible ? uint(item.minIndexCount.w) : 0u;

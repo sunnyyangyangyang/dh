@@ -104,8 +104,11 @@ bool hzbOccluded(float3 boundsMin, float3 boundsMax, out int diag)
             minSceneDepth = min(minSceneDepth, (*hzb)[offset + uint(y * lw + x)]);
         }
     }
-    // reverse-Z: larger depth is nearer; occluded when even the box's nearest point is farther
-    if (nearDepth + 0.0005 < minSceneDepth)
+    // reverse-Z: larger depth is nearer; occluded when even the box's nearest point is farther.
+    // Depth is ~near/dist with reverse-Z, so a fixed 0.0005 NDC epsilon rejects every occluder
+    // past ~100 blocks; use a small relative margin instead (1% depth = 1% distance).
+    float depthMargin = max(1e-7, nearDepth * 0.01);
+    if (nearDepth + depthMargin < minSceneDepth)
     {
         diag = 1;
         return true;

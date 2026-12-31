@@ -9,6 +9,7 @@ import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPosMutable;
 import com.seibel.distanthorizons.coreapi.util.BitShiftUtil;
 import com.seibel.distanthorizons.coreapi.util.ColorUtil;
 import com.seibel.distanthorizons.core.util.FullDataPointUtil;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper;
 import net.minecraft.client.Minecraft;
@@ -162,6 +163,18 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 					continue;
 				}
 				
+				// Use the column's surface (topmost) data point for the biome. Querying the data point at the
+				// target Y hits underground data points of higher neighboring columns, whose 3D biome may be
+				// a cave biome; blending those into surface water/grass caused cave-biome tint patches.
+				LongArrayList column = this.fullDataSource.getColumnAtRelPos(relX, relZ);
+				if (column != null && !column.isEmpty())
+				{
+					long topDataPoint = column.getLong(0);
+					if (topDataPoint != FullDataPointUtil.EMPTY_DATA_POINT)
+					{
+						dataPoint = topDataPoint;
+					}
+				}
 				
 				// get the color for this nearby position
 				int id = FullDataPointUtil.getId(dataPoint);
