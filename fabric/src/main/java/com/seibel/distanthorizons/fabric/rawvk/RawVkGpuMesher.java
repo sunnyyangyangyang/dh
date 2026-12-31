@@ -83,9 +83,9 @@ public final class RawVkGpuMesher
 	// noSSAO pages raised 28->40 (81920 records) after one cap hit (58220 > 57344, lost=876).
 	// Keep the shader constants in terrain_mesh.slang and dh_gpu_types.slangh
 	// in sync with these values (CPU and GPU index the same page table).
-	public static final int OPAQUE_PAGES = 32;
-	public static final int NOSSAO_PAGES = 40;
-	public static final int TRANSPARENT_PAGES = 8;
+	public static final int OPAQUE_PAGES = 64;
+	public static final int NOSSAO_PAGES = 64;
+	public static final int TRANSPARENT_PAGES = 96;
 	public static final int SLOT_PAGES = OPAQUE_PAGES + NOSSAO_PAGES + TRANSPARENT_PAGES;
 	public static final int OPAQUE_MAX_RECORDS = OPAQUE_PAGES * PAGE_RECORDS;
 	public static final int NOSSAO_MAX_RECORDS = NOSSAO_PAGES * PAGE_RECORDS;
