@@ -26,6 +26,11 @@ struct MeshParams
 };
 static MeshParams mp;
 
+// 0 = boxes + models in one kernel (legacy), 1 = box-only kernel, 2 = model-only kernel.
+#ifndef TERRAIN_MESH_VARIANT
+#define TERRAIN_MESH_VARIANT 0
+#endif
+
 static const int PASS_OPAQUE = 0;
 static const int PASS_NOSSAO = 1;
 static const int PASS_TRANSPARENT = 2;
@@ -95,6 +100,10 @@ static const int2 DH_DIRECTION_CORNERS[24] =
 
 // ---------------- header / tables ----------------
 groupshared uint gHeader[32];
+// Current 8x8 tile's 10x10 column halo (void lo/hi + flags words, 4 words per column).
+groupshared uint4 gColWords[10 * 10];
+static int gColBaseX;
+static int gColBaseZ;
 uint meshInputWord(uint idx)
 {
     DescriptorHandle<StructuredBuffer<uint>> buf = (DescriptorHandle<StructuredBuffer<uint>>)mp.meshInput;
@@ -116,7 +125,26 @@ int colBase() { return int(mp.baseWord) + hdrI(H_COL_OFFSET); }
 int pointBase() { return int(mp.baseWord) + hdrI(H_POINT_OFFSET); }
 
 uint colIndex(int rx, int rz) { return uint((rx + 1) + (rz + 1) * GRID); }
-uint colWord(int rx, int rz, int w) { return meshInputWord(uint(colBase()) + colIndex(rx, rz) * uint(COL_WORDS) + uint(w)); }
+uint colWordGlobal(int rx, int rz, int w) { return meshInputWord(uint(colBase()) + colIndex(rx, rz) * uint(COL_WORDS) + uint(w)); }
+uint4 colWordsGlobal(int rx, int rz)
+{
+    DescriptorHandle<StructuredBuffer<uint4>> cols = (DescriptorHandle<StructuredBuffer<uint4>>)mp.meshInput;
+    return (*cols)[(uint(colBase()) >> 2u) + colIndex(rx, rz)];
+}
+uint colWord(int rx, int rz, int w)
+{
+    int lx = rx - gColBaseX;
+    int lz = rz - gColBaseZ;
+    if (lx >= 0 && lx < 10 && lz >= 0 && lz < 10)
+    {
+        uint4 c = gColWords[lz * 10 + lx];
+        if (w == 0) { return c.x; }
+        if (w == 1) { return c.y; }
+        if (w == 2) { return c.z; }
+        return c.w;
+    }
+    return colWordGlobal(rx, rz, w);
+}
 bool colPresent(int rx, int rz)
 {
     if (rx < -1 || rx > 64 || rz < -1 || rz > 64) { return false; }
@@ -1022,8 +1050,19 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
         gHeader[lane] = meshInputWord(mp.baseWord + uint(lane));
     }
     GroupMemoryBarrierWithGroupSync();
-    int relX = tid & 63;
-    int relZ = tid >> 6;
+    // 8x8 tile per workgroup: the 64 workgroups of a job cover its 64x64 section as 8x8 tiles.
+    uint groupInJob = (globalTid >> 6u) & 63u;
+    int tileX = int(groupInJob & 7u);
+    int tileZ = int(groupInJob >> 3u);
+    int relX = tileX * 8 + (lane & 7);
+    int relZ = tileZ * 8 + (lane >> 3);
+    gColBaseX = tileX * 8 - 1;
+    gColBaseZ = tileZ * 8 - 1;
+    for (int ci = lane; ci < 100; ci += 64)
+    {
+        gColWords[ci] = colWordsGlobal(gColBaseX + ci % 10, gColBaseZ + ci / 10);
+    }
+    GroupMemoryBarrierWithGroupSync();
     for (int p = 0; p < 3; p++)
     {
         gPassMinY[p] = 0x7FFFFFFF;
@@ -1031,6 +1070,10 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
     }
     bool active = tid < 4096 && colPresent(relX, relZ);
     int slices = active ? verticalSlices() : 0;
+#if TERRAIN_MESH_VARIANT == 2
+    // Model-only pass: columns without any model quads have nothing to do.
+    if (active && slices > 0 && !colModels(relX, relZ)) { active = false; }
+#endif
     if (active && slices > 0)
     {
         DPoint first = pointData(relX, relZ, 0);
@@ -1085,20 +1128,26 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
                     }
                 }
                 int topDrops = 0;
+#if TERRAIN_MESH_VARIANT != 2
                 if (lowerFluid && isFluidData(data)) { topDrops = createCornerDrop(relX, relZ, i, data, topData); }
+#endif
                 int color = applyColorSettings(getColor(data), saturation(), brightness());
                 int rawColor = getColor(data);
                 if (modelSet >= 0)
                 {
                     bool waterlogged = setWaterlogged(modelSet);
+#if TERRAIN_MESH_VARIANT != 1
                     int modelColor = waterlogged ? colorSetAlpha(color, 255) : color;
                     emitModels(relX, relZ, localX, localZ, minY, pointMaxY, modelSet, material, blockId,
                             skyLight, blockLight, modelColor, topDrops, topData, bottomData, topSet, bottomSet);
+#endif
                     if (!waterlogged) { continue; }
                 }
+#if TERRAIN_MESH_VARIANT != 2
                 int boxBlockId = (modelSet >= 0) ? waterBlockId : blockId;
                 buildBox(relX, relZ, localX, minY, localZ, blockWidth, blockMaxY, color, data, topData, bottomData,
                         faceSet, material, boxBlockId, skyLight, blockLight, topSet, bottomSet, topDrops, modelSet);
+#endif
             }
         }
     }

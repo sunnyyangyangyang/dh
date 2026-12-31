@@ -130,6 +130,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final String TRANS_SORT_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_trans_sort.spv";
 	private static final String CULL_GPU_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_cull_gpu.spv";
 	private static final String MESH_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_mesh.spv";
+	private static final String MESH_BOX_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_mesh_box.spv";
+	private static final String MESH_MODEL_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_mesh_model.spv";
 	private static final String HZB_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_hzb.spv";
 	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.terrain", "true"));
 	/** Measurement-only: bind a no-discard opaque fragment pipeline (-Drawvk.noDiscardOpaque=true) to gauge early-Z headroom. */
@@ -438,6 +440,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	// Stage 4b GPU meshing state (render thread only)
 	private long meshPipeline = 0L;
+	private long meshBoxPipeline = 0L;
+	private long meshModelPipeline = 0L;
 	private long hzbPipeline = 0L;
 	private final RawVkDeviceBuffer[] meshSlabs = new RawVkDeviceBuffer[RawVkGpuMesher.MAX_SLABS];
 	private final int[] meshSlabHandles = new int[RawVkGpuMesher.MAX_SLABS];
@@ -913,6 +917,17 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.transSortPipeline = this.createComputePipeline(vk, TRANS_SORT_SPV);
 		this.cullGpuPipeline = this.createComputePipeline(vk, CULL_GPU_SPV);
 		this.meshPipeline = this.createComputePipeline(vk, MESH_SPV);
+		try
+		{
+			this.meshBoxPipeline = this.createComputePipeline(vk, MESH_BOX_SPV);
+			this.meshModelPipeline = this.createComputePipeline(vk, MESH_MODEL_SPV);
+		}
+		catch (Throwable t)
+		{
+			LOGGER.warn("[rawvk] split mesh pipelines unavailable; using combined mesh kernel", t);
+			if (this.meshBoxPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshBoxPipeline, null); this.meshBoxPipeline = 0L; }
+			if (this.meshModelPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshModelPipeline, null); this.meshModelPipeline = 0L; }
+		}
 		this.hzbPipeline = this.createComputePipeline(vk, HZB_SPV);
 	}
 
@@ -2295,7 +2310,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			return;
 		}
-		VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshPipeline);
 		int dispatchedJobs = this.frameJobCount;
 		int jobTableWord = MESH_JOB_TABLE_BASE_WORD
 				+ this.frameSlotIndex * RawVkGpuMesher.JOB_TABLE_JOBS_PER_FRAME * RawVkGpuMesher.JOB_TABLE_ENTRY_WORDS;
@@ -2322,8 +2336,22 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			RawVkPushData.push(cmd, push, stack);
 			// All jobs in the frame share one dispatch; each thread resolves its job from
 			// the job table, and jobs write disjoint slots/pages so no inter-job barriers
-			// are needed.
-			VK12.vkCmdDispatch(cmd, MESH_GROUPS_PER_JOB * this.frameJobCount, 1, 1);
+			// are needed. When both split pipelines exist, box faces and model quads are
+			// dispatched as two low-register kernels (compute barrier between them).
+			int groups = MESH_GROUPS_PER_JOB * this.frameJobCount;
+			if (this.meshBoxPipeline != 0L && this.meshModelPipeline != 0L)
+			{
+				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshBoxPipeline);
+				VK12.vkCmdDispatch(cmd, groups, 1, 1);
+				computeToComputeBarrier(cmd);
+				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshModelPipeline);
+				VK12.vkCmdDispatch(cmd, groups, 1, 1);
+			}
+			else
+			{
+				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshPipeline);
+				VK12.vkCmdDispatch(cmd, groups, 1, 1);
+			}
 		}
 		for (int i = 0; i < dispatchedJobs; i++)
 		{
@@ -4159,6 +4187,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (this.transSortPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transSortPipeline, null); this.transSortPipeline = 0L; }
 		if (this.cullGpuPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.cullGpuPipeline, null); this.cullGpuPipeline = 0L; }
 		if (this.meshPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshPipeline, null); this.meshPipeline = 0L; }
+		if (this.meshBoxPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshBoxPipeline, null); this.meshBoxPipeline = 0L; }
+		if (this.meshModelPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshModelPipeline, null); this.meshModelPipeline = 0L; }
 		if (this.hzbPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.hzbPipeline, null); this.hzbPipeline = 0L; }
 		if (this.renderPass != 0L) { VK12.vkDestroyRenderPass(vk, this.renderPass, null); this.renderPass = 0L; }
 		this.currentColorView = 0L;
