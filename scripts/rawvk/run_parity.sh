@@ -31,13 +31,21 @@ chmod +x "$ROOT/scripts/rawvk/parity.py" "$ROOT/scripts/rawvk/check_vvl_log.py" 
 
 run_client() {
   local log="$1" lockpos="$2" yaw="$3" pitch="$4"; shift 4
-  local extra_args="$*"
+  # -Drawvk.* arguments must be Gradle system properties (build.gradle forwards them to the
+  # runClient JVM); putting them inside --args makes Minecraft ignore them silently.
+  local gradle_flags=()
+  local app_args=()
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == -Drawvk.* ]]; then gradle_flags+=("$arg"); else app_args+=("$arg"); fi
+  done
   ./gradlew :fabric:runClient \
     -PdhSlangc="$SLANGC" \
+    "${gradle_flags[@]}" \
     -Drawvk.lockView=true -Drawvk.lockTime=6000 -Drawvk.lockWeather=clear \
     -Drawvk.lockPos="$lockpos" -Drawvk.lockYaw="$yaw" -Drawvk.lockPitch="$pitch" \
     -Drawvk.dumpAt="$FRAMES" -Drawvk.autoExit=true \
-    --args="$extra_args" --console=plain > "$log" 2>&1
+    --args="${app_args[*]}" --console=plain > "$log" 2>&1
 }
 
 capture_dump() {
