@@ -73,6 +73,8 @@ static const int H_SET_OFFSET = 22;
 static const int H_MODEL_OFFSET = 23;
 static const int H_COL_OFFSET = 24;
 static const int H_POINT_OFFSET = 25;
+static const int H_SIDE_HIDDEN_OFFSET = 26;
+static const int H_SIDE_HIDDEN_COUNT = 27;
 
 static const int F_DO_TRANSPARENCY = 1;
 static const int F_LOWER_FLUID = 2;
@@ -92,12 +94,13 @@ static const int2 DH_DIRECTION_CORNERS[24] =
 };
 
 // ---------------- header / tables ----------------
+groupshared uint gHeader[32];
 uint meshInputWord(uint idx)
 {
     DescriptorHandle<StructuredBuffer<uint>> buf = (DescriptorHandle<StructuredBuffer<uint>>)mp.meshInput;
     return (*buf)[idx];
 }
-uint hdrU(int i) { return meshInputWord(mp.baseWord + uint(i)); }
+uint hdrU(int i) { return gHeader[i]; }
 int hdrI(int i) { return int(hdrU(i)); }
 float hdrF(int i) { return asfloat(hdrU(i)); }
 bool flagOn(int bitMask) { return (hdrU(H_FLAGS) & uint(bitMask)) != 0; }
@@ -135,19 +138,26 @@ DPoint colVoid(int rx, int rz)
 {
     return makePoint(colWord(rx, rz, 0), colWord(rx, rz, 1));
 }
-uint pointWordOffset(int rx, int rz, int slice)
+// Points are slice-major in the mesh input: one uint4 per (slice, column), so adjacent
+// lanes in a warp load adjacent 16B instead of striding by verticalSlices * 16 bytes.
+uint pointIndex(int rx, int rz, int slice)
 {
-    return uint(pointBase()) + (colIndex(rx, rz) * uint(verticalSlices()) + uint(slice)) * uint(POINT_WORDS);
+    return (uint(pointBase()) >> 2u) + uint(slice) * uint(GRID * GRID) + colIndex(rx, rz);
+}
+uint4 pointWords(int rx, int rz, int slice)
+{
+    DescriptorHandle<StructuredBuffer<uint4>> points = (DescriptorHandle<StructuredBuffer<uint4>>)mp.meshInput;
+    return (*points)[pointIndex(rx, rz, slice)];
 }
 DPoint pointData(int rx, int rz, int slice)
 {
-    uint p = pointWordOffset(rx, rz, slice);
-    return makePoint(meshInputWord(p), meshInputWord(p + 1u));
+    uint4 p = pointWords(rx, rz, slice);
+    return makePoint(p.x, p.y);
 }
-int pointBlockId(int rx, int rz, int slice) { return int(meshInputWord(pointWordOffset(rx, rz, slice) + 2u)); }
-int pointSetIndex(int rx, int rz, int slice) { return int(meshInputWord(pointWordOffset(rx, rz, slice) + 3u) & 0xFFFFu); }
-int pointFluid(int rx, int rz, int slice) { return int((meshInputWord(pointWordOffset(rx, rz, slice) + 3u) >> 16u) & 0xFu); }
-bool pointWaterlogged(int rx, int rz, int slice) { return (meshInputWord(pointWordOffset(rx, rz, slice) + 3u) & (1u << 20u)) != 0u; }
+int pointBlockId(int rx, int rz, int slice) { return int(pointWords(rx, rz, slice).z); }
+int pointSetIndex(int rx, int rz, int slice) { return int(pointWords(rx, rz, slice).w & 0xFFFFu); }
+int pointFluid(int rx, int rz, int slice) { return int((pointWords(rx, rz, slice).w >> 16u) & 0xFu); }
+bool pointWaterlogged(int rx, int rz, int slice) { return (pointWords(rx, rz, slice).w & (1u << 20u)) != 0u; }
 
 uint setWord(int si, int w) { return meshInputWord(uint(setBase()) + uint(si) * uint(SET_WORDS) + uint(w)); }
 int setFlags(int si) { return int(setWord(si, 0)); }
@@ -291,22 +301,39 @@ int packLight(int sky, int block) { return (sky & 15) | ((block & 15) << 4); }
 // Per-thread local-Y bounds accumulators for each pass (0 opaque, 1 noSSAO, 2 transparent).
 static int gPassMinY[3];
 static int gPassMaxY[3];
-groupshared int gGroupMinY[3 * 64];
-groupshared int gGroupMaxY[3 * 64];
+// One slot per wave per pass (a 64-thread group has at most 8 waves even with wave size 8).
+groupshared int gGroupMinY[3 * 8];
+groupshared int gGroupMaxY[3 * 8];
 
 void emitRecord(int pass, uint4 firstWords, uint4 lastWords)
 {
     DescriptorHandle<RWStructuredBuffer<uint>> counts = (DescriptorHandle<RWStructuredBuffer<uint>>)mp.meshCounts;
     uint slotBase = mp.slot * uint(SLOT_COUNTER_WORDS);
-    uint idx = 0;
-    InterlockedAdd((*counts)[slotBase + uint(pass)], 1u, idx);
     int cap; int pageOffset;
     if (pass == PASS_OPAQUE) { cap = CAP_OPAQUE; pageOffset = 0; }
     else if (pass == PASS_NOSSAO) { cap = CAP_NOSSAO; pageOffset = OPAQUE_PAGES; }
     else { cap = CAP_TRANSPARENT; pageOffset = OPAQUE_PAGES + NOSSAO_PAGES; }
+    // One global atomic per wave instead of one per emitted quad.
+    uint idx = 0u;
+    [unroll]
+    for (int p = 0; p < 3; p++)
+    {
+        if (pass == p)
+        {
+            uint waveCount = WaveActiveCountBits(true);
+            uint laneOffset = WavePrefixCountBits(true);
+            uint baseIdx = 0u;
+            if (WaveIsFirstLane())
+            {
+                InterlockedAdd((*counts)[slotBase + uint(p)], waveCount, baseIdx);
+            }
+            idx = WaveReadLaneFirst(baseIdx) + laneOffset;
+        }
+    }
     if (idx >= uint(cap))
     {
-        InterlockedAdd((*counts)[LOST_WORD], 1u);
+        uint lostCount = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) { InterlockedAdd((*counts)[LOST_WORD], lostCount); }
         return;
     }
     // Pages are assigned by the CPU in the page table (host-visible counts buffer):
@@ -316,7 +343,8 @@ void emitRecord(int pass, uint4 firstWords, uint4 lastWords)
     uint pageId = (*counts)[pageWord];
     if (pageId == 0xFFFFFFFFu)
     {
-        InterlockedAdd((*counts)[LOST_WORD], 1u);
+        uint lostCount = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) { InterlockedAdd((*counts)[LOST_WORD], lostCount); }
         return;
     }
     uint rec = pageId * uint(PAGE_RECORDS) + (idx & uint(PAGE_RECORDS - 1));
@@ -425,78 +453,17 @@ void emitModelRecord(int pass, int x, int y, int z, int color, int tileId, int m
 
 // ---------------- set / model hide helpers ----------------
 int oppositeFace(int f) { return f ^ 1; }
-int3 faceNormal(int f)
-{
-    if (f == 0) { return int3(0, -1, 0); }
-    if (f == 1) { return int3(0, 1, 0); }
-    if (f == 2) { return int3(0, 0, -1); }
-    if (f == 3) { return int3(0, 0, 1); }
-    if (f == 4) { return int3(-1, 0, 0); }
-    return int3(1, 0, 0);
-}
-int3 crossI(int3 a, int3 b)
-{
-    return int3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
-}
-int dotI(int3 a, int3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-int64_t dot64I(int3 a, int3 b)
-{
-    return int64_t(a.x) * int64_t(b.x) + int64_t(a.y) * int64_t(b.y) + int64_t(a.z) * int64_t(b.z);
-}
-bool pointOnQuad(int ni, int3 point)
-{
-    int3 c0 = mqCorner(ni, 0); int3 c1 = mqCorner(ni, 1);
-    int3 c2 = mqCorner(ni, 2); int3 c3 = mqCorner(ni, 3);
-    int3 facing = crossI(c2 - c0, c3 - c1);
-    // dot(cross, facing) can reach ~1.2e12, so the edge tests need 64-bit products.
-    if (facing.x == 0 && facing.y == 0 && facing.z == 0) { return false; }
-    for (int e = 0; e < 4; e++)
-    {
-        int3 from = (e == 0) ? c0 : ((e == 1) ? c1 : ((e == 2) ? c2 : c3));
-        int3 to = (e == 0) ? c1 : ((e == 1) ? c2 : ((e == 2) ? c3 : c0));
-        int3 edge = to - from;
-        int3 toPoint = point - from;
-        int3 edgeCross = crossI(edge, toPoint);
-        if (dot64I(toPoint, facing) != 0 || dot64I(edgeCross, facing) < 0) { return false; }
-    }
-    return true;
-}
-bool quadInsideNeighbor(int mi, int ni, int side)
-{
-    int3 n = faceNormal(side);
-    for (int c = 0; c < 4; c++)
-    {
-        int3 corner = mqCorner(mi, c);
-        int3 moved = corner - n * 256;
-        if (!pointOnQuad(ni, moved)) { return false; }
-    }
-    return true;
-}
+// The CPU precomputes one 6-bit side-hiding mask for every pair of sets that has model quads
+// (BlockRenderSet.isSideHiddenBy); setWord(22) is the compact row/column id.
+int sideHiddenBase() { return int(mp.baseWord) + hdrI(H_SIDE_HIDDEN_OFFSET); }
 bool sideHiddenBy(int modelSet, int neighborSet, int side)
 {
     if (modelSet < 0 || neighborSet < 0) { return false; }
-    int thisStart = setModelStart(modelSet);
-    int thisCount = setModelCount(modelSet);
-    int nStart = setModelStart(neighborSet);
-    int nCount = setModelCount(neighborSet);
-    int opp = oppositeFace(side);
-    bool anyShape = false;
-    for (int q = 0; q < thisCount; q++)
-    {
-        int mi = thisStart + q;
-        if (mqCullDir(mi) != side) { continue; }
-        anyShape = true;
-        bool hidden = false;
-        for (int n = 0; n < nCount; n++)
-        {
-            int ni = nStart + n;
-            if (mqCullDir(ni) != opp) { continue; }
-            if ((mqWord(ni, 6) & (1u << 8u)) != 0u) { continue; }
-            if (quadInsideNeighbor(mi, ni, side)) { hidden = true; break; }
-        }
-        if (!hidden) { return false; }
-    }
-    return anyShape;
+    if (setModelCount(modelSet) == 0 || setModelCount(neighborSet) == 0) { return false; }
+    uint row = uint(setWord(modelSet, 22));
+    uint col = uint(setWord(neighborSet, 22));
+    uint mask = meshInputWord(uint(sideHiddenBase()) + row * uint(hdrI(H_SIDE_HIDDEN_COUNT)) + col);
+    return ((mask >> uint(side)) & 1u) != 0u;
 }
 bool hasFullFace(int setIdx, int side)
 {
@@ -666,7 +633,8 @@ void buildSideFace(int dir, int x, int yMin, int z, int width, int ySize, int co
     int start = firstIndexBelowY(adjRx, adjRz, yMax);
     for (int ai = start; ai < verticalSlices(); ai++)
     {
-        DPoint adjPoint = pointData(adjRx, adjRz, ai);
+        uint4 adjPointWords = pointWords(adjRx, adjRz, ai);
+        DPoint adjPoint = makePoint(adjPointWords.x, adjPointWords.y);
         if (!doesExist(adjPoint)) { break; }
         int adjMinY = getYMin(adjPoint);
         if (hasZeroHeight(adjPoint)) { continue; }
@@ -676,7 +644,7 @@ void buildSideFace(int dir, int x, int yMin, int z, int width, int ySize, int co
         int adjSet = -1;
         if (colModels(adjRx, adjRz))
         {
-            int si = pointSetIndex(adjRx, adjRz, ai);
+            int si = int(adjPointWords.w & 0xFFFFu);
             if (si != 0xFFFF) { adjSet = si; }
         }
         unsplitTopY = addAdjPointSegmentsEmit(ctx, unsplitTopY, adjPoint, adjAbove, adjBelow, adjSet,
@@ -732,14 +700,15 @@ float columnHeight(int rx, int rz, int materialId, int y)
     int firstSlice = firstIndexBelowY(rx, rz, y + 1);
     for (int i = firstSlice; i < verticalSlices(); i++)
     {
-        DPoint data = pointData(rx, rz, i);
+        uint4 pointW = pointWords(rx, rz, i);
+        DPoint data = makePoint(pointW.x, pointW.y);
         if (!doesExist(data) || hasZeroHeight(data)) { break; }
         if (getYMax(data) <= y) { return 0.0f; }
         int dataMaterial = getMaterial(data);
         if (dataMaterial != materialId) { return (dataMaterial == 14) ? 0.0f : -1.0f; }
         if (getYMax(data) > y + 1) { return 1.0f; }
         if (i > 0 && isSameFluidOnTop(data, pointData(rx, rz, i - 1))) { return 1.0f; }
-        return float(pointFluid(rx, rz, i)) / 9.0f;
+        return float((pointW.w >> 16u) & 0xFu) / 9.0f;
     }
     return 0.0f;
 }
@@ -767,9 +736,10 @@ int createCornerDrop(int rx, int rz, int i, DPoint data, DPoint topData)
 {
     int materialId = getMaterial(data);
     int y = getYMax(data) - 1;
-    if (pointWaterlogged(rx, rz, i)) { return 0; }
+    uint4 centerWords = pointWords(rx, rz, i);
+    if ((centerWords.w & (1u << 20u)) != 0u) { return 0; }
     // Center column height is already known from the current point and its slice above.
-    float height = (i > 0 && isSameFluidOnTop(data, topData)) ? 1.0f : float(pointFluid(rx, rz, i)) / 9.0f;
+    float height = (i > 0 && isSameFluidOnTop(data, topData)) ? 1.0f : float((centerWords.w >> 16u) & 0xFu) / 9.0f;
     if (height >= 1.0f) { return 0; }
     float north = columnHeight(rx, rz - 1, materialId, y);
     float south = columnHeight(rx, rz + 1, materialId, y);
@@ -838,7 +808,8 @@ void checkModelSide(int side, int blockY, int modelSet, int pointMinY, int point
     int firstSlice = firstIndexBelowY(adjRx, adjRz, blockY + 1);
     for (int ai = firstSlice; ai < verticalSlices(); ai++)
     {
-        DPoint adjPoint = pointData(adjRx, adjRz, ai);
+        uint4 adjWords = pointWords(adjRx, adjRz, ai);
+        DPoint adjPoint = makePoint(adjWords.x, adjWords.y);
         if (!doesExist(adjPoint)) { break; }
         if (getYMax(adjPoint) <= blockY) { hidden = false; sideLight = getLightSky(adjPoint); return; }
         if (getYMin(adjPoint) <= blockY)
@@ -846,7 +817,7 @@ void checkModelSide(int side, int blockY, int modelSet, int pointMinY, int point
             int adjSet = -1;
             if (adjUsable)
             {
-                int si = pointSetIndex(adjRx, adjRz, ai);
+                int si = int(adjWords.w & 0xFFFFu);
                 if (si != 0xFFFF) { adjSet = si; }
             }
             hidden = neighborHidesSide(adjPoint, adjSet, modelSet, side);
@@ -890,38 +861,39 @@ void emitModels(int rx, int rz, int localX, int localZ, int minY, int pointMaxY,
     bool useTextures = flagOn(F_USES_TEXTURES);
     int quadStart = setModelStart(modelSet);
     int quadCount = setModelCount(modelSet);
-    float sat = saturation();
-    float bright = brightness();
     bool flatNearSide = setFlatNearSide(modelSet);
     for (int blockY = pointMaxY - 1; blockY >= minY; blockY--)
     {
-        bool hidden[6];
-        int sideLight[6];
+        // Six side flags/lights packed into scalars instead of dynamically indexed local arrays.
+        uint hiddenMask = 0u;
+        uint sideLightPacked = 0u;
+        [unroll]
         for (int side = 0; side < 6; side++)
         {
             bool h; int l;
             checkModelSide(side, blockY, modelSet, minY, pointMaxY, skyLight, topData, bottomData,
                     topSet, bottomSet, rx, rz, transparencyEnabled, waterlogged, h, l);
-            hidden[side] = h; sideLight[side] = l;
+            if (h) { hiddenMask |= (1u << uint(side)); }
+            sideLightPacked |= (uint(l) & 0xFu) << (uint(side) * 4u);
         }
         int brightest = 0;
-        for (int side = 0; side < 6; side++) { brightest = max(brightest, sideLight[side]); }
+        [unroll]
+        for (int side = 0; side < 6; side++) { brightest = max(brightest, int((sideLightPacked >> (uint(side) * 4u)) & 0xFu)); }
         for (int q = 0; q < quadCount; q++)
         {
             int mi = quadStart + q;
             int cull = mqCullDir(mi);
-            if (cull != 7 && hidden[cull]) { continue; }
+            if (cull != 7 && ((hiddenMask >> uint(cull)) & 1u) != 0u) { continue; }
             int quadColor = color;
             int mc = mqColor(mi);
             if (mc != 0)
             {
-                int qc = applyColorSettings(mc, sat, bright);
-                quadColor = colorSetAlpha(qc, colorAlpha(color));
+                quadColor = colorSetAlpha(mc, colorAlpha(color));
             }
             int shadeDir = mqShadeDir(mi);
             quadColor = applyShade(quadColor, shadeOf(shadeDir));
             int tileId = useTextures ? mqTile(mi) : 0;
-            int quadSky = (cull != 7) ? sideLight[cull] : brightest;
+            int quadSky = (cull != 7) ? int((sideLightPacked >> (uint(cull) * 4u)) & 0xFu) : brightest;
             int pass;
             if (flagOn(F_DO_TRANSPARENCY) && colorAlpha(quadColor) < 255) { pass = PASS_TRANSPARENT; }
             else if (mqAO(mi)) { pass = PASS_OPAQUE; }
@@ -938,8 +910,7 @@ int faceColorFor(int faceSet, int material, int lodColor, int face)
     if (faceSet < 0 || !flagOn(F_USES_TEXTURES) || material == 13) { return lodColor; }
     int fc = setFaceColor(faceSet, face);
     if (fc == 0) { return lodColor; }
-    int c = applyColorSettings(fc, saturation(), brightness());
-    return colorSetAlpha(c, colorAlpha(lodColor));
+    return colorSetAlpha(fc, colorAlpha(lodColor));
 }
 void buildBox(int rx, int rz, int localX, int minY, int localZ, int blockWidth, int height,
         int colorIn, DPoint data, DPoint topData, DPoint bottomData, int faceSet, int material,
@@ -1046,6 +1017,11 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
         mp.meshCounts = mpPush.meshCounts;
         mp.meshInput = mpPush.meshInput;
     }
+    if (lane < 32)
+    {
+        gHeader[lane] = meshInputWord(mp.baseWord + uint(lane));
+    }
+    GroupMemoryBarrierWithGroupSync();
     int relX = tid & 63;
     int relZ = tid >> 6;
     for (int p = 0; p < 3; p++)
@@ -1069,21 +1045,25 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
             int waterBlockId = hdrI(H_WATER_BLOCK_ID);
             for (int i = 0; i < slices; i++)
             {
-                DPoint data = pointData(relX, relZ, i);
+                uint4 pointW = pointWords(relX, relZ, i);
+                DPoint data = makePoint(pointW.x, pointW.y);
                 if (hasZeroHeight(data) || !doesExist(data)) { break; }
                 int minY = getYMin(data);
                 int pointMaxY = getYMax(data);
                 int blockMaxY = pointMaxY - minY;
                 if (blockMaxY == 0) { continue; }
                 if (blockMaxY < 0) { break; }
-                DPoint topData = (i - 1) >= 0 ? pointData(relX, relZ, i - 1) : zeroPoint();
-                DPoint bottomData = (i + 1) < slices ? pointData(relX, relZ, i + 1) : colVoid(relX, relZ);
+                uint4 topW = (i > 0) ? pointWords(relX, relZ, i - 1) : uint4(0, 0, 0, 0);
+                uint4 bottomW = (i + 1) < slices ? pointWords(relX, relZ, i + 1) : uint4(0, 0, 0, 0);
+                DPoint topData = makePoint(topW.x, topW.y);
+                DPoint bottomRaw = makePoint(bottomW.x, bottomW.y);
+                DPoint bottomData = bottomRaw;
                 if (!doesExist(bottomData)) { bottomData = colVoid(relX, relZ); }
                 int material = getMaterial(data);
                 int skyLight = getLightSky(data);
                 int blockLight = getLightBlock(data);
-                int blockId = pointBlockId(relX, relZ, i);
-                int renderSet = pointSetIndex(relX, relZ, i);
+                int blockId = int(pointW.z);
+                int renderSet = int(pointW.w & 0xFFFFu);
                 if (renderSet == 0xFFFF) { renderSet = -1; }
                 int modelSet = -1;
                 if (modelsInColumn && renderSet >= 0 && setModelCount(renderSet) > 0) { modelSet = renderSet; }
@@ -1095,12 +1075,12 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
                 {
                     if (i > 0)
                     {
-                        int si = pointSetIndex(relX, relZ, i - 1);
+                        int si = int(topW.w & 0xFFFFu);
                         if (si != 0xFFFF) { topSet = si; }
                     }
-                    if ((i + 1) < slices && doesExist(pointData(relX, relZ, i + 1)))
+                    if ((i + 1) < slices && doesExist(bottomRaw))
                     {
-                        int si = pointSetIndex(relX, relZ, i + 1);
+                        int si = int(bottomW.w & 0xFFFFu);
                         if (si != 0xFFFF) { bottomSet = si; }
                     }
                 }
@@ -1123,32 +1103,34 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
         }
     }
 
+    uint waveSize = WaveGetLaneCount();
+    uint waveIndex = uint(lane) / waveSize;
+    [unroll]
     for (int p = 0; p < 3; p++)
     {
-        gGroupMinY[p * 64 + lane] = gPassMinY[p];
-        gGroupMaxY[p * 64 + lane] = gPassMaxY[p];
+        int waveMin = WaveActiveMin(gPassMinY[p]);
+        int waveMax = WaveActiveMax(gPassMaxY[p]);
+        if (WaveGetLaneIndex() == 0u)
+        {
+            gGroupMinY[p * 8 + int(waveIndex)] = waveMin;
+            gGroupMaxY[p * 8 + int(waveIndex)] = waveMax;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
-    for (int offset = 32; offset > 0; offset >>= 1)
-    {
-        for (int p = 0; p < 3; p++)
-        {
-            if (lane < offset)
-            {
-                gGroupMinY[p * 64 + lane] = min(gGroupMinY[p * 64 + lane], gGroupMinY[p * 64 + lane + offset]);
-                gGroupMaxY[p * 64 + lane] = max(gGroupMaxY[p * 64 + lane], gGroupMaxY[p * 64 + lane + offset]);
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
     if (lane == 0)
     {
+        int waveCount = 64 / int(waveSize);
         DescriptorHandle<RWStructuredBuffer<int>> counts = (DescriptorHandle<RWStructuredBuffer<int>>)mp.meshCounts;
         uint slotBase = mp.slot * uint(SLOT_COUNTER_WORDS);
         for (int p = 0; p < 3; p++)
         {
-            int mn = gGroupMinY[p * 64];
-            int mx = gGroupMaxY[p * 64];
+            int mn = 0x7FFFFFFF;
+            int mx = int(0x80000000);
+            for (int w = 0; w < waveCount; w++)
+            {
+                mn = min(mn, gGroupMinY[p * 8 + w]);
+                mx = max(mx, gGroupMaxY[p * 8 + w]);
+            }
             if (mn <= mx)
             {
                 InterlockedMin((*counts)[slotBase + uint(SLOT_MIN_Y_WORD + p)], mn);

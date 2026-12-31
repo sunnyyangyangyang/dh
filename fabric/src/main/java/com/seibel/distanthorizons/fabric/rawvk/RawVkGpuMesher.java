@@ -7,6 +7,7 @@ import com.seibel.distanthorizons.api.enums.rendering.EDhApiTransparency;
 import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
 import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.render.ColumnRenderSource;
+import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.ColumnRenderBufferBuilder;
 import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.LodQuadBuilder;
 import com.seibel.distanthorizons.core.dataObjects.render.textures.BlockRenderRegistry;
 import com.seibel.distanthorizons.core.dataObjects.render.textures.BlockRenderSet;
@@ -137,6 +138,8 @@ public final class RawVkGpuMesher
 	public static final int H_MODEL_OFFSET = 23;
 	public static final int H_COL_OFFSET = 24;
 	public static final int H_POINT_OFFSET = 25;
+	public static final int H_SIDE_HIDDEN_OFFSET = 26;
+	public static final int H_SIDE_HIDDEN_COUNT = 27;
 	// flags
 	public static final int F_DO_TRANSPARENCY = 1 << 0;
 	public static final int F_LOWER_FLUID = 1 << 1;
@@ -514,11 +517,18 @@ public final class RawVkGpuMesher
 			{
 				modelCount += set.modelQuads.length;
 			}
+			int modelSetCount = 0;
+			for (BlockRenderSet set : sets)
+			{
+				if (set.modelQuads.length > 0) { modelSetCount++; }
+			}
 			int setOffset = HEADER_WORDS;
 			int modelOffset = setOffset + sets.size() * SET_WORDS;
 			int colOffset = modelOffset + modelCount * MODEL_WORDS;
 			int pointOffset = colOffset + GRID * GRID * COL_WORDS;
-			int totalWords = pointOffset + GRID * GRID * verticalSlices * POINT_WORDS;
+			int sideHiddenOffset = pointOffset + GRID * GRID * verticalSlices * POINT_WORDS;
+			// terrain_mesh.slang reads points as uint4: every job block must start 16B-aligned (4 words).
+			int totalWords = (sideHiddenOffset + modelSetCount * modelSetCount + 3) & ~3;
 			allocatedBlock = allocateInputBlock(totalWords);
 			if (allocatedBlock == null)
 			{
@@ -532,6 +542,8 @@ public final class RawVkGpuMesher
 			MemoryUtil.memSet(inputArenaPointer + (long) allocatedBlock.startWord * 4L, 0, (long) totalWords * 4L);
 			if (LOAD_TIMING) { long now = System.nanoTime(); tAlloc = now - tPhase; tPhase = now; }
 			WordSink words = new WordSink(inputArenaPointer + (long) allocatedBlock.startWord * 4L);
+			float saturation = Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get();
+			float brightness = Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get();
 
 			// header
 			words.put(H_MIN_X, DhSectionPos.getMinCornerBlockX(source.pos));
@@ -548,8 +560,8 @@ public final class RawVkGpuMesher
 					| (caveCulling ? F_CAVE_CULLING : 0)
 					| ((grassMode & 7) << F_GRASS_MODE_SHIFT));
 			words.put(H_CAVE_CULL_MAX_Y, caveCullingMaxY);
-			words.put(H_SATURATION, Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get()));
-			words.put(H_BRIGHTNESS, Float.floatToRawIntBits(Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get()));
+			words.put(H_SATURATION, Float.floatToRawIntBits(saturation));
+			words.put(H_BRIGHTNESS, Float.floatToRawIntBits(brightness));
 			words.put(H_DIRT_COLOR, level.getDirtBlockColor());
 			words.put(H_WATER_SET, waterSetIndex);
 			words.put(H_WATER_BLOCK_ID, waterBlockId);
@@ -563,12 +575,17 @@ public final class RawVkGpuMesher
 			words.put(H_MODEL_OFFSET, modelOffset);
 			words.put(H_COL_OFFSET, colOffset);
 			words.put(H_POINT_OFFSET, pointOffset);
+			words.put(H_SIDE_HIDDEN_OFFSET, sideHiddenOffset);
+			words.put(H_SIDE_HIDDEN_COUNT, modelSetCount);
 
 			// set + model tables
 			int modelCursor = 0;
+			int[] compactSetIndex = new int[sets.size()];
+			int modelSetCursor = 0;
 			for (int si = 0; si < sets.size(); si++)
 			{
 				BlockRenderSet set = sets.get(si);
+				compactSetIndex[si] = set.modelQuads.length > 0 ? modelSetCursor++ : 0;
 				int off = setOffset + si * SET_WORDS;
 				IBlockStateWrapper blockState = set.blockState;
 				int flags = (blockState.isWaterlogged() ? 1 : 0) | (set.isFlatNearSide ? 2 : 0);
@@ -579,13 +596,16 @@ public final class RawVkGpuMesher
 				int tileCount = Math.min(set.faceTileIds.length, 10);
 				flags |= (tileCount & 0x1F) << 9;
 				words.put(off, flags);
+				words.put(off + 22, compactSetIndex[si]);
 				words.put(off + 1, modelCursor);
 				words.put(off + 2, set.modelQuads.length);
 				words.put(off + 3, Float.floatToRawIntBits(blockState.getMaxHorizontalModelOffset()));
 				words.put(off + 4, Float.floatToRawIntBits(blockState.getMaxVerticalModelOffset()));
 				for (int f = 0; f < 6; f++)
 				{
-					words.put(off + 5 + f, set.faceColors[f]);
+					int faceColor = set.faceColors[f];
+					// Bake the saturation/brightness settings here so the GPU mesher doesn't convert HSV per face/quad.
+					words.put(off + 5 + f, faceColor == 0 ? 0 : ColumnRenderBufferBuilder.applyColorSettings(faceColor, saturation, brightness));
 				}
 				for (int t = 0; t < 10; t += 2)
 				{
@@ -630,10 +650,31 @@ public final class RawVkGpuMesher
 					words.put(mo + 6, qflags);
 					int tileId = usesTextures ? (set.modelQuadTileIds[q] & 0xFFFF) : 0;
 					words.put(mo + 7, (quad.packedNormal & 0xFFFF) | (tileId << 16));
-					words.put(mo + 8, set.modelQuadColors[q]);
+					int quadColor = set.modelQuadColors[q];
+					words.put(mo + 8, quadColor == 0 ? 0 : ColumnRenderBufferBuilder.applyColorSettings(quadColor, saturation, brightness));
 					words.put(mo + 9, DhModelQuadTable.INSTANCE.getOrAddIndex(quad));
 				}
 				modelCursor += set.modelQuads.length;
+			}
+
+			if (modelSetCount > 0)
+			{
+				for (int ai = 0; ai < sets.size(); ai++)
+				{
+					BlockRenderSet setA = sets.get(ai);
+					if (setA.modelQuads.length == 0) { continue; }
+					for (int bi = 0; bi < sets.size(); bi++)
+					{
+						BlockRenderSet setB = sets.get(bi);
+						if (setB.modelQuads.length == 0) { continue; }
+						int mask = 0;
+						for (EDhDirection side : EDhDirection.ALL)
+						{
+							if (setA.isSideHiddenBy(setB, side)) { mask |= 1 << side.faceIndex; }
+						}
+						words.put(sideHiddenOffset + compactSetIndex[ai] * modelSetCount + compactSetIndex[bi], mask);
+					}
+				}
 			}
 
 			if (LOAD_TIMING) { long now = System.nanoTime(); tTable = now - tPhase; tPhase = now; }
@@ -687,7 +728,6 @@ public final class RawVkGpuMesher
 					words.put(co + 1, (int) (voidData >>> 32));
 					boolean modelsEnabled = drawModels && src.columnDrawsModels(sx, sz);
 					words.put(co + 2, 1 | (modelsEnabled ? 2 : 0));
-					int po = pointOffset + colIdx * verticalSlices * POINT_WORDS;
 					long[] colScratch = scratch.pointScratch;
 					if (colScratch.length < verticalSlices * 2)
 					{
@@ -697,7 +737,8 @@ public final class RawVkGpuMesher
 					int pointCount = src.packColumnJobWords(sx, sz, verticalSlices, palette, colScratch);
 					for (int i = 0; i < pointCount; i++)
 					{
-						int p = po + i * POINT_WORDS;
+						// Slice-major layout: uint4 per (slice, column), matching terrain_mesh.slang pointWords() (1<<20 slab etc. unchanged).
+						int p = pointOffset + (i * GRID * GRID + colIdx) * POINT_WORDS;
 						words.putLong(p, colScratch[i * 2]);
 						words.putLong(p + 2, colScratch[i * 2 + 1]);
 					}
