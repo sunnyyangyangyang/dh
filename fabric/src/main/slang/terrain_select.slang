@@ -99,6 +99,8 @@ void selectMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     DescriptorHandle<StructuredBuffer<SceneNode>> scene =
         (DescriptorHandle<StructuredBuffer<SceneNode>>)select.scene;
     SceneNode node = (*scene)[nodeIndex];
+    // A node without a container can never be selected; skip the distance math and ancestor walk.
+    if ((node.minCorner.w & 1) == 0) { return; }
     int expectedDetail = expectedDetailFor(node);
     if (!nodeSelects(node, expectedDetail)) { return; }
     int parent = node.minCorner.z;

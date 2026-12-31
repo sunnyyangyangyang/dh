@@ -14,8 +14,8 @@ struct VertSharedUniformBlock
     float uMircoOffset;
     float uEarthRadius;
     float uFrameMod8;
-    float uViewWidth;
-    float uViewHeight;
+    float uInvViewWidth;
+    float uInvViewHeight;
     float _pad0;
     int3 uCorseCameraPos;
     float _pad1;

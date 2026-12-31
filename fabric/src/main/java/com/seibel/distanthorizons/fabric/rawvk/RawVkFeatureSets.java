@@ -29,7 +29,8 @@ public final class RawVkFeatureSets
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceShaderUntypedPointersFeaturesKHR.class), "shaderUntypedPointers"),
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceDescriptorHeapFeaturesEXT.class), "descriptorHeap"),
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceMeshShaderFeaturesEXT.class), "meshShader"),
-					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceMeshShaderFeaturesEXT.class), "taskShader")));
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceMeshShaderFeaturesEXT.class), "taskShader"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceFeatures2.class), "shaderInt64")));
 	
 	private RawVkFeatureSets() { }
 	

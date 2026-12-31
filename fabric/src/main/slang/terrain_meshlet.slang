@@ -30,7 +30,7 @@ static const float2 jitterOffsets[8] =
 
 float2 TAAJitter(float2 coord, float w)
 {
-    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w / float2(root.vertShared.uViewWidth, root.vertShared.uViewHeight));
+    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w * float2(root.vertShared.uInvViewWidth, root.vertShared.uInvViewHeight));
     return coord + offset;
 }
 
@@ -62,8 +62,11 @@ TerrainVarying computeTerrainVertex(DhVertex vertex, int3 modelOffset, float4 li
     {
         float localRadius = root.vertShared.uEarthRadius + vertexYPos;
         float phi = length(vertexWorldPos.xz) / localRadius;
-        vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
-        vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
+        if (phi > 1e-6)
+        {
+            vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
+            vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
+        }
     }
 
     float4 vertexColor = float4(lightMapColor.xyz, 1.0);
@@ -145,7 +148,8 @@ void applyNoise(inout float4 fragColor, float3 vPos, float viewDist)
 
     float noiseAmplification = root.fragUniform.uNoiseIntensity;
     float lum = (fragColor.r + fragColor.g + fragColor.b) / 3.0;
-    noiseAmplification = (1.0 - pow(lum * 2.0 - 1.0, 2.0)) * noiseAmplification;
+    float lumCentered = lum * 2.0 - 1.0;
+    noiseAmplification = (1.0 - lumCentered * lumCentered) * noiseAmplification;
     noiseAmplification *= fragColor.a;
 
     float randomValue = rand(quantizeColor(fixedVPos, root.fragUniform.uNoiseSteps)) * 2.0 * noiseAmplification - noiseAmplification;
@@ -172,8 +176,8 @@ static const float bayer4x4[16] =
 
 float bayerMatrix4x4(float2 st)
 {
-    int x = int(fmod(st.x, 4.0));
-    int y = int(fmod(st.y, 4.0));
+    int x = int(st.x) & 3;
+    int y = int(st.y) & 3;
     int index = y * 4 + x;
     return bayer4x4[index] / 16.0;
 }

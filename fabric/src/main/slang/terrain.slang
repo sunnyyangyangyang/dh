@@ -4,7 +4,6 @@
 struct TerrainVarying
 {
     float4 position : SV_Position;
-    [[vk::location(0)]] float3 vPos;
     [[vk::location(1)]] float4 vertexColor;
     [[vk::location(2)]] float3 vertexWorldPos;
     [[vk::location(3)]] float3 vBlockPos;
@@ -31,7 +30,7 @@ static const float2 jitterOffsets[8] =
 
 float2 TAAJitter(float2 coord, float w)
 {
-    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w / float2(root.vertShared.uViewWidth, root.vertShared.uViewHeight));
+    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w * float2(root.vertShared.uInvViewWidth, root.vertShared.uInvViewHeight));
     return coord + offset;
 }
 
@@ -43,7 +42,6 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID)
     uint meta = vertex.meta;
 
     TerrainVarying o;
-    o.vPos = vPosition;
     o.vBlockPos = vPosition;
     o.vNormalIndex = vertex.normalIndex;
     o.vTextureTileId = vertex.textureTileId;
@@ -67,13 +65,16 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID)
     {
         float localRadius = root.vertShared.uEarthRadius + vertexYPos;
         float phi = length(vertexWorldPos.xz) / localRadius;
-        vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
-        vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
+        if (phi > 1e-6)
+        {
+            vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
+            vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
+        }
     }
 
     uint lights = meta & 0xFFu;
-    float skyLight = (float(lights / 16u) + 0.5) / 16.0;
-    float blockLight = (fmod(float(lights), 16.0) + 0.5) / 16.0;
+    float skyLight = float(lights >> 4u) * (1.0 / 16.0) + (0.5 / 16.0);
+    float blockLight = float(lights & 15u) * (1.0 / 16.0) + (0.5 / 16.0);
     DescriptorHandle<Texture2D<float4>> lightMap = (DescriptorHandle<Texture2D<float4>>)root.lightMapImage;
     DescriptorHandle<SamplerState> lightMapSampler = (DescriptorHandle<SamplerState>)root.lightMapSampler;
     float4 lightMapColor = (*lightMap).SampleLevel((*lightMapSampler), float2(skyLight, blockLight), 0.0);
@@ -119,7 +120,8 @@ void applyNoise(inout float4 fragColor, float3 vPos, float viewDist)
 
     float noiseAmplification = root.fragUniform.uNoiseIntensity;
     float lum = (fragColor.r + fragColor.g + fragColor.b) / 3.0;
-    noiseAmplification = (1.0 - pow(lum * 2.0 - 1.0, 2.0)) * noiseAmplification;
+    float lumCentered = lum * 2.0 - 1.0;
+    noiseAmplification = (1.0 - lumCentered * lumCentered) * noiseAmplification;
     noiseAmplification *= fragColor.a;
 
     float randomValue = rand(quantizeColor(fixedVPos, root.fragUniform.uNoiseSteps)) * 2.0 * noiseAmplification - noiseAmplification;
@@ -146,8 +148,8 @@ static const float bayer4x4[16] =
 
 float bayerMatrix4x4(float2 st)
 {
-    int x = int(fmod(st.x, 4.0));
-    int y = int(fmod(st.y, 4.0));
+    int x = int(st.x) & 3;
+    int y = int(st.y) & 3;
     int index = y * 4 + x;
     return bayer4x4[index] / 16.0;
 }
@@ -224,7 +226,7 @@ float4 fragMain(TerrainVarying input) : SV_Target
     if (root.fragUniform.uNoiseEnabled != 0
         && input.vTextureTileId == 0u)
     {
-        applyNoise(fragColor, input.vPos, viewDist);
+        applyNoise(fragColor, input.vBlockPos, viewDist);
     }
 
     return fragColor;

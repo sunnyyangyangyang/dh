@@ -153,8 +153,8 @@ int dh_getWaterSurface256(uint cornerDrops, float2 xz)
 float4 dh_sampleLightMap(uint meta)
 {
     uint lights = meta & 0xFFu;
-    float skyLight = (float(lights / 16u) + 0.5) / 16.0;
-    float blockLight = (fmod(float(lights), 16.0) + 0.5) / 16.0;
+    float skyLight = float(lights >> 4u) * (1.0 / 16.0) + (0.5 / 16.0);
+    float blockLight = float(lights & 15u) * (1.0 / 16.0) + (0.5 / 16.0);
     DescriptorHandle<Texture2D<float4>> lightMap = (DescriptorHandle<Texture2D<float4>>)root.lightMapImage;
     DescriptorHandle<SamplerState> lightMapSampler = (DescriptorHandle<SamplerState>)root.lightMapSampler;
     return (*lightMap).SampleLevel((*lightMapSampler), float2(skyLight, blockLight), 0.0);

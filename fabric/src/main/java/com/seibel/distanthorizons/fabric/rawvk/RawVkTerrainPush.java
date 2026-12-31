@@ -37,8 +37,8 @@ final class RawVkTerrainPush
 		buffer.putFloat(base + 8, 0.01f);
 		buffer.putFloat(base + 12, earthCurveRatio);
 		buffer.putFloat(base + 16, (float) frameIndexMod8);
-		buffer.putFloat(base + 20, (float) colorWidth);
-		buffer.putFloat(base + 24, (float) colorHeight);
+		buffer.putFloat(base + 20, colorWidth > 0 ? 1.0f / (float) colorWidth : 0.0f);
+		buffer.putFloat(base + 24, colorHeight > 0 ? 1.0f / (float) colorHeight : 0.0f);
 		buffer.putFloat(base + 28, 0.0f);
 		buffer.putInt(base + 32, camFloorX);
 		buffer.putInt(base + 36, camFloorY);

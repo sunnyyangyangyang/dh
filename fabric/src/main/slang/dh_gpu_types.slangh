@@ -10,7 +10,7 @@ static const int MESH_SLOT_PAGES = 80;
 static const int MESH_OPAQUE_MAX_RECORDS = 65536;
 static const int MESH_NOSSAO_MAX_RECORDS = 81920;
 static const int MESH_TRANSPARENT_MAX_RECORDS = 16384;
-static const int SLAB_RECORDS = 720896;
+static const int SLAB_RECORDS = 1048576; // 1 << 20 records (512 pages of 2048)
 static const int MESH_PAGE_TABLE_BASE_WORD = 131080; // MAX_SLOTS(8192) * 16 + 8
 static const int MESH_LOST_WORD = 131072;            // MAX_SLOTS(8192) * 16
 // DrawItem record selector encoding:
@@ -25,8 +25,8 @@ struct VertSharedUniformBlock
     float uMircoOffset;
     float uEarthRadius;
     float uFrameMod8;
-    float uViewWidth;
-    float uViewHeight;
+    float uInvViewWidth;
+    float uInvViewHeight;
     float _pad0;
     int3 uCorseCameraPos;
     float _pad1;

@@ -38,7 +38,7 @@ static const int SLOT_PAGES = 80;
 static const int CAP_OPAQUE = 65536;
 static const int CAP_NOSSAO = 81920;
 static const int CAP_TRANSPARENT = 16384;
-static const int SLAB_RECORDS = 720896;
+static const int SLAB_RECORDS = 1048576; // keep in sync with dh_gpu_types.slangh
 static const int SLOT_COUNTER_WORDS = 16;
 static const int SLOT_MIN_Y_WORD = 6;
 static const int SLOT_MAX_Y_WORD = 9;
@@ -236,7 +236,7 @@ int applyShade(int c, float shade)
 int ahsvToArgb(float a, float h, float s, float v)
 {
     if (a > 1.0f) { a = 1.0f; }
-    if (h > 360.0f) { h -= 350.0f; }
+    if (h > 360.0f) { h -= 360.0f; }
     if (s > 1.0f) { s = 1.0f; }
     if (v > 1.0f) { v = 1.0f; }
     if (s == 0.0f) { return argbFloat(a, v, v, v); }
@@ -439,11 +439,17 @@ int3 crossI(int3 a, int3 b)
     return int3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 }
 int dotI(int3 a, int3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+int64_t dot64I(int3 a, int3 b)
+{
+    return int64_t(a.x) * int64_t(b.x) + int64_t(a.y) * int64_t(b.y) + int64_t(a.z) * int64_t(b.z);
+}
 bool pointOnQuad(int ni, int3 point)
 {
     int3 c0 = mqCorner(ni, 0); int3 c1 = mqCorner(ni, 1);
     int3 c2 = mqCorner(ni, 2); int3 c3 = mqCorner(ni, 3);
     int3 facing = crossI(c2 - c0, c3 - c1);
+    // dot(cross, facing) can reach ~1.2e12, so the edge tests need 64-bit products.
+    if (facing.x == 0 && facing.y == 0 && facing.z == 0) { return false; }
     for (int e = 0; e < 4; e++)
     {
         int3 from = (e == 0) ? c0 : ((e == 1) ? c1 : ((e == 2) ? c2 : c3));
@@ -451,9 +457,9 @@ bool pointOnQuad(int ni, int3 point)
         int3 edge = to - from;
         int3 toPoint = point - from;
         int3 edgeCross = crossI(edge, toPoint);
-        if (dotI(toPoint, facing) != 0 || dotI(edgeCross, facing) < 0) { return false; }
+        if (dot64I(toPoint, facing) != 0 || dot64I(edgeCross, facing) < 0) { return false; }
     }
-    return dotI(facing, facing) != 0;
+    return true;
 }
 bool quadInsideNeighbor(int mi, int ni, int side)
 {
@@ -723,11 +729,11 @@ void emitSegCtx(int dir, int x, int y, int z, int width, int height, int color, 
 float columnHeight(int rx, int rz, int materialId, int y)
 {
     if (!colPresent(rx, rz)) { return -1.0f; }
-    for (int i = 0; i < verticalSlices(); i++)
+    int firstSlice = firstIndexBelowY(rx, rz, y + 1);
+    for (int i = firstSlice; i < verticalSlices(); i++)
     {
         DPoint data = pointData(rx, rz, i);
         if (!doesExist(data) || hasZeroHeight(data)) { break; }
-        if (getYMin(data) > y) { continue; }
         if (getYMax(data) <= y) { return 0.0f; }
         int dataMaterial = getMaterial(data);
         if (dataMaterial != materialId) { return (dataMaterial == 14) ? 0.0f : -1.0f; }
@@ -757,12 +763,13 @@ int toDrop(float height)
 {
     return min(int(floor((1.0f - height) * 16.0f + 0.5f)), 15);
 }
-int createCornerDrop(int rx, int rz, int i, DPoint data)
+int createCornerDrop(int rx, int rz, int i, DPoint data, DPoint topData)
 {
     int materialId = getMaterial(data);
     int y = getYMax(data) - 1;
     if (pointWaterlogged(rx, rz, i)) { return 0; }
-    float height = columnHeight(rx, rz, materialId, y);
+    // Center column height is already known from the current point and its slice above.
+    float height = (i > 0 && isSameFluidOnTop(data, topData)) ? 1.0f : float(pointFluid(rx, rz, i)) / 9.0f;
     if (height >= 1.0f) { return 0; }
     float north = columnHeight(rx, rz - 1, materialId, y);
     float south = columnHeight(rx, rz + 1, materialId, y);
@@ -821,8 +828,15 @@ void checkModelSide(int side, int blockY, int modelSet, int pointMinY, int point
     }
     int adjRx = rx + (side == 5 ? 1 : (side == 4 ? -1 : 0));
     int adjRz = rz + (side == 3 ? 1 : (side == 2 ? -1 : 0));
-    bool adjUsable = colPresent(adjRx, adjRz) && colModels(adjRx, adjRz);
-    for (int ai = 0; ai < verticalSlices(); ai++)
+    if (!colPresent(adjRx, adjRz))
+    {
+        hidden = false;
+        sideLight = 15;
+        return;
+    }
+    bool adjUsable = colModels(adjRx, adjRz);
+    int firstSlice = firstIndexBelowY(adjRx, adjRz, blockY + 1);
+    for (int ai = firstSlice; ai < verticalSlices(); ai++)
     {
         DPoint adjPoint = pointData(adjRx, adjRz, ai);
         if (!doesExist(adjPoint)) { break; }
@@ -1091,7 +1105,7 @@ void meshMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId 
                     }
                 }
                 int topDrops = 0;
-                if (lowerFluid && isFluidData(data)) { topDrops = createCornerDrop(relX, relZ, i, data); }
+                if (lowerFluid && isFluidData(data)) { topDrops = createCornerDrop(relX, relZ, i, data, topData); }
                 int color = applyColorSettings(getColor(data), saturation(), brightness());
                 int rawColor = getColor(data);
                 if (modelSet >= 0)

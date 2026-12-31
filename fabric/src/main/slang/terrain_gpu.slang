@@ -1,15 +1,17 @@
 #include "dh_gpu_decode.slangh"
 
-// Cross-stage ABI: same locations/qualifiers as DH's terrain/blaze shaders.
+// GPU-driven terrain vertex/fragment path (Vulkan indexed indirect draw).
+// Varying budget: 52B/vertex (position 16 + color 16 + vPosOrUv 12 + viewDist 4 + packed ids 4).
 struct TerrainVarying
 {
     float4 position : SV_Position;
     [[vk::location(0)]] float4 vertexColor;
-    [[vk::location(1)]] float3 vertexWorldPos;
-    [[vk::location(2)]] float3 vBlockPos;
-    // bits 0..2 normal index, 3..18 texture tile id, 19 model-uv flag; packing cuts vertex output bandwidth
+    // Texel-projected face UV when textureTileId != 0, block-local position when textureTileId == 0
+    // (the two uses are mutually exclusive in fragMain, so one float3 serves both).
+    [[vk::location(1)]] float3 vPosOrUv;
+    [[vk::location(2)]] float vViewDist;
+    // bits 0..2 normal index, 3..18 texture tile id, 19 model-uv flag
     [[vk::location(3)]] nointerpolation uint vPackedIds;
-    [[vk::location(4)]] float2 vModelUv;
 };
 
 // fraction of their distance flat models are pulled toward the camera
@@ -29,8 +31,19 @@ static const float2 jitterOffsets[8] =
 
 float2 TAAJitter(float2 coord, float w)
 {
-    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w / float2(root.vertShared.uViewWidth, root.vertShared.uViewHeight));
+    float2 offset = jitterOffsets[int(root.vertShared.uFrameMod8)] * (w * float2(root.vertShared.uInvViewWidth, root.vertShared.uInvViewHeight));
     return coord + offset;
+}
+
+// The normal index order is EDhDirection: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east
+float2 blockFaceUv(float3 pos, uint normalIndex)
+{
+    if (normalIndex == 0u) return float2(pos.x, 1.0 - pos.z); // down
+    if (normalIndex == 1u) return float2(pos.x, pos.z); // up
+    if (normalIndex == 2u) return float2(1.0 - pos.x, 1.0 - pos.y); // north
+    if (normalIndex == 3u) return float2(pos.x, 1.0 - pos.y); // south
+    if (normalIndex == 4u) return float2(pos.z, 1.0 - pos.y); // west
+    return float2(1.0 - pos.z, 1.0 - pos.y); // east
 }
 
 [shader("vertex")]
@@ -45,10 +58,18 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID, uint itemIndex : SV_StartIn
     uint meta = vertex.meta;
 
     TerrainVarying o;
-    o.vBlockPos = vPosition;
     o.vPackedIds = (vertex.normalIndex & 7u) | ((vertex.textureTileId & 0xFFFFu) << 3u)
             | (((vertex.flags & DH_MODEL_UV_FLAG) != 0u ? 1u : 0u) << 19u);
-    o.vModelUv = vertex.modelUv;
+    if (vertex.textureTileId != 0u)
+    {
+        float2 uv = ((vertex.flags & DH_MODEL_UV_FLAG) != 0u)
+                ? vertex.modelUv : blockFaceUv(vertex.position, vertex.normalIndex);
+        o.vPosOrUv = float3(uv, 0.0);
+    }
+    else
+    {
+        o.vPosOrUv = vPosition;
+    }
 
     int3 relOffset = modelOffset - root.vertShared.uCorseCameraPos;
     float3 vertexWorldPos = vPosition + (float3(relOffset) - root.vertShared.uFineCameraPos);
@@ -67,13 +88,16 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID, uint itemIndex : SV_StartIn
     {
         float localRadius = root.vertShared.uEarthRadius + vertexYPos;
         float phi = length(vertexWorldPos.xz) / localRadius;
-        vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
-        vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
+        if (phi > 1e-6)
+        {
+            vertexWorldPos.y += (cos(phi) - 1.0) * localRadius;
+            vertexWorldPos.xz = vertexWorldPos.xz * sin(phi) / phi;
+        }
     }
 
     uint lights = meta & 0xFFu;
-    float skyLight = (float(lights / 16u) + 0.5) / 16.0;
-    float blockLight = (fmod(float(lights), 16.0) + 0.5) / 16.0;
+    float skyLight = float(lights >> 4u) * (1.0 / 16.0) + (0.5 / 16.0);
+    float blockLight = float(lights & 15u) * (1.0 / 16.0) + (0.5 / 16.0);
     DescriptorHandle<Texture2D<float4>> lightMap = (DescriptorHandle<Texture2D<float4>>)root.lightMapImage;
     DescriptorHandle<SamplerState> lightMapSampler = (DescriptorHandle<SamplerState>)root.lightMapSampler;
     float4 lightMapColor = (*lightMap).SampleLevel((*lightMapSampler), float2(skyLight, blockLight), 0.0);
@@ -95,7 +119,7 @@ TerrainVarying vertMain(uint vertexId : SV_VertexID, uint itemIndex : SV_StartIn
         position.xy = TAAJitter(position.xy, position.w);
     }
 
-    o.vertexWorldPos = vertexWorldPos;
+    o.vViewDist = length(vertexWorldPos);
     o.position = position;
     o.vertexColor = vertexColor;
     return o;
@@ -119,7 +143,8 @@ void applyNoise(inout float4 fragColor, float3 vPos, float viewDist)
 
     float noiseAmplification = root.fragUniform.uNoiseIntensity;
     float lum = (fragColor.r + fragColor.g + fragColor.b) / 3.0;
-    noiseAmplification = (1.0 - pow(lum * 2.0 - 1.0, 2.0)) * noiseAmplification;
+    float lumCentered = lum * 2.0 - 1.0;
+    noiseAmplification = (1.0 - lumCentered * lumCentered) * noiseAmplification;
     noiseAmplification *= fragColor.a;
 
     float randomValue = rand(quantizeColor(fixedVPos, root.fragUniform.uNoiseSteps)) * 2.0 * noiseAmplification - noiseAmplification;
@@ -146,23 +171,10 @@ static const float bayer4x4[16] =
 
 float bayerMatrix4x4(float2 st)
 {
-    int x = int(fmod(st.x, 4.0));
-    int y = int(fmod(st.y, 4.0));
+    int x = int(st.x) & 3;
+    int y = int(st.y) & 3;
     int index = y * 4 + x;
     return bayer4x4[index] / 16.0;
-}
-
-// The normal index order is EDhDirection: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east
-float2 blockFaceUv(TerrainVarying input)
-{
-    float3 pos = input.vBlockPos;
-    uint normalIndex = input.vPackedIds & 7u;
-    if (normalIndex == 0u) return float2(pos.x, 1.0 - pos.z); // down
-    if (normalIndex == 1u) return float2(pos.x, pos.z); // up
-    if (normalIndex == 2u) return float2(1.0 - pos.x, 1.0 - pos.y); // north
-    if (normalIndex == 3u) return float2(pos.x, 1.0 - pos.y); // south
-    if (normalIndex == 4u) return float2(pos.z, 1.0 - pos.y); // west
-    return float2(1.0 - pos.z, 1.0 - pos.y); // east
 }
 
 [shader("fragment")]
@@ -181,7 +193,7 @@ float4 fragMain(TerrainVarying input) : SV_Target
         (*blockAtlas).GetDimensions(atlasWidth, atlasHeight);
         float2 atlasSize = float2(float(atlasWidth), float(atlasHeight));
         float2 tileOrigin = float2(float(textureTileId % 256u), float(textureTileId / 256u)) * 16.0;
-        float2 faceUv = (usesModelUv != 0u) ? min(input.vModelUv, float2(0.999, 0.999)) : blockFaceUv(input);
+        float2 faceUv = (usesModelUv != 0u) ? min(input.vPosOrUv.xy, float2(0.999, 0.999)) : input.vPosOrUv.xy;
         float2 tileScale = 16.0 / atlasSize;
         float2 uv = tileOrigin / atlasSize + frac(faceUv) * tileScale;
         float4 tile = (*blockAtlas).SampleGrad((*blockAtlasSampler), uv, ddx(faceUv) * tileScale, ddy(faceUv) * tileScale);
@@ -203,7 +215,7 @@ float4 fragMain(TerrainVarying input) : SV_Target
         }
     }
 
-    float viewDist = length(input.vertexWorldPos);
+    float viewDist = input.vViewDist;
 
     if (root.fragUniform.uDitherDhRendering != 0)
     {
@@ -227,7 +239,7 @@ float4 fragMain(TerrainVarying input) : SV_Target
     if (root.fragUniform.uNoiseEnabled != 0
         && textureTileId == 0u)
     {
-        applyNoise(fragColor, input.vBlockPos, viewDist);
+        applyNoise(fragColor, input.vPosOrUv, viewDist);
     }
 
     return fragColor;

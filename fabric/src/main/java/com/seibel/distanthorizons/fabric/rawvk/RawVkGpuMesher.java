@@ -90,12 +90,12 @@ public final class RawVkGpuMesher
 	public static final int NOSSAO_MAX_RECORDS = NOSSAO_PAGES * PAGE_RECORDS;
 	public static final int TRANSPARENT_MAX_RECORDS = TRANSPARENT_PAGES * PAGE_RECORDS;
 	// EXTREME horizontal quality at a 512-chunk radius loads 3k+ sections:
-	// 8192 slots and 160 lazy slabs (up to ~3.5 GiB record arena) leave headroom above the
-	// observed 128-slab saturation (45007/45056 pages on flyZoom).
+	// 8192 slots and 160 lazy slabs of 1<<20 records (512 pages/slab, up to ~5.4 GiB record arena)
+	// leave headroom above the observed 45007 pages on flyZoom.
 	// Keep MESH_PAGE_TABLE_BASE_WORD / MESH_LOST_WORD in dh_gpu_types.slangh and
 	// terrain_mesh.slang in sync with MAX_SLOTS * SLOT_COUNTER_WORDS.
 	public static final int MAX_SLOTS = 8192;
-	public static final int SLAB_RECORDS = 720896;
+	public static final int SLAB_RECORDS = 1 << 20;
 	public static final int SLAB_PAGES = SLAB_RECORDS / PAGE_RECORDS;
 	public static final int MAX_SLABS = 160;
 	public static final int MAX_PAGES = MAX_SLABS * SLAB_PAGES;
