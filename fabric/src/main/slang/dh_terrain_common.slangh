@@ -1,0 +1,163 @@
+// Shared fragment-stage terrain shading helpers for the rawvk terrain shaders.
+// Include after the shader's TerrainRoot header (dh_gpu_decode.slangh or dh_terrain.slangh).
+#ifndef DH_TERRAIN_COMMON_SLANGH
+#define DH_TERRAIN_COMMON_SLANGH
+
+// 1 = compile a measurement-only fragment variant with every discard removed (no early-Z defeat).
+#ifndef TERRAIN_NO_DISCARD_EXPERIMENT
+#define TERRAIN_NO_DISCARD_EXPERIMENT 0
+#endif
+
+// The random functions for different dimensions
+float rand(float co) { return frac(sin(co * (91.3458)) * 47453.5453); }
+float rand(float2 co) { return frac(sin(dot(co.xy, float2(12.9898, 78.233))) * 43758.5453); }
+float rand(float3 co) { return rand(co.xy + rand(co.z)); }
+
+float3 quantizeColor(float3 val, int stepSize)
+{
+    float s = float(stepSize);
+    return floor(val * s) / s;
+}
+
+static const float bayer4x4[16] =
+{
+    0.0,  8.0,  2.0, 10.0,
+    12.0, 4.0, 14.0,  6.0,
+    3.0, 11.0,  1.0,  9.0,
+    15.0, 7.0, 13.0,  5.0
+};
+
+float bayerMatrix4x4(float2 st)
+{
+    int x = int(st.x) & 3;
+    int y = int(st.y) & 3;
+    int index = y * 4 + x;
+    return bayer4x4[index] / 16.0;
+}
+
+// The normal index order is EDhDirection: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east
+float2 blockFaceUv(float3 pos, uint normalIndex)
+{
+    if (normalIndex == 0u) return float2(pos.x, 1.0 - pos.z); // down
+    if (normalIndex == 1u) return float2(pos.x, pos.z); // up
+    if (normalIndex == 2u) return float2(1.0 - pos.x, 1.0 - pos.y); // north
+    if (normalIndex == 3u) return float2(pos.x, 1.0 - pos.y); // south
+    if (normalIndex == 4u) return float2(pos.z, 1.0 - pos.y); // west
+    return float2(1.0 - pos.z, 1.0 - pos.y); // east
+}
+
+float3 faceNormalFromIndex(uint normalIndex)
+{
+    if (normalIndex == 0u) return float3(0.0, -1.0, 0.0);
+    if (normalIndex == 1u) return float3(0.0, 1.0, 0.0);
+    if (normalIndex == 2u) return float3(0.0, 0.0, -1.0);
+    if (normalIndex == 3u) return float3(0.0, 0.0, 1.0);
+    if (normalIndex == 4u) return float3(-1.0, 0.0, 0.0);
+    return float3(1.0, 0.0, 0.0);
+}
+
+void applyNoise(inout float4 fragColor, float3 vPos, float viewDist, int boxNormalIndex)
+{
+    // Axis-aligned box faces carry an exact face normal in vPackedIds; only model-UV faces
+    // need screen derivatives (which also avoids normalize(0) NaN on degenerate quads).
+    float3 vertexNormal;
+    if (boxNormalIndex >= 0)
+    {
+        vertexNormal = faceNormalFromIndex(uint(boxNormalIndex));
+    }
+    else
+    {
+        vertexNormal = normalize(cross(ddy(vPos.xyz), ddx(vPos.xyz)));
+    }
+    float3 fixedVPos = vPos.xyz + vertexNormal * 0.001;
+
+    float noiseAmplification = root.fragUniform.uNoiseIntensity;
+    float lum = (fragColor.r + fragColor.g + fragColor.b) / 3.0;
+    float lumCentered = lum * 2.0 - 1.0;
+    noiseAmplification = (1.0 - lumCentered * lumCentered) * noiseAmplification;
+    noiseAmplification *= fragColor.a;
+
+    float randomValue = rand(quantizeColor(fixedVPos, root.fragUniform.uNoiseSteps)) * 2.0 * noiseAmplification - noiseAmplification;
+
+    float3 newCol = fragColor.rgb + (1.0 - fragColor.rgb) * randomValue;
+    newCol = clamp(newCol, 0.0, 1.0);
+
+    if (root.fragUniform.uNoiseDropoff != 0)
+    {
+        float distF = min(viewDist / float(root.fragUniform.uNoiseDropoff), 1.0);
+        newCol = lerp(newCol, fragColor.rgb, distF);
+    }
+
+    fragColor.rgb = newCol;
+}
+
+// Shared fragment body for terrain_gpu.slang, terrain_meshlet.slang and terrain.slang.
+// uvRaw is the interpolation-ready face UV (model UV or blockFaceUv output, unclamped).
+float4 terrainFrag(
+    float4 fragColor, float2 screenPos,
+    uint textureTileId, uint usesModelUv, uint normalIndex,
+    float2 uvRaw, float3 blockPos, float viewDist)
+{
+    float2 faceUv = (usesModelUv != 0u) ? min(uvRaw, float2(0.999, 0.999)) : uvRaw;
+    // Derivatives are evaluated before any discard (uniform control flow), then the
+    // explicit gradients feed SampleGrad after the clip/dither discard skips the sample.
+    float2 duvDx = float2(0.0, 0.0);
+    float2 duvDy = float2(0.0, 0.0);
+    if (textureTileId != 0u)
+    {
+        duvDx = ddx(faceUv);
+        duvDy = ddy(faceUv);
+    }
+
+#if TERRAIN_NO_DISCARD_EXPERIMENT == 0
+    if (root.fragUniform.uDitherDhRendering != 0)
+    {
+        float worldNoise = bayerMatrix4x4(screenPos);
+        worldNoise += 0.001;
+        float fadeStep = smoothstep(root.fragUniform.uClipDistance, root.fragUniform.uClipDistance * 1.5, viewDist);
+        if (fadeStep <= worldNoise) { discard; }
+    }
+    else
+    {
+        if (viewDist < root.fragUniform.uClipDistance && root.fragUniform.uClipDistance > 0.0) { discard; }
+    }
+#endif
+
+    if (textureTileId != 0u)
+    {
+        DescriptorHandle<Texture2D<float4>> blockAtlas = (DescriptorHandle<Texture2D<float4>>)root.atlasImage;
+        DescriptorHandle<SamplerState> blockAtlasSampler = (DescriptorHandle<SamplerState>)root.atlasSampler;
+        float2 invAtlasSize = float2(root.vertShared.uInvAtlasWidth, root.vertShared.uInvAtlasHeight);
+        float2 tileOrigin = float2(float(textureTileId % 256u), float(textureTileId / 256u)) * 16.0;
+        float2 tileScale = 16.0 * invAtlasSize;
+        float2 uv = tileOrigin * invAtlasSize + frac(faceUv) * tileScale;
+        float4 tile = (*blockAtlas).SampleGrad((*blockAtlasSampler), uv, duvDx * tileScale, duvDy * tileScale);
+
+#if TERRAIN_NO_DISCARD_EXPERIMENT == 0
+        // Clear pixels in model textures are cut out when the filtered sample isn't fully opaque.
+        if (usesModelUv != 0u && tile.a < 1.0)
+        {
+            if ((*blockAtlas).Load(int3(int2(tileOrigin + faceUv * 16.0), 0)).a == 0.0) { discard; }
+        }
+#endif
+
+        float3 clampedColor = clamp(fragColor.rgb * (tile.rgb * 2.0), 0.0, 1.0);
+        fragColor.rgb = lerp(fragColor.rgb, clampedColor, tile.a);
+
+        // transparent faces use the texture's opacity
+        if (fragColor.a < 254.5 / 255.0)
+        {
+            fragColor.a = tile.a;
+        }
+    }
+
+    if (root.fragUniform.uNoiseEnabled != 0
+        && textureTileId == 0u)
+    {
+        applyNoise(fragColor, blockPos, viewDist, usesModelUv != 0u ? -1 : int(normalIndex));
+    }
+
+    return fragColor;
+}
+
+#endif

@@ -17,7 +17,7 @@ final class RawVkTerrainPush
 	private RawVkTerrainPush() { }
 
 	static void putVertShared(ByteBuffer buffer, int base, RenderParam renderParams,
-			int frameIndexMod8, int colorWidth, int colorHeight)
+			int frameIndexMod8, int colorWidth, int colorHeight, int atlasWidth, int atlasHeight)
 	{
 		float earthCurveRatio = Config.Client.Advanced.Graphics.Experimental.earthCurveRatio.get();
 		if (earthCurveRatio < -1.0f || earthCurveRatio > 1.0f)
@@ -39,11 +39,11 @@ final class RawVkTerrainPush
 		buffer.putFloat(base + 16, (float) frameIndexMod8);
 		buffer.putFloat(base + 20, colorWidth > 0 ? 1.0f / (float) colorWidth : 0.0f);
 		buffer.putFloat(base + 24, colorHeight > 0 ? 1.0f / (float) colorHeight : 0.0f);
-		buffer.putFloat(base + 28, 0.0f);
+		buffer.putFloat(base + 28, atlasWidth > 0 ? 1.0f / (float) atlasWidth : 0.0f);
 		buffer.putInt(base + 32, camFloorX);
 		buffer.putInt(base + 36, camFloorY);
 		buffer.putInt(base + 40, camFloorZ);
-		buffer.putFloat(base + 44, 0.0f);
+		buffer.putFloat(base + 44, atlasHeight > 0 ? 1.0f / (float) atlasHeight : 0.0f);
 		buffer.putFloat(base + 48, (float) (renderParams.exactCameraPosition.x - camFloorX));
 		buffer.putFloat(base + 52, (float) (renderParams.exactCameraPosition.y - camFloorY));
 		buffer.putFloat(base + 56, (float) (renderParams.exactCameraPosition.z - camFloorZ));

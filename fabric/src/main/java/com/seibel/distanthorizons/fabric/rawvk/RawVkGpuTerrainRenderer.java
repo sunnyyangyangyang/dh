@@ -123,6 +123,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	public static final RawVkGpuTerrainRenderer INSTANCE = new RawVkGpuTerrainRenderer();
 
 	private static final String GPU_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_gpu.spv";
+	private static final String GPU_NODISCARD_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_gpu_nodiscard.spv";
 	private static final String MESH_SHADER_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_meshlet.spv";
 	private static final String CULL_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_cull.spv";
 	private static final String SELECT_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_select.spv";
@@ -131,6 +132,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final String MESH_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_mesh.spv";
 	private static final String HZB_SPV = "/assets/distanthorizons/shaders/rawvk/terrain_hzb.spv";
 	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.terrain", "true"));
+	/** Measurement-only: bind a no-discard opaque fragment pipeline (-Drawvk.noDiscardOpaque=true) to gauge early-Z headroom. */
+	private static final boolean NO_DISCARD_OPAQUE = Boolean.getBoolean("rawvk.noDiscardOpaque");
 	/** GPU-driven culling is enabled by default on capable hardware; -Drawvk.gpuCull=false disables it. */
 	private static final boolean GPU_CULL_ENABLED = !"false".equals(System.getProperty("rawvk.gpuCull", "true"));
 	/** Hierarchical-Z occlusion culling (previous-frame opaque depth pyramid); -Drawvk.hzb=false disables it. */
@@ -325,6 +328,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private long renderPass = 0L;
 	private long opaquePipeline = 0L;
+	private long noDiscardOpaquePipeline = 0L;
 	private long transparentPipeline = 0L;
 	private long meshOpaquePipeline = 0L;
 	private long meshTransparentPipeline = 0L;
@@ -811,6 +815,39 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		finally
 		{
 			MemoryUtil.memFree(gpuSpv);
+		}
+
+		if (NO_DISCARD_OPAQUE)
+		{
+			try
+			{
+				ByteBuffer ndSpv = readSpv(GPU_NODISCARD_SPV);
+				try (MemoryStack stack = MemoryStack.stackPush())
+				{
+					VkShaderModuleCreateInfo moduleInfo = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(ndSpv);
+					var moduleHandle = stack.callocLong(1);
+					check(VK12.vkCreateShaderModule(vk, moduleInfo, null, moduleHandle), "vkCreateShaderModule(gpu nodiscard)");
+					long ndModule = moduleHandle.get(0);
+					try
+					{
+						this.noDiscardOpaquePipeline = this.createGraphicsPipeline(vk, ndModule, false);
+					}
+					finally
+					{
+						VK12.vkDestroyShaderModule(vk, ndModule, null);
+					}
+				}
+				finally
+				{
+					MemoryUtil.memFree(ndSpv);
+				}
+				LOGGER.info("[rawvk] no-discard opaque experiment pipeline active");
+			}
+			catch (Throwable t)
+			{
+				LOGGER.warn("[rawvk] no-discard opaque pipeline creation failed; using normal pipeline", t);
+				if (this.noDiscardOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.noDiscardOpaquePipeline, null); this.noDiscardOpaquePipeline = 0L; }
+			}
 		}
 
 		this.meshShaderUsable = false;
@@ -1615,14 +1652,22 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						VK12.vkCmdSetScissor(cmd, 0, scissor);
 					}
 					boolean useMesh = this.meshShaderUsable;
-					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
-							opaquePass
-									? (useMesh ? this.meshOpaquePipeline : this.opaquePipeline)
-									: (useMesh ? this.meshTransparentPipeline : this.transparentPipeline));
+					long graphicsPipeline;
+					if (opaquePass)
+					{
+						graphicsPipeline = useMesh ? this.meshOpaquePipeline
+								: (this.noDiscardOpaquePipeline != 0L ? this.noDiscardOpaquePipeline : this.opaquePipeline);
+					}
+					else
+					{
+						graphicsPipeline = useMesh ? this.meshTransparentPipeline : this.transparentPipeline;
+					}
+					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
 					try (MemoryStack stack = MemoryStack.stackPush())
 					{
 						ByteBuffer root = stack.malloc(TERRAIN_ROOT_BYTES).order(ByteOrder.nativeOrder());
-						RawVkTerrainPush.putVertShared(root, 0, renderEventParam, this.frameIndexMod8, width, height);
+						RawVkTerrainPush.putVertShared(root, 0, renderEventParam, this.frameIndexMod8, width, height,
+								blockTextureAtlas.getWidth(), blockTextureAtlas.getHeight());
 						RawVkTerrainPush.putFragUniform(root, 128, renderEventParam);
 						RawVkPushData.putHandle(root, 152, hLightMapImage);
 						RawVkPushData.putHandle(root, 160, hLightMapSampler);
@@ -4105,6 +4150,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	{
 		if (this.framebuffer != 0L) { VK12.vkDestroyFramebuffer(vk, this.framebuffer, null); this.framebuffer = 0L; }
 		if (this.opaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.opaquePipeline, null); this.opaquePipeline = 0L; }
+		if (this.noDiscardOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.noDiscardOpaquePipeline, null); this.noDiscardOpaquePipeline = 0L; }
 		if (this.transparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transparentPipeline, null); this.transparentPipeline = 0L; }
 		if (this.meshOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshOpaquePipeline, null); this.meshOpaquePipeline = 0L; }
 		if (this.meshTransparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshTransparentPipeline, null); this.meshTransparentPipeline = 0L; }

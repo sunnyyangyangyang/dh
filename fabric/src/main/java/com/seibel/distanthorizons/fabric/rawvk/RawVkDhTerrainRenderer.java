@@ -524,7 +524,8 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 				}
 				heap.flushUploads(cmd);
 				sampHeap.flushUploads(cmd);
-				RawVkTerrainPush.putVertShared(this.drawPush, 0, renderEventParam, this.frameIndexMod8, width, height);
+				RawVkTerrainPush.putVertShared(this.drawPush, 0, renderEventParam, this.frameIndexMod8, width, height,
+						blockTextureAtlas.getWidth(), blockTextureAtlas.getHeight());
 				RawVkTerrainPush.putFragUniform(this.drawPush, 128, renderEventParam);
 
 				fullMemoryBarrier(cmd);

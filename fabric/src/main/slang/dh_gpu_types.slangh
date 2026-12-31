@@ -27,9 +27,9 @@ struct VertSharedUniformBlock
     float uFrameMod8;
     float uInvViewWidth;
     float uInvViewHeight;
-    float _pad0;
+    float uInvAtlasWidth;  // std140 padding slot: 1 / atlas width
     int3 uCorseCameraPos;
-    float _pad1;
+    float uInvAtlasHeight; // std140 padding slot: 1 / atlas height
     float3 uFineCameraPos;
     float _pad2;
     float4x4 uCombinedMatrix;
