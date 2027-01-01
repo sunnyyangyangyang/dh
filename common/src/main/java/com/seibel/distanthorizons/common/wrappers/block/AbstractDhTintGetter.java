@@ -240,12 +240,24 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 		}
 		
 		
-		int color = colorResolver.getColor(unwrapClientBiome(biomeWrapper), 0, 0);
+		#if MC_VER >= MC_1_18_2
+		Biome clientBiome = this.unwrapClientBiome(biomeWrapper);
+		if (clientBiome == null)
+		{
+			// The biome registry isn't available yet (early section loads during join/dimension change).
+			// Return INVALID without throwing so the color cache keeps retrying instead of permanently
+			// marking the block as un-tintable.
+			return ClientBlockStateColorCache.INVALID_COLOR;
+		}
+		int color = colorResolver.getColor(clientBiome, 0, 0);
+		#else
+		int color = colorResolver.getColor(this.unwrapClientBiome(biomeWrapper), 0, 0);
+		#endif
 		COLOR_BY_BLOCK_BIOME_PAIR.put(pair, color);
 		return color;
 	}
 	
-	protected static Biome unwrapClientBiome(BiomeWrapper biomeWrapper)
+	protected Biome unwrapClientBiome(BiomeWrapper biomeWrapper)
 	{
 		String biomeString = biomeWrapper.getSerialString();
 		if (biomeString == null
@@ -256,7 +268,12 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 			biomeString = "minecraft:plains";
 		}
 		
-		return unwrapBiome(getClientBiome(biomeString));
+		#if MC_VER >= MC_1_18_2
+		Holder<Biome> biome = this.getClientBiome(biomeString);
+		return biome != null ? unwrapBiome(biome) : null;
+		#else
+		return unwrapBiome(this.getClientBiome(biomeString));
+		#endif
 	}
 	
 	protected static Biome unwrapBiome(#if MC_VER >= MC_1_18_2 Holder<Biome> #else Biome #endif biome)
@@ -302,7 +319,7 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 	 * whenever the biome information is needed, ensuring it always retrieves the most current {@code Biome}
 	 * instance associated with the holder at that time.</p>
 	 */
-	private static #if MC_VER < MC_1_18_2 Biome #else Holder<Biome> #endif getClientBiome(String biomeResourceString)
+	private #if MC_VER < MC_1_18_2 Biome #else Holder<Biome> #endif getClientBiome(String biomeResourceString)
 	{
 		#if MC_VER < MC_1_18_2 
 		Biome biome;
@@ -318,6 +335,37 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 			return biome;
 		}
 		
+		#if MC_VER >= MC_1_18_2
+		// Prefer the ClientLevel held by this tint lookup's wrapper: early section loads can start
+		// before Minecraft.level is assigned, and dimension changes can temporarily clear it.
+		ClientLevel clientLevel = null;
+		if (this.clientLevelWrapper != null)
+		{
+			Object wrappedLevel = this.clientLevelWrapper.getWrappedMcObject();
+			if (wrappedLevel instanceof ClientLevel)
+			{
+				clientLevel = (ClientLevel) wrappedLevel;
+			}
+		}
+		if (clientLevel == null)
+		{
+			clientLevel = Minecraft.getInstance().level;
+		}
+		if (clientLevel == null)
+		{
+			// Don't throw or cache a failure, so a later lookup can succeed once a level exists.
+			return null;
+		}
+		final ClientLevel level = clientLevel;
+		#else
+		ClientLevel clientLevel = Minecraft.getInstance().level;
+		if (clientLevel == null)
+		{
+			// shouldn't happen, but just in case
+			throw new IllegalStateException("Attempted to get client biome when no client level was loaded.");
+		}
+		final ClientLevel level = clientLevel;
+		#endif
 		
 		// cache the client biomes so we don't have to re-parse the resource location every time
 		return BIOME_BY_RESOURCE_STRING.compute(biomeResourceString,
@@ -328,17 +376,10 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 						return existingBiome;
 					}
 					
-					ClientLevel clientLevel = Minecraft.getInstance().level;
-					if (clientLevel == null)
-					{
-						// shouldn't happen, but just in case
-						throw new IllegalStateException("Attempted to get client biome when no client level was loaded.");
-					}
-					
 					BiomeWrapper.BiomeDeserializeResult result;
 					try
 					{
-						result = BiomeWrapper.deserializeBiome(resourceString, clientLevel.registryAccess());
+						result = BiomeWrapper.deserializeBiome(resourceString, level.registryAccess());
 					}
 					catch (Exception e)
 					{
@@ -346,7 +387,7 @@ public abstract class AbstractDhTintGetter implements BlockAndTintGetter
 						
 						try
 						{
-							result = BiomeWrapper.deserializeBiome(BiomeWrapper.PLAINS_RESOURCE_LOCATION_STRING, clientLevel.registryAccess());
+							result = BiomeWrapper.deserializeBiome(BiomeWrapper.PLAINS_RESOURCE_LOCATION_STRING, level.registryAccess());
 						}
 						catch (IOException ex)
 						{

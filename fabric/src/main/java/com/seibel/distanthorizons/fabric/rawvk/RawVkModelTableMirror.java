@@ -20,7 +20,19 @@ final class RawVkModelTableMirror
 	private static final Field ENTRY_WORDS_FIELD = findEntryWordsField();
 	private RawVkHostBuffer buffer;
 	private int wordCount = -1;
-	private final ArrayList<RawVkHostBuffer> retired = new ArrayList<>();
+	private final ArrayList<RetiredBuffer> retired = new ArrayList<>();
+
+	private static final class RetiredBuffer
+	{
+		final RawVkHostBuffer buffer;
+		final long freeFrame;
+
+		RetiredBuffer(RawVkHostBuffer buffer, long freeFrame)
+		{
+			this.buffer = buffer;
+			this.freeFrame = freeFrame;
+		}
+	}
 
 	private static Field findEntryWordsField()
 	{
@@ -36,17 +48,36 @@ final class RawVkModelTableMirror
 		}
 	}
 
-	RawVkHostBuffer sync(VkDevice vk, VkPhysicalDevice physicalDevice)
+	RawVkHostBuffer sync(VkDevice vk, VkPhysicalDevice physicalDevice, long frame)
 	{
-		int[] words = null;
+		this.destroyRetired(frame);
+		int[] appendWords = null;
+		int[] fullWords = null;
+		int newSize;
 		try
 		{
 			synchronized (DhModelQuadTable.INSTANCE)
 			{
 				IntArrayList list = (IntArrayList) ENTRY_WORDS_FIELD.get(DhModelQuadTable.INSTANCE);
-				if (list.size() != this.wordCount)
+				newSize = list.size();
+				if (newSize != this.wordCount)
 				{
-					words = list.toIntArray();
+					if (newSize > this.wordCount && this.wordCount >= 0
+							&& this.buffer != null && (long) newSize * 4L <= this.buffer.size())
+					{
+						// Only the appended tail changed: leave already-uploaded words untouched so an
+						// in-flight GPU read cannot observe a partially rewritten table.
+						appendWords = new int[newSize - this.wordCount];
+						for (int i = 0; i < appendWords.length; i++)
+						{
+							appendWords[i] = list.getInt(this.wordCount + i);
+						}
+					}
+					else
+					{
+						// First sync, shrink/clear or growth past the current buffer: new buffer.
+						fullWords = list.toIntArray();
+					}
 				}
 			}
 		}
@@ -54,38 +85,67 @@ final class RawVkModelTableMirror
 		{
 			throw new IllegalStateException("failed to read model quad table", t);
 		}
-		if (words != null)
+
+		if (fullWords != null)
 		{
-			long bytes = Math.max(4096L, (long) words.length * 4L);
-			if (this.buffer == null || bytes > this.buffer.size())
+			long bytes = Math.max(4096L, (long) fullWords.length * 4L);
+			long newBytes = bytes;
+			if (this.buffer != null && bytes > this.buffer.size())
 			{
 				// grow geometrically: each resize changes the buffer address/range and costs a new
 				// storage-buffer descriptor (retired for 5 frames), so doubling avoids hammering the heap
 				// during large loads when many block models are registered in quick succession
-				long newBytes = bytes;
-				if (this.buffer != null)
-				{
-					newBytes = Math.max(newBytes, this.buffer.size() * 2L);
-					this.retired.add(this.buffer);
-				}
-				newBytes = (newBytes + 4095L) & ~4095L;
-				this.buffer = RawVkHostBuffer.create(vk, physicalDevice, newBytes, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+				newBytes = Math.max(newBytes, this.buffer.size() * 2L);
 			}
-			IntBuffer dst = MemoryUtil.memByteBuffer(this.buffer.mappedPointer(), (int) this.buffer.size())
-					.order(ByteOrder.nativeOrder()).asIntBuffer();
-			dst.position(0);
-			dst.put(words);
-			this.wordCount = words.length;
+			newBytes = (newBytes + 4095L) & ~4095L;
+			RawVkHostBuffer newBuffer = RawVkHostBuffer.create(vk, physicalDevice, newBytes, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			writeBuffer(newBuffer, 0, fullWords, fullWords.length);
+			if (this.buffer != null)
+			{
+				this.retired.add(new RetiredBuffer(this.buffer, frame + RawVkDescriptorCache.RETIRE_FRAMES));
+			}
+			this.buffer = newBuffer;
+			this.wordCount = newSize;
+		}
+		else if (appendWords != null)
+		{
+			writeBuffer(this.buffer, this.wordCount, appendWords, appendWords.length);
+			this.wordCount = newSize;
 		}
 		return this.buffer;
+	}
+
+	private static void writeBuffer(RawVkHostBuffer target, int wordOffset, int[] words, int count)
+	{
+		if (count <= 0)
+		{
+			return;
+		}
+		IntBuffer dst = MemoryUtil.memByteBuffer(target.mappedPointer(), (int) target.size())
+				.order(ByteOrder.nativeOrder()).asIntBuffer();
+		dst.position(wordOffset);
+		dst.put(words, 0, count);
+	}
+
+	private void destroyRetired(long frame)
+	{
+		for (int i = this.retired.size() - 1; i >= 0; i--)
+		{
+			RetiredBuffer entry = this.retired.get(i);
+			if (entry.freeFrame <= frame)
+			{
+				try { entry.buffer.destroy(); } catch (Throwable ignored) { }
+				this.retired.remove(i);
+			}
+		}
 	}
 
 	void release()
 	{
 		if (this.buffer != null) { this.buffer.destroy(); this.buffer = null; }
-		for (RawVkHostBuffer old : this.retired)
+		for (RetiredBuffer old : this.retired)
 		{
-			try { old.destroy(); } catch (Throwable ignored) { }
+			try { old.buffer.destroy(); } catch (Throwable ignored) { }
 		}
 		this.retired.clear();
 		this.wordCount = -1;

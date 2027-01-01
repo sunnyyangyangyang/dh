@@ -97,6 +97,7 @@ public final class DescriptorHeap
 	private final Map<Integer, Region> regions = new HashMap<>();
 	private final ArrayList<long[]> dirtyRanges = new ArrayList<>();
 	private final ArrayList<RetiredDescriptor> retired = new ArrayList<>();
+	private boolean destroyed = false;
 
 	private DescriptorHeap(final VkDevice device, final VkPhysicalDevice physicalDevice,
 			final boolean samplerHeap, final int[] descriptorTypes, final int[] capacities)
@@ -138,6 +139,10 @@ public final class DescriptorHeap
 					+ (samplerHeap ? heapProperties.maxSamplerHeapSize : heapProperties.maxResourceHeapSize) + ")");
 		}
 		this.size = totalSize;
+		if (totalSize <= 0L)
+		{
+			throw new IllegalArgumentException("descriptor heap size must be positive: " + totalSize);
+		}
 
 		long heapBuffer = 0L;
 		long heapMemory = 0L;
@@ -207,6 +212,18 @@ public final class DescriptorHeap
 			var mappedPointerPointer = stack.callocPointer(1);
 			check(VK12.vkMapMemory(device, hostStagingMemory, 0L, totalSize, 0, mappedPointerPointer), "vkMapMemory(heap staging)");
 			hostStagingPointer = mappedPointerPointer.get(0);
+		}
+		catch (RuntimeException | Error t)
+		{
+			if (hostStagingPointer != 0L)
+			{
+				try { VK12.vkUnmapMemory(device, hostStagingMemory); } catch (Throwable ignored) { }
+			}
+			if (hostStagingBuffer != 0L) { try { VK12.vkDestroyBuffer(device, hostStagingBuffer, null); } catch (Throwable ignored) { } }
+			if (hostStagingMemory != 0L) { try { VK12.vkFreeMemory(device, hostStagingMemory, null); } catch (Throwable ignored) { } }
+			if (heapBuffer != 0L) { try { VK12.vkDestroyBuffer(device, heapBuffer, null); } catch (Throwable ignored) { } }
+			if (heapMemory != 0L) { try { VK12.vkFreeMemory(device, heapMemory, null); } catch (Throwable ignored) { } }
+			throw t;
 		}
 		this.buffer = heapBuffer;
 		this.memory = heapMemory;
@@ -346,6 +363,17 @@ public final class DescriptorHeap
 		this.retired.add(new RetiredDescriptor(descriptorType, handle, freeAtFrame));
 	}
 
+	/** Number of descriptor slots of the given type that can still be allocated. */
+	public int remainingCapacity(final int descriptorType)
+	{
+		Region region = this.regions.get(Integer.valueOf(descriptorType));
+		if (region == null)
+		{
+			return 0;
+		}
+		return (region.capacity - region.next) + region.freeSlots.size();
+	}
+
 	/** Moves retired descriptor slots whose deferral window has passed back to the free lists. */
 	public void reclaim(final long frame)
 	{
@@ -360,7 +388,12 @@ public final class DescriptorHeap
 				{
 					region.freeSlots.addLast(Integer.valueOf(slot));
 				}
-				this.retired.remove(i);
+				int last = this.retired.size() - 1;
+				if (i != last)
+				{
+					this.retired.set(i, this.retired.get(last));
+				}
+				this.retired.remove(last);
 			}
 		}
 	}
@@ -422,7 +455,12 @@ public final class DescriptorHeap
 			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
 			barrier.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
 			barrier.srcAccessMask(VK12.VK_ACCESS_TRANSFER_WRITE_BIT);
-			barrier.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
+			long dstStageMask = VK12.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+					| VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+					| VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+					| KHRSynchronization2.VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT
+					| KHRSynchronization2.VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+			barrier.dstStageMask(dstStageMask);
 			long heapReadAccess = this.samplerHeap
 					? EXTDescriptorHeap.VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT
 					: EXTDescriptorHeap.VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT;
@@ -482,6 +520,8 @@ public final class DescriptorHeap
 
 	public void destroy(final VkDevice device)
 	{
+		if (this.destroyed) { return; }
+		this.destroyed = true;
 		VK12.vkUnmapMemory(device, this.stagingMemory);
 		VK12.vkDestroyBuffer(device, this.stagingBuffer, null);
 		VK12.vkFreeMemory(device, this.stagingMemory, null);

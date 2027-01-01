@@ -16,6 +16,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.client.Minecraft;
@@ -93,6 +94,8 @@ public final class RawVkDebugDump
 	private static final long LOCK_TIME = LOCK_TIME_PROP != null ? Long.parseLong(LOCK_TIME_PROP) : Long.MIN_VALUE;
 	/** optional fixed weather for parity runs (-Drawvk.lockWeather=clear|rain|thunder); disabled when unset */
 	private static final String LOCK_WEATHER = System.getProperty("rawvk.lockWeather");
+	private static boolean lockTimeApplied = false;
+	private static boolean lockWeatherApplied = false;
 	private static boolean lockWeatherFailedLogged = false;
 	private static int activeFrames = 0;
 	private static boolean dumpRequested = false;
@@ -141,15 +144,18 @@ public final class RawVkDebugDump
 		{
 			return;
 		}
-		if (LOCK_TIME != Long.MIN_VALUE && mc.hasSingleplayerServer())
+		if (LOCK_TIME != Long.MIN_VALUE && !lockTimeApplied && mc.hasSingleplayerServer())
 		{
 			var server = mc.getSingleplayerServer();
 			if (server != null)
 			{
+				lockTimeApplied = true;
 				server.execute(() ->
 				{
 					try
 					{
+						server.getCommands().performPrefixedCommand(
+								server.createCommandSourceStack().withSuppressedOutput(), "gamerule doDaylightCycle false");
 						server.getCommands().performPrefixedCommand(
 								server.createCommandSourceStack().withSuppressedOutput(), "time set " + LOCK_TIME);
 					}
@@ -157,15 +163,18 @@ public final class RawVkDebugDump
 				});
 			}
 		}
-		if (LOCK_WEATHER != null && mc.hasSingleplayerServer())
+		if (LOCK_WEATHER != null && !lockWeatherApplied && mc.hasSingleplayerServer())
 		{
 			var server = mc.getSingleplayerServer();
 			if (server != null)
 			{
+				lockWeatherApplied = true;
 				server.execute(() ->
 				{
 					try
 					{
+						server.getCommands().performPrefixedCommand(
+								server.createCommandSourceStack().withSuppressedOutput(), "gamerule doWeatherCycle false");
 						server.getCommands().performPrefixedCommand(
 								server.createCommandSourceStack().withSuppressedOutput(), "weather " + LOCK_WEATHER);
 					}
@@ -372,7 +381,7 @@ public final class RawVkDebugDump
 		if (AUTO_EXIT && !templateStopRequested)
 		{
 			templateStopCountdown--;
-			if (templateStopCountdown <= 0)
+			if (templateStopCountdown <= 0 && videoInFlight.get() == 0)
 			{
 				templateStopRequested = true;
 				mc.execute(mc::stop);
@@ -521,7 +530,7 @@ public final class RawVkDebugDump
 			}
 			else
 			{
-				if (AUTO_EXIT && ++framesSinceDump >= 60)
+				if (AUTO_EXIT && ++framesSinceDump >= 60 && videoInFlight.get() == 0)
 				{
 					framesSinceDump = Integer.MIN_VALUE;
 					Minecraft mc = Minecraft.getInstance();
@@ -590,7 +599,7 @@ public final class RawVkDebugDump
 		RenderSystem.queueFencedTask(() -> {
 			try (GpuBufferSlice.MappedView view = buffer.map(true, false))
 			{
-				ByteBuffer data = view.data();
+				ByteBuffer data = view.data().duplicate().order(ByteOrder.nativeOrder());
 				NativeImage image = new NativeImage(width, height, false);
 				int magentaCount = 0;
 				long sum = 0;
@@ -598,16 +607,17 @@ public final class RawVkDebugDump
 				{
 					for (int x = 0; x < width; x++)
 					{
-						int argb = data.getInt((x + y * width) * blockSize);
-						int r = (argb >> 16) & 0xFF;
-						int g = (argb >> 8) & 0xFF;
-						int b = argb & 0xFF;
+						int pixel = data.getInt((x + y * width) * blockSize);
+						// RGBA8 bytes read as a native-order int are AABBGGRR; R is the low byte.
+						int r = pixel & 0xFF;
+						int g = (pixel >> 8) & 0xFF;
+						int b = (pixel >> 16) & 0xFF;
 						if (r > 128 && g < 80 && b > 128)
 						{
 							magentaCount++;
 						}
 						sum += r + g + b;
-						image.setPixelABGR(x, height - y - 1, argb | 0xFF000000);
+						image.setPixelABGR(x, height - y - 1, pixel | 0xFF000000);
 					}
 				}
 				int total = width * height;
@@ -644,7 +654,7 @@ public final class RawVkDebugDump
 		RenderSystem.queueFencedTask(() -> {
 			try (GpuBufferSlice.MappedView view = buffer.map(true, false))
 			{
-				ByteBuffer data = view.data();
+				ByteBuffer data = view.data().duplicate().order(ByteOrder.nativeOrder());
 				int nonZero = 0;
 				float min = Float.MAX_VALUE;
 				float max = 0.0f;

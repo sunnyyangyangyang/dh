@@ -49,9 +49,11 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Optional;
 
+import com.seibel.distanthorizons.coreapi.ModInfo;
+
 public class RenderPipelineBuilderWrapper
 {
-	public static final String NAME_PREFIX = "distanthorizons:";
+	public static final String NAME_PREFIX = ModInfo.RESOURCE_NAMESPACE + ":";
 	
 	private static final String SHADER_RESOURCE_FOLDER = "assets/rawvk/shaders/";
 	

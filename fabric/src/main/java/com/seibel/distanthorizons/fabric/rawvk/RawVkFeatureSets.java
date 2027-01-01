@@ -5,7 +5,9 @@ import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import java.util.Set;
 import org.lwjgl.vulkan.VkPhysicalDeviceDescriptorHeapFeaturesEXT;
+import org.lwjgl.vulkan.VkPhysicalDeviceDynamicRenderingFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
+import org.lwjgl.vulkan.VkPhysicalDeviceMaintenance5FeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceShaderUntypedPointersFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
@@ -26,6 +28,8 @@ public final class RawVkFeatureSets
 					"VK_KHR_shader_untyped_pointers"),
 			Set.of(
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class), "bufferDeviceAddress"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceDynamicRenderingFeaturesKHR.class), "dynamicRendering"),
+					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceMaintenance5FeaturesKHR.class), "maintenance5"),
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceShaderUntypedPointersFeaturesKHR.class), "shaderUntypedPointers"),
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceDescriptorHeapFeaturesEXT.class), "descriptorHeap"),
 					new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceMeshShaderFeaturesEXT.class), "meshShader"),

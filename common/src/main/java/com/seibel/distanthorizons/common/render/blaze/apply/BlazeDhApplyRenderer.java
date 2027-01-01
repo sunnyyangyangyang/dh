@@ -144,7 +144,7 @@ public class BlazeDhApplyRenderer
 		)
 	{
 		this.name = name;
-		this.identifierName = "distanthorizons:"+this.name;
+		this.identifierName = ModInfo.RESOURCE_NAMESPACE + ":" + this.name;
 		this.blendFunction = blendFunction;
 		
 		this.vertexShaderPath = vertexShaderPath;
