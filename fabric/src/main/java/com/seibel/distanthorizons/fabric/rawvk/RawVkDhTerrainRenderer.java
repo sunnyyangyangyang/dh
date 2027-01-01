@@ -44,17 +44,11 @@ import java.nio.ByteOrder;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTDescriptorHeap;
-import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK12;
-import org.lwjgl.vulkan.VkAttachmentDescription;
-import org.lwjgl.vulkan.VkAttachmentReference;
 import org.lwjgl.vulkan.VkBufferViewCreateInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkDevice;
-import org.lwjgl.vulkan.VkFramebufferCreateInfo;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
-import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
@@ -63,16 +57,14 @@ import org.lwjgl.vulkan.VkPipelineDynamicStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineInputAssemblyStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
+import org.lwjgl.vulkan.VkPipelineRenderingCreateInfoKHR;
 import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
 import org.lwjgl.vulkan.VkRect2D;
-import org.lwjgl.vulkan.VkRenderPassBeginInfo;
-import org.lwjgl.vulkan.VkRenderPassCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
-import org.lwjgl.vulkan.VkSubpassDescription;
 import org.lwjgl.vulkan.VkViewport;
 
 /**
@@ -116,17 +108,10 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 	private RawVkDescriptorCache.RecordTextureCache recordTextureCache = null;
 	private final ByteBuffer drawPush = ByteBuffer.allocateDirect(TERRAIN_ROOT_BYTES).order(ByteOrder.nativeOrder());
 
-	private long renderPass = 0L;
 	private long opaquePipeline = 0L;
 	private long transparentPipeline = 0L;
 	private int colorFormat = 0;
 	private int depthFormat = 0;
-
-	private long framebuffer = 0L;
-	private long currentColorView = 0L;
-	private long currentDepthView = 0L;
-	private int currentWidth = 0;
-	private int currentHeight = 0;
 
 	private RawVkDhTerrainRenderer() { }
 
@@ -165,101 +150,15 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		LOGGER.info("[rawvk] raw terrain renderer active (Slang + raw Vulkan)");
 	}
 
-	private void ensureTargets(VkDevice vk, int newColorFormat, int newDepthFormat, long colorView, long depthView, int width, int height)
+	private void ensureTargets(VkDevice vk, int newColorFormat, int newDepthFormat)
 	{
-		if (this.renderPass == 0L || this.colorFormat != newColorFormat || this.depthFormat != newDepthFormat)
+		if (this.opaquePipeline == 0L || this.colorFormat != newColorFormat || this.depthFormat != newDepthFormat)
 		{
 			VK12.vkDeviceWaitIdle(vk);
-			this.destroyPipelinesAndPass(vk);
+			this.destroyPipelines(vk);
 			this.colorFormat = newColorFormat;
 			this.depthFormat = newDepthFormat;
-			this.createRenderPass(vk);
 			this.createPipelines(vk);
-			this.currentColorView = 0L;
-			this.currentDepthView = 0L;
-		}
-
-		if (this.framebuffer == 0L
-				|| this.currentColorView != colorView
-				|| this.currentDepthView != depthView
-				|| this.currentWidth != width
-				|| this.currentHeight != height)
-		{
-			if (this.framebuffer != 0L)
-			{
-				VK12.vkDeviceWaitIdle(vk);
-				VK12.vkDestroyFramebuffer(vk, this.framebuffer, null);
-				this.framebuffer = 0L;
-			}
-			this.createFramebuffer(vk, colorView, depthView, width, height);
-			this.currentColorView = colorView;
-			this.currentDepthView = depthView;
-			this.currentWidth = width;
-			this.currentHeight = height;
-		}
-	}
-
-	private void createRenderPass(VkDevice vk)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
-			attachments.get(0)
-					.format(this.colorFormat)
-					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
-					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
-					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
-					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
-					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
-					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			attachments.get(1)
-					.format(this.depthFormat)
-					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
-					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
-					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
-					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
-					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
-					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-
-			VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
-			colorRef.get(0).attachment(0).layout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			VkAttachmentReference.Buffer depthRef = VkAttachmentReference.calloc(1, stack);
-			depthRef.get(0).attachment(1).layout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-
-			VkSubpassDescription.Buffer subpass = VkSubpassDescription.calloc(1, stack);
-			subpass.get(0)
-					.pipelineBindPoint(VK12.VK_PIPELINE_BIND_POINT_GRAPHICS)
-					.colorAttachmentCount(1)
-					.pColorAttachments(colorRef)
-					.pDepthStencilAttachment(depthRef.get(0));
-
-			VkRenderPassCreateInfo info = VkRenderPassCreateInfo.calloc(stack)
-					.sType$Default()
-					.pAttachments(attachments)
-					.pSubpasses(subpass);
-			var handle = stack.callocLong(1);
-			check(VK12.vkCreateRenderPass(vk, info, null, handle), "vkCreateRenderPass");
-			this.renderPass = handle.get(0);
-		}
-	}
-
-	private void createFramebuffer(VkDevice vk, long colorView, long depthView, int width, int height)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkFramebufferCreateInfo info = VkFramebufferCreateInfo.calloc(stack)
-					.sType$Default()
-					.renderPass(this.renderPass)
-					.attachmentCount(2)
-					.pAttachments(stack.longs(colorView, depthView))
-					.width(width)
-					.height(height)
-					.layers(1);
-			var handle = stack.callocLong(1);
-			check(VK12.vkCreateFramebuffer(vk, info, null, handle), "vkCreateFramebuffer");
-			this.framebuffer = handle.get(0);
 		}
 	}
 
@@ -347,10 +246,16 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			VkPipelineCreateFlags2CreateInfo flags2 = VkPipelineCreateFlags2CreateInfo.calloc(stack)
 					.sType$Default()
 					.flags(EXTDescriptorHeap.VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT);
+			VkPipelineRenderingCreateInfoKHR renderingInfo = VkPipelineRenderingCreateInfoKHR.calloc(stack).sType$Default();
+			renderingInfo.pNext(flags2.address());
+			renderingInfo.colorAttachmentCount(1);
+			renderingInfo.pColorAttachmentFormats(stack.ints(this.colorFormat));
+			renderingInfo.depthAttachmentFormat(this.depthFormat);
+			renderingInfo.stencilAttachmentFormat(VK12.VK_FORMAT_UNDEFINED);
 			VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack);
 			pipelineInfo.get(0)
 					.sType$Default()
-					.pNext(flags2.address())
+					.pNext(renderingInfo.address())
 					.pStages(stages)
 					.pVertexInputState(vertexInput)
 					.pInputAssemblyState(inputAssembly)
@@ -361,7 +266,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 					.pColorBlendState(colorBlend)
 					.pDynamicState(dynamicState)
 					.layout(VK12.VK_NULL_HANDLE)
-					.renderPass(this.renderPass)
+					.renderPass(VK12.VK_NULL_HANDLE)
 					.subpass(0)
 					.basePipelineHandle(VK12.VK_NULL_HANDLE)
 					.basePipelineIndex(-1);
@@ -499,7 +404,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 				VkDevice vk = device.vkDevice();
 				int newColorFormat = VulkanConst.toVk(colorView.texture().getFormat());
 				int newDepthFormat = VulkanConst.toVk(depthView.texture().getFormat());
-				this.ensureTargets(vk, newColorFormat, newDepthFormat, colorView.vkImageView(), depthView.vkImageView(), width, height);
+				this.ensureTargets(vk, newColorFormat, newDepthFormat);
 				RawVkHostBuffer modelTableBuffer = this.modelTableMirror.sync(vk, RawVkRuntime.physicalDevice(), this.frameCounter);
 
 				Object encoder = device.createCommandEncoder();
@@ -535,18 +440,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 						blockTextureAtlas.getWidth(), blockTextureAtlas.getHeight());
 				RawVkTerrainPush.putFragUniform(this.drawPush, 128, renderEventParam);
 
-				fullMemoryBarrier(cmd);
-				try (MemoryStack stack = MemoryStack.stackPush())
-				{
-					VkRenderPassBeginInfo begin = VkRenderPassBeginInfo.calloc(stack)
-							.sType$Default()
-							.renderPass(this.renderPass)
-							.framebuffer(this.framebuffer)
-							.clearValueCount(0);
-					begin.renderArea().offset().set(0, 0);
-					begin.renderArea().extent().set(width, height);
-					VK12.vkCmdBeginRenderPass(cmd, begin, VK12.VK_SUBPASS_CONTENTS_INLINE);
-				}
+				RawVkDynamicRendering.begin(cmd, colorView.vkImageView(), depthView.vkImageView(), width, height);
 				try
 				{
 					try (MemoryStack stack = MemoryStack.stackPush())
@@ -642,9 +536,9 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 				}
 				finally
 				{
-					VK12.vkCmdEndRenderPass(cmd);
+					RawVkDynamicRendering.end(cmd);
 				}
-				fullMemoryBarrier(cmd);
+				RawVkBarriers.attachmentHandoff(cmd);
 			}
 		}
 		catch (Throwable t)
@@ -702,13 +596,8 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private void destroyPipelinesAndPass(VkDevice vk)
+	private void destroyPipelines(VkDevice vk)
 	{
-		if (this.framebuffer != 0L)
-		{
-			VK12.vkDestroyFramebuffer(vk, this.framebuffer, null);
-			this.framebuffer = 0L;
-		}
 		if (this.opaquePipeline != 0L)
 		{
 			VK12.vkDestroyPipeline(vk, this.opaquePipeline, null);
@@ -719,15 +608,6 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			VK12.vkDestroyPipeline(vk, this.transparentPipeline, null);
 			this.transparentPipeline = 0L;
 		}
-		if (this.renderPass != 0L)
-		{
-			VK12.vkDestroyRenderPass(vk, this.renderPass, null);
-			this.renderPass = 0L;
-		}
-		this.currentColorView = 0L;
-		this.currentDepthView = 0L;
-		this.currentWidth = 0;
-		this.currentHeight = 0;
 	}
 
 	public void release()
@@ -739,7 +619,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				VkDevice vk = device.vkDevice();
 				VK12.vkDeviceWaitIdle(vk);
-				this.destroyPipelinesAndPass(vk);
+				this.destroyPipelines(vk);
 				if (this.resourceHeap != null) { this.resourceHeap.destroy(vk); this.resourceHeap = null; }
 				if (this.samplerHeap != null) { this.samplerHeap.destroy(vk); this.samplerHeap = null; }
 				if (this.recordTextureCache != null) { this.recordTextureCache.clear(); this.recordTextureCache = null; }
@@ -762,20 +642,6 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		this.atlasSamplerSlot = null;
 		this.colorFormat = 0;
 		this.depthFormat = 0;
-	}
-
-	private static void fullMemoryBarrier(VkCommandBuffer commandBuffer)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-			barrier.srcAccessMask(VK12.VK_ACCESS_MEMORY_WRITE_BIT | VK12.VK_ACCESS_MEMORY_READ_BIT);
-			barrier.dstStageMask(VK12.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-			barrier.dstAccessMask(VK12.VK_ACCESS_MEMORY_WRITE_BIT | VK12.VK_ACCESS_MEMORY_READ_BIT);
-			VkDependencyInfo dependency = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(barrier);
-			KHRSynchronization2.vkCmdPipelineBarrier2KHR(commandBuffer, dependency);
-		}
 	}
 
 	private static void check(int result, String what)

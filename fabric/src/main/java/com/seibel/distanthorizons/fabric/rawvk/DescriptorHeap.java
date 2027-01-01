@@ -450,7 +450,12 @@ public final class DescriptorHeap
 			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
 			barrier.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
 			barrier.srcAccessMask(VK12.VK_ACCESS_TRANSFER_WRITE_BIT);
-			barrier.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
+			long dstStageMask = VK12.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+					| VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+					| VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+					| KHRSynchronization2.VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT
+					| KHRSynchronization2.VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+			barrier.dstStageMask(dstStageMask);
 			long heapReadAccess = this.samplerHeap
 					? EXTDescriptorHeap.VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT
 					: EXTDescriptorHeap.VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT;

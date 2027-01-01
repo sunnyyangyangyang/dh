@@ -18,7 +18,7 @@ struct CullParams
     uint hzbWidth;       // 216
     uint hzbHeight;      // 220
     uint hzbLevels;      // 224
-    uint hzbEnabled;     // 228
+    uint hzbEnabled;     // 228: 0 disabled, 1 current/static HZB (2px margin), 2 moving previous-frame HZB (16px margin)
 };
 [[vk::push_constant]] CullParams cull;
 
@@ -54,9 +54,11 @@ bool hzbOccluded(float3 boundsMin, float3 boundsMax, out int diag)
     float2 pxMin = (ndcMin * 0.5 + 0.5) * viewSize;
     float2 pxMax = (ndcMax * 0.5 + 0.5) * viewSize;
     if (pxMax.x < 0.0 || pxMax.y < 0.0 || pxMin.x > viewSize.x || pxMin.y > viewSize.y) { diag = 4; return false; }
-    // expand by 2 pixels for TAA jitter / projection rounding
-    float2 pminF = min(max(floor(pxMin - 2.0), float2(0.0)), viewSize - 1.0);
-    float2 pmaxF = min(max(ceil(pxMax + 2.0), float2(0.0)), viewSize - 1.0);
+    // Expand for TAA jitter / projection rounding; moving-camera reprojection uses a wider margin
+    // so objects revealed from behind thin occluders are kept.
+    float expandPx = cull.hzbEnabled >= 2u ? 16.0 : 2.0;
+    float2 pminF = min(max(floor(pxMin - expandPx), float2(0.0)), viewSize - 1.0);
+    float2 pmaxF = min(max(ceil(pxMax + expandPx), float2(0.0)), viewSize - 1.0);
     int2 pmin = int2(pminF);
     int2 pmax = int2(pmaxF);
     if (pmin.x > pmax.x || pmin.y > pmax.y) return false;

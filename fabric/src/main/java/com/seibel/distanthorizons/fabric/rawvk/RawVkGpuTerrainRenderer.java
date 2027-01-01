@@ -68,15 +68,12 @@ import org.lwjgl.vulkan.EXTDescriptorHeap;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK12;
-import org.lwjgl.vulkan.VkAttachmentDescription;
-import org.lwjgl.vulkan.VkAttachmentReference;
 import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkBufferViewCreateInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkDevice;
-import org.lwjgl.vulkan.VkFramebufferCreateInfo;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPhysicalDevice;
@@ -90,16 +87,14 @@ import org.lwjgl.vulkan.VkPipelineDynamicStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineInputAssemblyStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
+import org.lwjgl.vulkan.VkPipelineRenderingCreateInfoKHR;
 import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
 import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkRect2D;
-import org.lwjgl.vulkan.VkRenderPassBeginInfo;
-import org.lwjgl.vulkan.VkRenderPassCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
-import org.lwjgl.vulkan.VkSubpassDescription;
 import org.lwjgl.vulkan.VkViewport;
 
 /**
@@ -143,6 +138,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean GPU_CULL_ENABLED = !"false".equals(System.getProperty("rawvk.gpuCull", "true"));
 	/** Hierarchical-Z occlusion culling (previous-frame opaque depth pyramid); -Drawvk.hzb=false disables it. */
 	private static final boolean HZB_ENABLED = !"false".equals(System.getProperty("rawvk.hzb", "true"));
+	/** Max per-frame camera translation/rotation while reusing the previous frame's HZB on OPAQUE. */
+	private static final float HZB_REPROJ_MAX_TRANSLATION = 1.0f;
+	private static final float HZB_REPROJ_MIN_COS = (float) Math.cos(Math.toRadians(3.0));
 	/** GPU LOD selection (compute quad-tree traversal) is on by default; -Drawvk.gpuLodSelect=false falls back to the CPU render list. */
 	private static final boolean LOD_SELECTION_ENABLED = !"false".equals(System.getProperty("rawvk.gpuLodSelect", "true"));
 	/** GPU meshing (compute quad generation) is on by default; -Drawvk.gpuMesh=false falls back to CPU ColumnRenderBufferBuilder. */
@@ -317,7 +315,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private RawVkHostBuffer meshInputArenaBuffer = null;
 	private int meshInputArenaHandle = -1;
 
-	private long renderPass = 0L;
 	private long opaquePipeline = 0L;
 	private long noDiscardOpaquePipeline = 0L;
 	private long transparentPipeline = 0L;
@@ -331,9 +328,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int colorFormat = 0;
 	private int depthFormat = 0;
 
-	private long framebuffer = 0L;
-	private long currentColorView = 0L;
-	private long currentDepthView = 0L;
 	private int currentWidth = 0;
 	private int currentHeight = 0;
 
@@ -423,6 +417,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int cullPassIndex = 0;
 	private final float[] hzbPrevViewProj = new float[16];
 	private final float[] hzbCurrentViewProj = new float[16];
+	private final float[] hzbPrevView = new float[16];
+	private final float[] hzbCurrentView = new float[16];
+	private float frameCamX = 0f;
+	private float frameCamY = 0f;
+	private float frameCamZ = 0f;
+	private float hzbPrevCamX = 0f;
+	private float hzbPrevCamY = 0f;
+	private float hzbPrevCamZ = 0f;
 	private boolean hzbPrevViewProjValid = false;
 	private final int[] hzbLevelW = new int[32];
 	private final int[] hzbLevelH = new int[32];
@@ -703,102 +705,22 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		LOGGER.info("[rawvk] GPU-driven terrain renderer active (compute culling + indirect draws)");
 	}
 
-	private void ensureTargets(VkDevice vk, int newColorFormat, int newDepthFormat, long colorView, long depthView, int width, int height)
+	private void ensureTargets(VkDevice vk, int newColorFormat, int newDepthFormat, int width, int height)
 	{
-		if (this.renderPass == 0L || this.colorFormat != newColorFormat || this.depthFormat != newDepthFormat)
+		if (this.opaquePipeline == 0L || this.colorFormat != newColorFormat || this.depthFormat != newDepthFormat)
 		{
 			VK12.vkDeviceWaitIdle(vk);
-			this.destroyGraphicsPipelinesAndPass(vk);
+			this.destroyGraphicsPipelines(vk);
 			this.colorFormat = newColorFormat;
 			this.depthFormat = newDepthFormat;
-			this.createRenderPass(vk);
 			this.createGraphicsPipelines(vk);
 			if (this.computePipeline == 0L)
 			{
 				this.createComputePipelines(vk);
 			}
-			this.currentColorView = 0L;
-			this.currentDepthView = 0L;
 		}
-		if (this.framebuffer == 0L
-				|| this.currentColorView != colorView
-				|| this.currentDepthView != depthView
-				|| this.currentWidth != width
-				|| this.currentHeight != height)
-		{
-			if (this.framebuffer != 0L)
-			{
-				VK12.vkDeviceWaitIdle(vk);
-				VK12.vkDestroyFramebuffer(vk, this.framebuffer, null);
-				this.framebuffer = 0L;
-			}
-			this.createFramebuffer(vk, colorView, depthView, width, height);
-			this.currentColorView = colorView;
-			this.currentDepthView = depthView;
-			this.currentWidth = width;
-			this.currentHeight = height;
-		}
-	}
-
-	private void createRenderPass(VkDevice vk)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
-			attachments.get(0)
-					.format(this.colorFormat)
-					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
-					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
-					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
-					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
-					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
-					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			attachments.get(1)
-					.format(this.depthFormat)
-					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
-					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
-					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
-					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
-					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
-					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
-			colorRef.get(0).attachment(0).layout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			VkAttachmentReference.Buffer depthRef = VkAttachmentReference.calloc(1, stack);
-			depthRef.get(0).attachment(1).layout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			VkSubpassDescription.Buffer subpass = VkSubpassDescription.calloc(1, stack);
-			subpass.get(0)
-					.pipelineBindPoint(VK12.VK_PIPELINE_BIND_POINT_GRAPHICS)
-					.colorAttachmentCount(1)
-					.pColorAttachments(colorRef)
-					.pDepthStencilAttachment(depthRef.get(0));
-			VkRenderPassCreateInfo info = VkRenderPassCreateInfo.calloc(stack)
-					.sType$Default()
-					.pAttachments(attachments)
-					.pSubpasses(subpass);
-			var handle = stack.callocLong(1);
-			check(VK12.vkCreateRenderPass(vk, info, null, handle), "vkCreateRenderPass(gpu)");
-			this.renderPass = handle.get(0);
-		}
-	}
-
-	private void createFramebuffer(VkDevice vk, long colorView, long depthView, int width, int height)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkFramebufferCreateInfo info = VkFramebufferCreateInfo.calloc(stack)
-					.sType$Default()
-					.renderPass(this.renderPass)
-					.attachmentCount(2)
-					.pAttachments(stack.longs(colorView, depthView))
-					.width(width)
-					.height(height)
-					.layers(1);
-			var handle = stack.callocLong(1);
-			check(VK12.vkCreateFramebuffer(vk, info, null, handle), "vkCreateFramebuffer(gpu)");
-			this.framebuffer = handle.get(0);
-		}
+		this.currentWidth = width;
+		this.currentHeight = height;
 	}
 
 	private void createGraphicsPipelines(VkDevice vk)
@@ -1034,10 +956,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			VkPipelineCreateFlags2CreateInfo flags2 = VkPipelineCreateFlags2CreateInfo.calloc(stack)
 					.sType$Default()
 					.flags(EXTDescriptorHeap.VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT);
+			VkPipelineRenderingCreateInfoKHR renderingInfo = VkPipelineRenderingCreateInfoKHR.calloc(stack).sType$Default();
+			renderingInfo.pNext(flags2.address());
+			renderingInfo.colorAttachmentCount(1);
+			renderingInfo.pColorAttachmentFormats(stack.ints(this.colorFormat));
+			renderingInfo.depthAttachmentFormat(this.depthFormat);
+			renderingInfo.stencilAttachmentFormat(VK12.VK_FORMAT_UNDEFINED);
 			VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack);
 			pipelineInfo.get(0)
 					.sType$Default()
-					.pNext(flags2.address())
+					.pNext(renderingInfo.address())
 					.pStages(stages)
 					.pVertexInputState(vertexInput)
 					.pInputAssemblyState(inputAssembly)
@@ -1048,7 +976,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					.pColorBlendState(colorBlend)
 					.pDynamicState(dynamicState)
 					.layout(VK12.VK_NULL_HANDLE)
-					.renderPass(this.renderPass)
+					.renderPass(VK12.VK_NULL_HANDLE)
 					.subpass(0)
 					.basePipelineHandle(VK12.VK_NULL_HANDLE)
 					.basePipelineIndex(-1);
@@ -1110,10 +1038,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			VkPipelineCreateFlags2CreateInfo flags2 = VkPipelineCreateFlags2CreateInfo.calloc(stack)
 					.sType$Default()
 					.flags(EXTDescriptorHeap.VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT);
+			VkPipelineRenderingCreateInfoKHR renderingInfo = VkPipelineRenderingCreateInfoKHR.calloc(stack).sType$Default();
+			renderingInfo.pNext(flags2.address());
+			renderingInfo.colorAttachmentCount(1);
+			renderingInfo.pColorAttachmentFormats(stack.ints(this.colorFormat));
+			renderingInfo.depthAttachmentFormat(this.depthFormat);
+			renderingInfo.stencilAttachmentFormat(VK12.VK_FORMAT_UNDEFINED);
 			VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack);
 			pipelineInfo.get(0)
 					.sType$Default()
-					.pNext(flags2.address())
+					.pNext(renderingInfo.address())
 					.pStages(stages)
 					.pViewportState(viewportState)
 					.pRasterizationState(raster)
@@ -1122,7 +1056,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					.pColorBlendState(colorBlend)
 					.pDynamicState(dynamicState)
 					.layout(VK12.VK_NULL_HANDLE)
-					.renderPass(this.renderPass)
+					.renderPass(VK12.VK_NULL_HANDLE)
 					.subpass(0)
 					.basePipelineHandle(VK12.VK_NULL_HANDLE)
 					.basePipelineIndex(-1);
@@ -1133,8 +1067,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	}
 
 
-	private static void computeFrustumPlanes(RenderParam renderParams)
+	private void computeFrustumPlanes(RenderParam renderParams)
 	{
+		this.frameCamX = (float) renderParams.exactCameraPosition.x;
+		this.frameCamY = (float) renderParams.exactCameraPosition.y;
+		this.frameCamZ = (float) renderParams.exactCameraPosition.z;
 		renderParams.mcModelViewMatrix.putValuesInArray(JOML_TRANSPOSE_ARRAY);
 		WORLD_VIEW_MATRIX
 				.setTransposed(JOML_TRANSPOSE_ARRAY)
@@ -1341,7 +1278,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				VkDevice vk = device.vkDevice();
 				int newColorFormat = VulkanConst.toVk(colorView.texture().getFormat());
 				int newDepthFormat = VulkanConst.toVk(depthView.texture().getFormat());
-				this.ensureTargets(vk, newColorFormat, newDepthFormat, colorView.vkImageView(), depthView.vkImageView(), width, height);
+				this.ensureTargets(vk, newColorFormat, newDepthFormat, width, height);
 				RawVkHostBuffer modelTableBuffer = this.modelTableMirror.sync(vk, RawVkRuntime.physicalDevice(), this.frameCounter);
 
 				Object encoder = device.createCommandEncoder();
@@ -1627,7 +1564,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 					heap.flushUploads(cmd);
 					sampHeap.flushUploads(cmd);
-					fullMemoryBarrier(cmd);
 
 					profiler.popPush("gpu cull dispatch");
 					VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.computePipeline);
@@ -1644,17 +1580,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				}
 
 				profiler.popPush("indirect draw");
-				try (MemoryStack stack = MemoryStack.stackPush())
-				{
-					VkRenderPassBeginInfo begin = VkRenderPassBeginInfo.calloc(stack)
-							.sType$Default()
-							.renderPass(this.renderPass)
-							.framebuffer(this.framebuffer)
-							.clearValueCount(0);
-					begin.renderArea().offset().set(0, 0);
-					begin.renderArea().extent().set(width, height);
-					VK12.vkCmdBeginRenderPass(cmd, begin, VK12.VK_SUBPASS_CONTENTS_INLINE);
-				}
+				RawVkDynamicRendering.begin(cmd, colorView.vkImageView(), depthView.vkImageView(), width, height);
 				try
 				{
 					try (MemoryStack stack = MemoryStack.stackPush())
@@ -1734,23 +1660,31 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				}
 				finally
 				{
-					VK12.vkCmdEndRenderPass(cmd);
+					RawVkDynamicRendering.end(cmd);
 				}
 				int drawMark = passIndex == 0 ? RawVkGpuTimestamps.MARK_DRAW_OPAQUE
 						: (passIndex == 1 ? RawVkGpuTimestamps.MARK_DRAW_NOSSAO
 						: RawVkGpuTimestamps.MARK_DRAW_TRANSPARENT);
 				this.timestampMark(cmd, drawMark, RawVkGpuTimestamps.STAGE_DRAW);
-				fullMemoryBarrier(cmd);
 				if (HZB_ENABLED && terrainPass == EDhApiTerrainRenderPass.OPAQUE && hDepth >= 0)
 				{
 					WORLD_VIEW_PROJ_MATRIX.get(this.hzbPrevViewProj);
+					WORLD_VIEW_MATRIX.get(this.hzbPrevView);
+					this.hzbPrevCamX = this.frameCamX;
+					this.hzbPrevCamY = this.frameCamY;
+					this.hzbPrevCamZ = this.frameCamZ;
 					this.hzbPrevViewProjValid = true;
-					if (this.buildHzb(cmd, vk, width, height, hDepth))
+					if (this.hzbPipeline != 0L)
 					{
-						this.timestampMark(cmd, RawVkGpuTimestamps.MARK_HZB, RawVkGpuTimestamps.STAGE_COMPUTE);
-						fullMemoryBarrier(cmd);
+						RawVkBarriers.depthWriteToComputeRead(cmd);
+						if (this.buildHzb(cmd, vk, width, height, hDepth))
+						{
+							this.timestampMark(cmd, RawVkGpuTimestamps.MARK_HZB, RawVkGpuTimestamps.STAGE_COMPUTE);
+							computeToComputeBarrier(cmd);
+						}
 					}
 				}
+				RawVkBarriers.attachmentHandoff(cmd);
 			}
 		}
 		catch (Throwable t)
@@ -3954,22 +3888,46 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		ByteBuffer matrixSlice = push.duplicate().order(ByteOrder.nativeOrder());
 		matrixSlice.position(144);
 		matrixSlice.limit(208);
-		WORLD_VIEW_PROJ_MATRIX.get(matrixSlice);
+		if (this.cullPassIndex == 0 && this.hzbPrevViewProjValid)
+		{
+			// OPAQUE tests against the previous frame's HZB, so project with that frame's viewProj.
+			for (int i = 0; i < 16; i++)
+			{
+				matrixSlice.putFloat(this.hzbPrevViewProj[i]);
+			}
+		}
+		else
+		{
+			WORLD_VIEW_PROJ_MATRIX.get(matrixSlice);
+		}
 		boolean hzbUsable = HZB_ENABLED && this.hzbBuffer != null && this.hzbHandle >= 0
 				&& this.hzbWidth == this.currentWidth && this.hzbHeight == this.currentHeight && this.hzbLevelCount > 0;
+		int hzbMode = 0;
 		if (hzbUsable)
 		{
 			if (this.cullPassIndex == 0)
 			{
-				// The opaque pass tests against the previous frame's opaque-depth pyramid. Only use it
-				// while the camera projection is unchanged, so newly disoccluded geometry cannot be
-				// falsely culled by the one-frame-old depth. Later passes use this frame's fresh HZB.
-				hzbUsable = this.hzbBuiltFrame == (int) this.frameCounter - 1 && this.hzbPrevViewProjValid
-						&& this.viewProjMatchesPrev();
+				// The opaque pass tests against the previous frame's opaque-depth pyramid, using that
+				// frame's viewProj. Allow small camera motion with a wider conservative screen margin;
+				// large camera jumps disable HZB for this pass (newly revealed geometry safety).
+				hzbUsable = this.hzbBuiltFrame == (int) this.frameCounter - 1 && this.hzbPrevViewProjValid;
+				if (hzbUsable)
+				{
+					boolean staticView = this.viewProjMatchesPrev();
+					if (!staticView && !this.cameraMotionAllowsReprojection())
+					{
+						hzbUsable = false;
+					}
+					else
+					{
+						hzbMode = staticView ? 1 : 2;
+					}
+				}
 			}
 			else
 			{
 				hzbUsable = this.hzbBuiltFrame == (int) this.frameCounter;
+				if (hzbUsable) { hzbMode = 1; }
 			}
 		}
 		if (hzbUsable && this.cullPassIndex == 0)
@@ -3980,7 +3938,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		push.putInt(216, Math.max(1, this.currentWidth));
 		push.putInt(220, Math.max(1, this.currentHeight));
 		push.putInt(224, Math.max(1, this.hzbLevelCount));
-		push.putInt(228, hzbUsable ? 1 : 0);
+		push.putInt(228, hzbMode);
 		push.position(CULL_PUSH_DATA_BYTES);
 		push.flip();
 		RawVkPushData.push(cmd, push, stack);
@@ -4112,6 +4070,32 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		return true;
 	}
 
+	private boolean cameraMotionAllowsReprojection()
+	{
+		if (!this.hzbPrevViewProjValid)
+		{
+			return false;
+		}
+		float dx = this.frameCamX - this.hzbPrevCamX;
+		float dy = this.frameCamY - this.hzbPrevCamY;
+		float dz = this.frameCamZ - this.hzbPrevCamZ;
+		if (dx * dx + dy * dy + dz * dz > HZB_REPROJ_MAX_TRANSLATION * HZB_REPROJ_MAX_TRANSLATION)
+		{
+			return false;
+		}
+		WORLD_VIEW_MATRIX.get(this.hzbCurrentView);
+		float trace = 0.0f;
+		for (int col = 0; col < 3; col++)
+		{
+			for (int row = 0; row < 3; row++)
+			{
+				int idx = col * 4 + row;
+				trace += this.hzbPrevView[idx] * this.hzbCurrentView[idx];
+			}
+		}
+		return (trace - 1.0f) * 0.5f >= HZB_REPROJ_MIN_COS;
+	}
+
 	private static void computeToComputeBarrier(VkCommandBuffer commandBuffer)
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
@@ -4135,20 +4119,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			barrier.srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT);
 			barrier.dstStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 			barrier.dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
-			VkDependencyInfo dependency = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(barrier);
-			KHRSynchronization2.vkCmdPipelineBarrier2KHR(commandBuffer, dependency);
-		}
-	}
-
-	private static void fullMemoryBarrier(VkCommandBuffer commandBuffer)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-			barrier.srcAccessMask(VK12.VK_ACCESS_MEMORY_WRITE_BIT | VK12.VK_ACCESS_MEMORY_READ_BIT);
-			barrier.dstStageMask(VK12.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-			barrier.dstAccessMask(VK12.VK_ACCESS_MEMORY_WRITE_BIT | VK12.VK_ACCESS_MEMORY_READ_BIT);
 			VkDependencyInfo dependency = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(barrier);
 			KHRSynchronization2.vkCmdPipelineBarrier2KHR(commandBuffer, dependency);
 		}
@@ -4207,19 +4177,13 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private void destroyGraphicsPipelinesAndPass(VkDevice vk)
+	private void destroyGraphicsPipelines(VkDevice vk)
 	{
-		if (this.framebuffer != 0L) { VK12.vkDestroyFramebuffer(vk, this.framebuffer, null); this.framebuffer = 0L; }
 		if (this.opaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.opaquePipeline, null); this.opaquePipeline = 0L; }
 		if (this.noDiscardOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.noDiscardOpaquePipeline, null); this.noDiscardOpaquePipeline = 0L; }
 		if (this.transparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transparentPipeline, null); this.transparentPipeline = 0L; }
 		if (this.meshOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshOpaquePipeline, null); this.meshOpaquePipeline = 0L; }
 		if (this.meshTransparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshTransparentPipeline, null); this.meshTransparentPipeline = 0L; }
-		if (this.renderPass != 0L) { VK12.vkDestroyRenderPass(vk, this.renderPass, null); this.renderPass = 0L; }
-		this.currentColorView = 0L;
-		this.currentDepthView = 0L;
-		this.currentWidth = 0;
-		this.currentHeight = 0;
 	}
 
 	/** Compute pipelines do not depend on the render pass / attachment formats and survive target rebuilds. */
@@ -4244,7 +4208,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				VkDevice vk = device.vkDevice();
 				VK12.vkDeviceWaitIdle(vk);
-				this.destroyGraphicsPipelinesAndPass(vk);
+				this.destroyGraphicsPipelines(vk);
 				this.destroyComputePipelines(vk);
 				if (this.timestamps != null) { this.timestamps.destroy(); this.timestamps = null; }
 				if (this.resourceHeap != null) { this.resourceHeap.destroy(vk); this.resourceHeap = null; }

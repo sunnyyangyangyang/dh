@@ -19,13 +19,10 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTDescriptorHeap;
 import org.lwjgl.vulkan.VK12;
-import org.lwjgl.vulkan.VkAttachmentDescription;
-import org.lwjgl.vulkan.VkAttachmentReference;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDevice;
-import org.lwjgl.vulkan.VkFramebufferCreateInfo;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.lwjgl.vulkan.VkHostAddressRangeConstEXT;
 import org.lwjgl.vulkan.VkImageCreateInfo;
@@ -45,18 +42,15 @@ import org.lwjgl.vulkan.VkPipelineDynamicStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineInputAssemblyStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
+import org.lwjgl.vulkan.VkPipelineRenderingCreateInfoKHR;
 import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
 import org.lwjgl.vulkan.VkPushDataInfoEXT;
 import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
 import org.lwjgl.vulkan.VkRect2D;
-import org.lwjgl.vulkan.VkRenderPassBeginInfo;
-import org.lwjgl.vulkan.VkRenderPassCreateInfo;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
-import org.lwjgl.vulkan.VkSubpassDependency;
-import org.lwjgl.vulkan.VkSubpassDescription;
 import org.lwjgl.vulkan.VkViewport;
 
 /**
@@ -77,8 +71,6 @@ public final class RawVkProbe
 	private static boolean announced = false;
 	private static long pipeline = 0L;
 	private static long pipelineLayout = 0L;
-	private static long renderPass = 0L;
-	private static long framebuffer = 0L;
 	private static int currentFormat = 0;
 	private static int currentDepthFormat = 0;
 	private static long currentColorView = 0L;
@@ -187,32 +179,14 @@ public final class RawVkProbe
 		{
 			VK12.vkDeviceWaitIdle(vk);
 			destroySceneObjects(vk);
-			createRenderPass(vk, colorFormat, depthFormat);
-			createPipeline(vk);
 			currentFormat = colorFormat;
 			currentDepthFormat = depthFormat;
-			currentColorView = 0L;
-			currentDepthView = 0L;
+			createPipeline(vk);
 		}
-		
-		if (framebuffer == 0L
-				|| currentColorView != colorView
-				|| currentDepthView != depthView
-				|| currentWidth != width
-				|| currentHeight != height)
-		{
-			if (framebuffer != 0L)
-			{
-				VK12.vkDeviceWaitIdle(vk);
-				VK12.vkDestroyFramebuffer(vk, framebuffer, null);
-				framebuffer = 0L;
-			}
-			createFramebuffer(vk, colorView, depthView, width, height);
-			currentColorView = colorView;
-			currentDepthView = depthView;
-			currentWidth = width;
-			currentHeight = height;
-		}
+		currentColorView = colorView;
+		currentDepthView = depthView;
+		currentWidth = width;
+		currentHeight = height;
 	}
 	
 	private static void ensureHeapResources(VkDevice vk)
@@ -403,80 +377,6 @@ public final class RawVkProbe
 		throw new IllegalStateException("no memory type for flags 0x" + Integer.toHexString(required));
 	}
 
-	private static void createRenderPass(VkDevice vk, int colorFormat, int depthFormat)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
-			attachments.get(0)
-					.format(colorFormat)
-					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
-					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
-					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
-					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
-					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
-					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			attachments.get(1)
-					.format(depthFormat)
-					.samples(VK12.VK_SAMPLE_COUNT_1_BIT)
-					.loadOp(VK12.VK_ATTACHMENT_LOAD_OP_LOAD)
-					.storeOp(VK12.VK_ATTACHMENT_STORE_OP_STORE)
-					.stencilLoadOp(VK12.VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-					.stencilStoreOp(VK12.VK_ATTACHMENT_STORE_OP_DONT_CARE)
-					.initialLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
-					.finalLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-			
-			VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
-			colorRef.get(0).attachment(0).layout(VK12.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-			VkAttachmentReference.Buffer depthRef = VkAttachmentReference.calloc(1, stack);
-			depthRef.get(0).attachment(1).layout(VK12.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-			
-			VkSubpassDescription.Buffer subpass = VkSubpassDescription.calloc(1, stack);
-			subpass.get(0)
-					.pipelineBindPoint(VK12.VK_PIPELINE_BIND_POINT_GRAPHICS)
-					.colorAttachmentCount(1)
-					.pColorAttachments(colorRef)
-					.pDepthStencilAttachment(depthRef.get(0));
-			
-			VkSubpassDependency.Buffer dependency = VkSubpassDependency.calloc(1, stack);
-			dependency.get(0)
-					.srcSubpass(VK12.VK_SUBPASS_EXTERNAL)
-					.dstSubpass(0)
-					.srcStageMask(VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
-					.dstStageMask(VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK12.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
-					.srcAccessMask(VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
-					.dstAccessMask(VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
-			
-			VkRenderPassCreateInfo info = VkRenderPassCreateInfo.calloc(stack)
-					.sType$Default()
-					.pAttachments(attachments)
-					.pSubpasses(subpass)
-					.pDependencies(dependency);
-			var handle = stack.callocLong(1);
-			check(VK12.vkCreateRenderPass(vk, info, null, handle), "vkCreateRenderPass");
-			renderPass = handle.get(0);
-		}
-	}
-	
-	private static void createFramebuffer(VkDevice vk, long colorView, long depthView, int width, int height)
-	{
-		try (MemoryStack stack = MemoryStack.stackPush())
-		{
-			VkFramebufferCreateInfo info = VkFramebufferCreateInfo.calloc(stack)
-					.sType$Default()
-					.renderPass(renderPass)
-					.attachmentCount(2)
-					.pAttachments(stack.longs(colorView, depthView))
-					.width(width)
-					.height(height)
-					.layers(1);
-			var handle = stack.callocLong(1);
-			check(VK12.vkCreateFramebuffer(vk, info, null, handle), "vkCreateFramebuffer");
-			framebuffer = handle.get(0);
-		}
-	}
-	
 	private static void createPipeline(VkDevice vk)
 	{
 		ByteBuffer spv = readSpv();
@@ -492,7 +392,8 @@ public final class RawVkProbe
 			var moduleHandle = stack.callocLong(1);
 			check(VK12.vkCreateShaderModule(vk, moduleInfo, null, moduleHandle), "vkCreateShaderModule");
 			long module = moduleHandle.get(0);
-			
+			try
+			{
 			VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
 			stages.get(0).sType$Default().stage(VERTEX_STAGE).module(module).pName(stack.UTF8("vertMain"));
 			stages.get(1).sType$Default().stage(FRAGMENT_STAGE).module(module).pName(stack.UTF8("fragMain"));
@@ -532,11 +433,16 @@ public final class RawVkProbe
 			var dynamicState = VkPipelineDynamicStateCreateInfo.calloc(stack)
 					.sType$Default()
 					.pDynamicStates(dynamicStates);
-			
+			VkPipelineRenderingCreateInfoKHR renderingInfo = VkPipelineRenderingCreateInfoKHR.calloc(stack).sType$Default();
+			renderingInfo.pNext(flags2.address());
+			renderingInfo.colorAttachmentCount(1);
+			renderingInfo.pColorAttachmentFormats(stack.ints(currentFormat));
+			renderingInfo.depthAttachmentFormat(currentDepthFormat);
+			renderingInfo.stencilAttachmentFormat(VK12.VK_FORMAT_UNDEFINED);
 			VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack);
 			pipelineInfo.get(0)
 					.sType$Default()
-					.pNext(flags2.address())
+					.pNext(renderingInfo.address())
 					.pStages(stages)
 					.pVertexInputState(vertexInput)
 					.pInputAssemblyState(inputAssembly)
@@ -547,12 +453,16 @@ public final class RawVkProbe
 					.pColorBlendState(colorBlend)
 					.pDynamicState(dynamicState)
 					.layout(pipelineLayout)
-					.renderPass(renderPass)
+					.renderPass(VK12.VK_NULL_HANDLE)
 					.subpass(0);
 			var pipelineHandle = stack.callocLong(1);
 			check(VK12.vkCreateGraphicsPipelines(vk, VK12.VK_NULL_HANDLE, pipelineInfo, null, pipelineHandle), "vkCreateGraphicsPipelines");
 			pipeline = pipelineHandle.get(0);
-			VK12.vkDestroyShaderModule(vk, module, null);
+			}
+			finally
+			{
+				VK12.vkDestroyShaderModule(vk, module, null);
+			}
 		}
 		finally
 		{
@@ -569,15 +479,9 @@ public final class RawVkProbe
 			samplerHeap.flushUploads(commandBuffer);
 			resourceHeap.bindResource(commandBuffer, stack);
 			samplerHeap.bindSampler(commandBuffer, stack);
-			var begin = VkRenderPassBeginInfo.calloc(stack)
-					.sType$Default()
-					.renderPass(renderPass)
-					.framebuffer(framebuffer)
-					.clearValueCount(0);
-			begin.renderArea().offset().set(0, 0);
-			begin.renderArea().extent().set(width, height);
-			VK12.vkCmdBeginRenderPass(commandBuffer, begin, VK12.VK_SUBPASS_CONTENTS_INLINE);
-			
+			RawVkDynamicRendering.begin(commandBuffer, currentColorView, currentDepthView, width, height);
+			try
+			{
 			var viewport = VkViewport.calloc(1, stack);
 			viewport.get(0).x(0.0f).y(0.0f).width(width).height(height).minDepth(0.0f).maxDepth(1.0f);
 			VK12.vkCmdSetViewport(commandBuffer, 0, viewport);
@@ -597,7 +501,12 @@ public final class RawVkProbe
 			VkHostAddressRangeConstEXT.nsize(pushInfo.data().address(), 24L);
 			EXTDescriptorHeap.vkCmdPushDataEXT(commandBuffer, pushInfo);
 			VK12.vkCmdDraw(commandBuffer, 3, 1, 0, 0);
-			VK12.vkCmdEndRenderPass(commandBuffer);
+			}
+			finally
+			{
+				RawVkDynamicRendering.end(commandBuffer);
+			}
+			RawVkBarriers.attachmentHandoff(commandBuffer);
 		}
 	}
 	
@@ -622,11 +531,6 @@ public final class RawVkProbe
 	
 	private static void destroySceneObjects(VkDevice vk)
 	{
-		if (framebuffer != 0L)
-		{
-			VK12.vkDestroyFramebuffer(vk, framebuffer, null);
-			framebuffer = 0L;
-		}
 		if (pipeline != 0L)
 		{
 			VK12.vkDestroyPipeline(vk, pipeline, null);
@@ -636,11 +540,6 @@ public final class RawVkProbe
 		{
 			VK12.vkDestroyPipelineLayout(vk, pipelineLayout, null);
 			pipelineLayout = 0L;
-		}
-		if (renderPass != 0L)
-		{
-			VK12.vkDestroyRenderPass(vk, renderPass, null);
-			renderPass = 0L;
 		}
 		currentFormat = 0;
 		currentDepthFormat = 0;
@@ -671,12 +570,26 @@ public final class RawVkProbe
 				if (samplerHeap != null) { samplerHeap.destroy(vk); samplerHeap = null; }
 				destroyProbeHeapResources(vk);
 			}
-			catch (Throwable ignored)
+		catch (Throwable ignored)
 			{
 				resourceHeap = null;
 				samplerHeap = null;
 			}
 		}
+		else
+		{
+			pipeline = 0L;
+			pipelineLayout = 0L;
+			currentFormat = 0;
+			currentDepthFormat = 0;
+			currentColorView = 0L;
+			currentDepthView = 0L;
+			currentWidth = 0;
+			currentHeight = 0;
+			destroyProbeHeapResources(null);
+		}
+		resourceHeap = null;
+		samplerHeap = null;
 		failed = false;
 		announced = false;
 	}
