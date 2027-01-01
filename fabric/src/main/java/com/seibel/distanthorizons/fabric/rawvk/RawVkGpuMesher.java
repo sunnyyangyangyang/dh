@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.nio.ByteBuffer;
 import org.lwjgl.system.MemoryUtil;
 
 /**
@@ -196,6 +197,27 @@ public final class RawVkGpuMesher
 		final boolean[] adjUsable = new boolean[4];
 		final boolean[][] diagUsable = new boolean[2][2];
 		long[] pointScratch = new long[128];
+		/** Ordinary (cpu-cached) native buffer used to pack a job before one sequential arena copy. */
+		ByteBuffer packBuffer = null;
+		long packPointer = 0L;
+		int packCapacityWords = 0;
+
+		long ensurePackBuffer(int words)
+		{
+			if (words > this.packCapacityWords)
+			{
+				if (this.packBuffer != null)
+				{
+					MemoryUtil.memFree(this.packBuffer);
+				}
+				int capacity = Math.max(words, Math.max(4096, this.packCapacityWords * 2));
+				capacity = (capacity + 3) & ~3;
+				this.packBuffer = MemoryUtil.memAlloc(capacity * 4);
+				this.packPointer = MemoryUtil.memAddress(this.packBuffer);
+				this.packCapacityWords = capacity;
+			}
+			return this.packPointer;
+		}
 	}
 
 	private static final ThreadLocal<BuilderScratch> SCRATCH = ThreadLocal.withInitial(BuilderScratch::new);
@@ -556,27 +578,9 @@ public final class RawVkGpuMesher
 			int sideHiddenOffset = pointOffset + GRID * GRID * verticalSlices * POINT_WORDS;
 			// terrain_mesh.slang reads points as uint4: every job block must start 16B-aligned (4 words).
 			int totalWords = (sideHiddenOffset + modelSetCount * modelSetCount + 3) & ~3;
-			arenaReadLock.lock();
-			arenaReadLockHeld = true;
-			if (inputArenaPointer == 0L)
-			{
-				return false;
-			}
-			long arenaPointer = inputArenaPointer;
-			allocatedBlock = allocateInputBlock(totalWords);
-			if (allocatedBlock == null)
-			{
-				long n = INPUT_FULL_COUNT.incrementAndGet();
-				if (n <= 3)
-				{
-					LOGGER.warn("[rawvk] GPU mesh input arena full, falling back to CPU meshing (job words=" + totalWords + ")");
-				}
-				return false;
-			}
-			long blockPointer = arenaPointer + (long) allocatedBlock.startWord * 4L;
-			MemoryUtil.memSet(blockPointer, 0, (long) totalWords * 4L);
-			if (LOAD_TIMING) { long now = System.nanoTime(); tAlloc = now - tPhase; tPhase = now; }
-			WordSink words = new WordSink(blockPointer);
+			long packPointer = scratch.ensurePackBuffer(totalWords);
+			MemoryUtil.memSet(packPointer, 0, (long) totalWords * 4L);
+			WordSink words = new WordSink(packPointer);
 			float saturation = Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get();
 			float brightness = Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get();
 
@@ -784,6 +788,34 @@ public final class RawVkGpuMesher
 			{
 				long now = System.nanoTime();
 				tGrid = now - tPhase;
+				tPhase = now;
+			}
+			// The arena is typically write-combined memory. Packing happens in the scratch buffer
+			// above and reaches the arena in one sequential copy; the read lock covers only the
+			// short allocation + copy, so init/release never waits for a whole section pack.
+			arenaReadLock.lock();
+			arenaReadLockHeld = true;
+			if (inputArenaPointer == 0L)
+			{
+				return false;
+			}
+			long arenaPointer = inputArenaPointer;
+			allocatedBlock = allocateInputBlock(totalWords);
+			if (allocatedBlock == null)
+			{
+				long n = INPUT_FULL_COUNT.incrementAndGet();
+				if (n <= 3)
+				{
+					LOGGER.warn("[rawvk] GPU mesh input arena full, falling back to CPU meshing (job words=" + totalWords + ")");
+				}
+				return false;
+			}
+			long blockPointer = arenaPointer + (long) allocatedBlock.startWord * 4L;
+			MemoryUtil.memCopy(packPointer, blockPointer, (long) totalWords * 4L);
+			if (LOAD_TIMING) { long now = System.nanoTime(); tAlloc = now - tPhase; tPhase = now; }
+			if (LOAD_TIMING)
+			{
+				long now = System.nanoTime();
 				PACK_NS.addAndGet(now - tStart);
 				PACK_PAL_NS.addAndGet(tPal);
 				PACK_ALLOC_NS.addAndGet(tAlloc);

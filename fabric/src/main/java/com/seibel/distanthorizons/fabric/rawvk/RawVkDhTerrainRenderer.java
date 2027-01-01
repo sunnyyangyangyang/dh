@@ -500,7 +500,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 				int newColorFormat = VulkanConst.toVk(colorView.texture().getFormat());
 				int newDepthFormat = VulkanConst.toVk(depthView.texture().getFormat());
 				this.ensureTargets(vk, newColorFormat, newDepthFormat, colorView.vkImageView(), depthView.vkImageView(), width, height);
-				RawVkHostBuffer modelTableBuffer = this.modelTableMirror.sync(vk, RawVkRuntime.physicalDevice());
+				RawVkHostBuffer modelTableBuffer = this.modelTableMirror.sync(vk, RawVkRuntime.physicalDevice(), this.frameCounter);
 
 				Object encoder = device.createCommandEncoder();
 				MixinVulkanCommandEncoderAccessor commandEncoder = (MixinVulkanCommandEncoderAccessor) encoder;

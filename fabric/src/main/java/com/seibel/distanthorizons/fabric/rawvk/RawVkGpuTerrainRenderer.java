@@ -56,7 +56,10 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import org.joml.FrustumIntersection;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.lwjgl.system.MemoryStack;
@@ -209,7 +212,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int SCENE_NODE_BYTES = 96;
 	private static final int SCENE_WRAPPER_BYTES = 16;
 	private static final int SCENE_NODE_WORDS = 24;
-	private static final int[] SCENE_NODE_ZERO = new int[SCENE_NODE_WORDS];
 	private static final int SCENE_WRAPPER_WORDS = 4;
 	private static final int SELECT_PUSH_DATA_BYTES = 184;
 	private static final int CULL_PUSH_DATA_BYTES = 232;
@@ -258,27 +260,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final float[] JOML_TRANSPOSE_ARRAY = new float[16];
 	private static final Matrix4f WORLD_VIEW_MATRIX = new Matrix4f();
 	private static final Matrix4f WORLD_VIEW_PROJ_MATRIX = new Matrix4f();
-	private static final FrustumIntersection FRUSTUM = new FrustumIntersection();
 	private static final float[] FRUSTUM_PLANES = new float[24];
-	private static final Field FRUSTUM_PLANES_FIELD;
+	private static final Vector4f FRUSTUM_PLANE_SCRATCH = new Vector4f();
 	private static final Field DETAIL_DROP_OFF_UNIT_FIELD;
 	private static final Field DETAIL_DROP_OFF_LOG_BASE_FIELD;
 	private static final Field MAX_LEAF_RENDER_DETAIL_FIELD;
 	private static final Field MIN_ROOT_RENDER_DETAIL_FIELD;
 	static
 	{
-		Field field = null;
-		try
-		{
-			field = FrustumIntersection.class.getDeclaredField("planes");
-			field.setAccessible(true);
-		}
-		catch (Throwable t)
-		{
-			LOGGER.warn("[rawvk] JOML FrustumIntersection.planes field unavailable, GPU culling will fall back to CPU culling");
-		}
-		FRUSTUM_PLANES_FIELD = field;
-
 		DETAIL_DROP_OFF_UNIT_FIELD = findTreeField("detailDropOffDistanceUnit");
 		DETAIL_DROP_OFF_LOG_BASE_FIELD = findTreeField("detailDropOffLogBase");
 		MAX_LEAF_RENDER_DETAIL_FIELD = findTreeField("maxLeafRenderDetailLevel");
@@ -371,9 +360,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	// canonical host scene state for incremental updates (stable node slots + wrapper ranges)
 	private static final ConcurrentLinkedQueue<Long> SCENE_EVENTS = new ConcurrentLinkedQueue<>();
 	private final int[] sceneNodeWords = new int[MAX_SCENE_NODES * SCENE_NODE_WORDS];
+	/** Reused across scene rebuilds to avoid repeated ~2.2 MiB humongous allocations. */
+	private final SceneCollector sceneCollector = new SceneCollector();
 	private final long[] sceneNodePositions = new long[MAX_SCENE_NODES];
 	private final boolean[] sceneNodeAllocated = new boolean[MAX_SCENE_NODES];
-	private final HashMap<Long, Integer> sceneNodeByPos = new HashMap<>();
+	private final Long2IntOpenHashMap sceneNodeByPos = new Long2IntOpenHashMap();
 	private final int[] sceneNodeFree = new int[MAX_SCENE_NODES];
 	private int sceneNodeFreeCount = 0;
 	private int sceneNodeHighWater = 0;
@@ -467,7 +458,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int meshNextSlot = 0;
 	private final ArrayList<RetiredSlot> retiredMeshSlots = new ArrayList<>();
 	private final ArrayList<RetiredSlab> retiredMeshSlabs = new ArrayList<>();
-	private final HashMap<Long, SectionMeshEntry> meshSections = new HashMap<>();
+	private final Long2ObjectOpenHashMap<SectionMeshEntry> meshSections = new Long2ObjectOpenHashMap<>();
 	private final RawVkGpuMesher.GpuMeshJob[] frameJobRefs = new RawVkGpuMesher.GpuMeshJob[MESH_MAX_JOBS_PER_FRAME];
 	private final int[] frameJobSlots = new int[MESH_MAX_JOBS_PER_FRAME];
 	private final int[] frameJobBaseWords = new int[MESH_MAX_JOBS_PER_FRAME];
@@ -478,6 +469,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	// GPU mesh record statistics (read from the host-visible counts buffer once a job is settled)
 	private final int[] slotDispatchFrame = new int[RawVkGpuMesher.MAX_SLOTS];
 	private final boolean[] slotStatsRead = new boolean[RawVkGpuMesher.MAX_SLOTS];
+	/** Slots dispatched recently whose live record stats have not been read yet (at most a few frames' worth). */
+	private final java.util.ArrayDeque<Integer> pendingStatsSlots = new java.util.ArrayDeque<>();
 	private final long[] meshCountPeaks = new long[3];
 	private final long[] meshCountTotals = new long[3];
 	private long meshSlotsCounted = 0L;
@@ -681,6 +674,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.timestampSlot = -1;
 		java.util.Arrays.fill(this.slotDispatchFrame, 0);
 		java.util.Arrays.fill(this.slotStatsRead, false);
+		this.pendingStatsSlots.clear();
 		this.meshNextSlot = 0;
 		this.meshFreeSlotCount = 0;
 		this.frameJobCount = 0;
@@ -1150,22 +1144,13 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						-(float) renderParams.exactCameraPosition.z);
 		renderParams.dhProjectionMatrix.putValuesInArray(JOML_TRANSPOSE_ARRAY);
 		WORLD_VIEW_PROJ_MATRIX.setTransposed(JOML_TRANSPOSE_ARRAY).mul(WORLD_VIEW_MATRIX);
-		FRUSTUM.set(WORLD_VIEW_PROJ_MATRIX);
-		try
+		for (int i = 0; i < 6; i++)
 		{
-			Vector4f[] planes = (Vector4f[]) FRUSTUM_PLANES_FIELD.get(FRUSTUM);
-			for (int i = 0; i < 6; i++)
-			{
-				Vector4f plane = planes[i];
-				FRUSTUM_PLANES[i * 4] = plane.x;
-				FRUSTUM_PLANES[i * 4 + 1] = plane.y;
-				FRUSTUM_PLANES[i * 4 + 2] = plane.z;
-				FRUSTUM_PLANES[i * 4 + 3] = plane.w;
-			}
-		}
-		catch (Throwable t)
-		{
-			throw new IllegalStateException("failed to read JOML frustum planes", t);
+			WORLD_VIEW_PROJ_MATRIX.frustumPlane(i, FRUSTUM_PLANE_SCRATCH);
+			FRUSTUM_PLANES[i * 4] = FRUSTUM_PLANE_SCRATCH.x;
+			FRUSTUM_PLANES[i * 4 + 1] = FRUSTUM_PLANE_SCRATCH.y;
+			FRUSTUM_PLANES[i * 4 + 2] = FRUSTUM_PLANE_SCRATCH.z;
+			FRUSTUM_PLANES[i * 4 + 3] = FRUSTUM_PLANE_SCRATCH.w;
 		}
 	}
 
@@ -1357,7 +1342,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				int newColorFormat = VulkanConst.toVk(colorView.texture().getFormat());
 				int newDepthFormat = VulkanConst.toVk(depthView.texture().getFormat());
 				this.ensureTargets(vk, newColorFormat, newDepthFormat, colorView.vkImageView(), depthView.vkImageView(), width, height);
-				RawVkHostBuffer modelTableBuffer = this.modelTableMirror.sync(vk, RawVkRuntime.physicalDevice());
+				RawVkHostBuffer modelTableBuffer = this.modelTableMirror.sync(vk, RawVkRuntime.physicalDevice(), this.frameCounter);
 
 				Object encoder = device.createCommandEncoder();
 				MixinVulkanCommandEncoderAccessor commandEncoder = (MixinVulkanCommandEncoderAccessor) encoder;
@@ -1934,17 +1919,23 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private void pollLiveMeshStats()
 	{
-		if (this.meshSections.isEmpty())
+		if (!this.pendingStatsSlots.isEmpty())
 		{
-			return;
-		}
-		for (SectionMeshEntry entry : this.meshSections.values())
-		{
-			if (!this.slotStatsRead[entry.slot]
-					&& this.slotDispatchFrame[entry.slot] > 0
-					&& this.slotDispatchFrame[entry.slot] + MESH_STATS_DELAY <= this.frameCounter)
+			java.util.Iterator<Integer> iterator = this.pendingStatsSlots.iterator();
+			while (iterator.hasNext())
 			{
-				this.recordSlotStats(entry.slot, true);
+				int slot = iterator.next().intValue();
+				if (slot < 0 || slot >= RawVkGpuMesher.MAX_SLOTS || this.slotStatsRead[slot])
+				{
+					iterator.remove();
+					continue;
+				}
+				if (this.slotDispatchFrame[slot] > 0
+						&& this.slotDispatchFrame[slot] + MESH_STATS_DELAY <= this.frameCounter)
+				{
+					this.recordSlotStats(slot, true);
+					iterator.remove();
+				}
 			}
 		}
 		if (this.frameCounter > 0 && this.frameCounter % 240L == 0L && this.meshSlotsCounted > 0L)
@@ -2343,6 +2334,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			this.slotDispatchFrame[this.frameJobSlots[i]] = this.frameCounter;
 			this.slotStatsRead[this.frameJobSlots[i]] = false;
+			this.pendingStatsSlots.add(Integer.valueOf(this.frameJobSlots[i]));
 			MemoryUtil.memPutInt(jobTablePtr + (long) i * 8L, this.frameJobBaseWords[i]);
 			MemoryUtil.memPutInt(jobTablePtr + (long) i * 8L + 4L, this.frameJobSlots[i]);
 		}
@@ -2509,7 +2501,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private void rebuildGpuScene(RenderParam renderParams, LodQuadTree tree)
 	{
 		long rebuildStart = System.nanoTime();
-		SceneCollector collector = new SceneCollector(tree, this.meshSections);
+		SceneCollector collector = this.sceneCollector;
+		collector.reset(tree, this.meshSections);
 		int[] rootSlots = new int[MAX_SCENE_ROOTS];
 		int rootCount = 0;
 		var rootPositions = tree.rootNodePosIterator();
@@ -2563,7 +2556,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			long pos = collector.nodePositions[i];
 			this.sceneNodePositions[i] = pos;
-			this.sceneNodeByPos.put(Long.valueOf(pos), Integer.valueOf(i));
+			this.sceneNodeByPos.put(pos, i);
 			this.sceneNodeAllocated[i] = true;
 			System.arraycopy(collector.nodeInts, i * SCENE_NODE_WORDS, this.sceneNodeWords, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
 		}
@@ -2643,17 +2636,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	{
 		this.sceneVersion++;
 		int slot = Math.floorMod(this.sceneVersion, SCENE_SLOTS);
-		for (int i = 0; i < this.sceneNodeHighWater; i++)
+		// Freed slots are zeroed in sceneNodeWords by removeSceneNodeSlot, so the canonical array can be
+		// uploaded in one sequential copy instead of allocating wrappers for every node.
+		int nodeWords = this.sceneNodeHighWater * SCENE_NODE_WORDS;
+		if (nodeWords > 0)
 		{
-			if (this.sceneNodeAllocated[i])
-			{
-				writeWords(this.sceneNodeBuffers[slot], this.sceneNodeWords, i * SCENE_NODE_WORDS, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
-			}
-			else
-			{
-				// Select iterates every slot up to sceneNodeHighWater; freed slots must read as empty nodes.
-				writeWords(this.sceneNodeBuffers[slot], SCENE_NODE_ZERO, 0, i * SCENE_NODE_WORDS, SCENE_NODE_WORDS);
-			}
+			writeWords(this.sceneNodeBuffers[slot], this.sceneNodeWords, 0, 0, nodeWords);
 		}
 		for (int pass = 0; pass < 3; pass++)
 		{
@@ -2669,12 +2657,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private void applySceneEvents(LodQuadTree tree)
 	{
-		HashSet<Long> seen = new HashSet<>();
+		LongOpenHashSet seen = new LongOpenHashSet();
 		boolean changed = false;
 		Long eventPos;
 		while ((eventPos = SCENE_EVENTS.poll()) != null)
 		{
-			if (!seen.add(eventPos))
+			if (!seen.add(eventPos.longValue()))
 			{
 				continue;
 			}
@@ -2703,7 +2691,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			changed |= this.refreshSingleSceneNode(tree, pos, wrappers);
 			long parentPos = DhSectionPos.getParentPos(pos);
-			if (tree.tryGetNode(parentPos) == null && !this.sceneNodeByPos.containsKey(Long.valueOf(parentPos)))
+			if (tree.tryGetNode(parentPos) == null && !this.sceneNodeByPos.containsKey(parentPos))
 			{
 				break;
 			}
@@ -2715,13 +2703,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private boolean refreshSingleSceneNode(LodQuadTree tree, long pos, boolean recomputeWrappers)
 	{
-		Integer slotObj = this.sceneNodeByPos.get(Long.valueOf(pos));
-		int slot = slotObj != null ? slotObj.intValue() : -1;
+		int slot = this.sceneNodeByPos.containsKey(pos) ? this.sceneNodeByPos.get(pos) : -1;
 		QuadNode<LodRenderSection> quadNode = tree.tryGetNode(pos);
 		LodRenderSection section = quadNode != null ? quadNode.value : null;
 		LodBufferContainer container = section != null ? section.renderBufferContainer : null;
 		boolean hasContainer = container != null && container.buffersUploaded;
-		if (hasContainer && !this.meshSections.containsKey(Long.valueOf(pos)) && RawVkGpuMesher.hasPendingMeshJob(pos))
+		if (hasContainer && !this.meshSections.containsKey(pos) && RawVkGpuMesher.hasPendingMeshJob(pos))
 		{
 			// A GPU mesh job is still queued; don't expose the empty placeholder container as
 			// renderable yet (it would mask fallback coverage and leave a one-frame hole).
@@ -2734,8 +2721,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		for (int i = 0; i < 4; i++)
 		{
 			long childPos = DhSectionPos.getChildByIndex(pos, i);
-			Integer csObj = this.sceneNodeByPos.get(Long.valueOf(childPos));
-			int cs = csObj != null ? csObj.intValue() : -1;
+			int cs = this.sceneNodeByPos.containsKey(childPos) ? this.sceneNodeByPos.get(childPos) : -1;
 			childSlots[i] = cs;
 			if (cs >= 0)
 			{
@@ -2773,8 +2759,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		w[3] = DhSectionPos.getDetailLevel(pos);
 		w[4] = DhSectionPos.getMinCornerBlockX(pos);
 		w[5] = DhSectionPos.getMinCornerBlockZ(pos);
-		Integer parentSlotObj = this.sceneNodeByPos.get(Long.valueOf(DhSectionPos.getParentPos(pos)));
-		w[6] = parentSlotObj != null ? parentSlotObj.intValue() : -1;
+		long parentPos = DhSectionPos.getParentPos(pos);
+		w[6] = this.sceneNodeByPos.containsKey(parentPos) ? this.sceneNodeByPos.get(parentPos) : -1;
 		w[7] = (hasContainer ? 1 : 0) | (childrenCover ? 2 : 0);
 		w[8] = childSlots[0];
 		w[9] = childSlots[1];
@@ -2805,7 +2791,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				if (oldCount1 > 0) this.freeWrapperRange(1, oldFirst1, oldCount1);
 				if (oldCount2 > 0) this.freeWrapperRange(2, oldFirst2, oldCount2);
 			}
-			SectionMeshEntry meshEntry = hasContainer ? this.meshSections.get(Long.valueOf(pos)) : null;
+			SectionMeshEntry meshEntry = hasContainer ? this.meshSections.get(pos) : null;
 			for (int pass = 0; pass < 3; pass++)
 			{
 				int count = 0;
@@ -2981,7 +2967,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		this.sceneNodeAllocated[slot] = true;
 		this.sceneNodePositions[slot] = pos;
-		this.sceneNodeByPos.put(Long.valueOf(pos), Integer.valueOf(slot));
+		this.sceneNodeByPos.put(pos, slot);
 		this.sceneNodeUsedCount++;
 		return slot;
 	}
@@ -2999,7 +2985,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 		}
 		long pos = this.sceneNodePositions[slot];
-		this.sceneNodeByPos.remove(Long.valueOf(pos));
+		this.sceneNodeByPos.remove(pos);
 		this.sceneNodeAllocated[slot] = false;
 		this.sceneNodeUsedCount--;
 		this.sceneNodeFree[this.sceneNodeFreeCount++] = slot;
@@ -3125,7 +3111,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private void validateSceneCanonical(LodQuadTree tree)
 	{
 		if (tree == null) return;
-		SceneCollector collector = new SceneCollector(tree, this.meshSections);
+		SceneCollector collector = this.sceneCollector;
+		collector.reset(tree, this.meshSections);
 		int collectorRootCount = 0;
 		int[] collectorRoots = new int[MAX_SCENE_ROOTS];
 		var rootPositions = tree.rootNodePosIterator();
@@ -3147,13 +3134,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		int countMismatches = 0;
 		int wrapperMismatches = 0;
 		int logged = 0;
-		HashSet<Long> collectorPositions = new HashSet<>();
+		LongOpenHashSet collectorPositions = new LongOpenHashSet();
 		for (int i = 0; i < collector.nodeCount; i++)
 		{
 			long pos = collector.nodePositions[i];
-			collectorPositions.add(Long.valueOf(pos));
-			Integer slotObj = this.sceneNodeByPos.get(Long.valueOf(pos));
-			if (slotObj == null)
+			collectorPositions.add(pos);
+			if (!this.sceneNodeByPos.containsKey(pos))
 			{
 				positionMismatches++;
 				if (logged++ < 5)
@@ -3168,7 +3154,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					{
 						long childPos = DhSectionPos.getChildByIndex(pos, k);
 						if (tree.tryGetNode(childPos) != null) missTreeKids++;
-						if (this.sceneNodeByPos.containsKey(Long.valueOf(childPos))) missSceneKids++;
+						if (this.sceneNodeByPos.containsKey(childPos)) missSceneKids++;
 					}
 					long missParentPos = DhSectionPos.getParentPos(pos);
 					LOGGER.warn("[rawvk] scene validate: node missing pos=" + DhSectionPos.toString(pos)
@@ -3176,15 +3162,15 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						+ " canRender=" + (missSection != null && missSection.canRender())
 						+ " uploadInProgress=" + (missSection != null && missSection.gpuUploadInProgress())
 						+ " uploadComplete=" + (missSection != null && missSection.gpuUploadComplete())
-						+ " meshEntry=" + this.meshSections.containsKey(Long.valueOf(pos))
+						+ " meshEntry=" + this.meshSections.containsKey(pos)
 						+ " pendingJob=" + RawVkGpuMesher.hasPendingMeshJob(pos)
 						+ " treeKids=" + missTreeKids + " sceneKids=" + missSceneKids
-						+ " parentScene=" + this.sceneNodeByPos.containsKey(Long.valueOf(missParentPos))
+						+ " parentScene=" + this.sceneNodeByPos.containsKey(missParentPos)
 						+ " parentTree=" + (tree.tryGetNode(missParentPos) != null));
 				}
 				continue;
 			}
-			int slot = slotObj.intValue();
+			int slot = this.sceneNodeByPos.get(pos);
 			int cb = i * SCENE_NODE_WORDS;
 			int sb = slot * SCENE_NODE_WORDS;
 			for (int w = 0; w < 8; w++)
@@ -3258,19 +3244,19 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 		}
 		int extraNodes = 0;
-		for (Long posObj : this.sceneNodeByPos.keySet())
+		for (long pos : this.sceneNodeByPos.keySet())
 		{
-			if (!collectorPositions.contains(posObj)) extraNodes++;
+			if (!collectorPositions.contains(pos)) extraNodes++;
 		}
 		int rootMismatches = 0;
 		if (collectorRootCount != this.sceneRootCount) rootMismatches = Math.abs(collectorRootCount - this.sceneRootCount);
 		else
 		{
-			HashSet<Long> actualRootPositions = new HashSet<>();
-			for (int i = 0; i < this.sceneRootCount; i++) actualRootPositions.add(Long.valueOf(this.sceneNodePositions[this.sceneRoots[i]]));
+			LongOpenHashSet actualRootPositions = new LongOpenHashSet();
+			for (int i = 0; i < this.sceneRootCount; i++) actualRootPositions.add(this.sceneNodePositions[this.sceneRoots[i]]);
 			for (int i = 0; i < collectorRootCount; i++)
 			{
-				if (!actualRootPositions.contains(Long.valueOf(collector.nodePositions[collectorRoots[i]]))) rootMismatches++;
+				if (!actualRootPositions.contains(collector.nodePositions[collectorRoots[i]])) rootMismatches++;
 			}
 		}
 		LOGGER.info("[rawvk] scene validate: collectorNodes=" + collector.nodeCount + " canonicalNodes=" + this.sceneNodeUsedCount
@@ -3315,9 +3301,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 
 	/** Descriptor handles for CPU record textures currently referenced by the canonical scene. */
-	private HashSet<Integer> collectSceneRecordHandles()
+	private IntOpenHashSet collectSceneRecordHandles()
 	{
-		HashSet<Integer> handles = new HashSet<>();
+		IntOpenHashSet handles = new IntOpenHashSet();
 		for (int pass = 0; pass < 3; pass++)
 		{
 			int words = this.sceneWrapperBump[pass] * SCENE_WRAPPER_WORDS;
@@ -3327,7 +3313,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				int selector = table[i];
 				if ((selector & 0x80000000) == 0)
 				{
-					handles.add(Integer.valueOf(table[i + 1]));
+					handles.add(table[i + 1]);
 				}
 			}
 		}
@@ -3667,8 +3653,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 
 	private static final class SceneCollector
 	{
-		final LodQuadTree tree;
-		final HashMap<Long, SectionMeshEntry> meshSections;
+		LodQuadTree tree;
+		Long2ObjectOpenHashMap<SectionMeshEntry> meshSections;
 		final int[] nodeInts = new int[MAX_SCENE_NODES * 24];
 		final long[] nodePositions = new long[MAX_SCENE_NODES];
 		int nodeCount = 0;
@@ -3682,8 +3668,23 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		boolean overflow = false;
 		String overflowReason = "";
 
-		SceneCollector(LodQuadTree tree, HashMap<Long, SectionMeshEntry> meshSections)
+		SceneCollector() { }
+
+		void reset(LodQuadTree tree, Long2ObjectOpenHashMap<SectionMeshEntry> meshSections)
 		{
+			for (int pass = 0; pass < 3; pass++)
+			{
+				int count = this.wrapperCount[pass];
+				if (count > 0)
+				{
+					java.util.Arrays.fill(this.recordTextures[pass], 0, Math.min(count, MAX_RECORD_SLOTS), null);
+				}
+				this.wrapperCount[pass] = 0;
+			}
+			this.nodeCount = 0;
+			this.indexBuffer = 0L;
+			this.overflow = false;
+			this.overflowReason = "";
 			this.tree = tree;
 			this.meshSections = meshSections;
 		}
@@ -3703,7 +3704,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 			LodBufferContainer container = section.renderBufferContainer;
 			boolean hasContainer = container != null && container.buffersUploaded;
-			if (hasContainer && !this.meshSections.containsKey(Long.valueOf(quadNode.sectionPos)) && RawVkGpuMesher.hasPendingMeshJob(quadNode.sectionPos))
+			if (hasContainer && !this.meshSections.containsKey(quadNode.sectionPos) && RawVkGpuMesher.hasPendingMeshJob(quadNode.sectionPos))
 			{
 				hasContainer = false;
 			}
@@ -4313,6 +4314,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		java.util.Arrays.fill(this.slotPageAlloc, 0);
 		java.util.Arrays.fill(this.slotDispatchFrame, 0);
 		java.util.Arrays.fill(this.slotStatsRead, false);
+		this.pendingStatsSlots.clear();
 		this.retiredMeshSlabs.clear();
 		this.meshFreeRunCount = 0;
 		this.meshFreePageCount = 0;

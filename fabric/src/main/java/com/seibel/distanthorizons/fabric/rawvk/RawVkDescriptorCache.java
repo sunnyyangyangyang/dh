@@ -3,6 +3,7 @@ package com.seibel.distanthorizons.fabric.rawvk;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import com.seibel.distanthorizons.common.render.blaze.wrappers.texture.BlazeTextureWrapper;
+import it.unimi.dsi.fastutil.ints.IntSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -172,11 +173,11 @@ final class RawVkDescriptorCache
 		}
 
 		/** Keeps descriptor handles still referenced by the active GPU scene from aging out. */
-		void markUsed(final java.util.Set<Integer> handles, final long frame)
+		void markUsed(final IntSet handles, final long frame)
 		{
 			for (Entry entry : this.entries.values())
 			{
-				if (handles.contains(Integer.valueOf(entry.handle)))
+				if (handles.contains(entry.handle))
 				{
 					entry.lastUsedFrame = frame;
 				}
