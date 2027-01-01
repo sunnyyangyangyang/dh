@@ -53,7 +53,7 @@ public class RenderPipelineBuilderWrapper
 {
 	public static final String NAME_PREFIX = "distanthorizons:";
 	
-	private static final String SHADER_RESOURCE_FOLDER = "assets/distanthorizons/shaders/";
+	private static final String SHADER_RESOURCE_FOLDER = "assets/rawvk/shaders/";
 	
 	private static final ClassLoader CLASS_LOADER = RenderPipelineBuilderWrapper.class.getClassLoader();
 	

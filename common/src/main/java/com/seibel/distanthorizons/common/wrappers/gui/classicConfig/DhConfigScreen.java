@@ -92,7 +92,7 @@ class DhConfigScreen extends DhScreen
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
 	private static final ILangWrapper LANG_WRAPPER = SingletonInjector.INSTANCE.get(ILangWrapper.class);
 	
-	private static final String TRANSLATION_PREFIX = ModInfo.ID + ".config.";
+	private static final String TRANSLATION_PREFIX = ModInfo.TRANSLATION_PREFIX + ".config.";
 	
 	private static final MinecraftClientWrapper MC_CLIENT = MinecraftClientWrapper.INSTANCE;
 	
@@ -130,9 +130,9 @@ class DhConfigScreen extends DhScreen
 	#endif
 	{
 		super(Translatable(
-			LANG_WRAPPER.langExists(ModInfo.ID + ".config" + (category.isEmpty() ? "." + category : "") + ".title") ?
-				ModInfo.ID + ".config.title" :
-				ModInfo.ID + ".config" + (category.isEmpty() ? "" : "." + category) + ".title")
+			LANG_WRAPPER.langExists(ModInfo.TRANSLATION_PREFIX + ".config" + (category.isEmpty() ? "." + category : "") + ".title") ?
+				ModInfo.TRANSLATION_PREFIX + ".config.title" :
+				ModInfo.TRANSLATION_PREFIX + ".config" + (category.isEmpty() ? "" : "." + category) + ".title")
 		);
 		this.parent = parent;
 		this.category = category;

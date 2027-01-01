@@ -71,7 +71,7 @@ public final class RawVkProbe
 	private static final boolean ENABLED = "true".equals(System.getProperty("rawvk.probe", "false"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;
-	private static final String PROBE_SPV = "/assets/distanthorizons/shaders/rawvk/probe.spv";
+	private static final String PROBE_SPV = "/assets/rawvk/shaders/rawvk/probe.spv";
 	
 	private static boolean failed = false;
 	private static boolean announced = false;

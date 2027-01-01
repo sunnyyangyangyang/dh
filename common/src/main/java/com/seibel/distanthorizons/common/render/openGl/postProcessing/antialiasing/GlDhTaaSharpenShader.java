@@ -65,8 +65,8 @@ public class GlDhTaaSharpenShader extends GlAbstractShaderRenderer
 	public void onInit()
 	{
 		this.shader = new GlShaderProgram(
-			"assets/distanthorizons/shaders/shared/gl/quad_apply.vert",
-			"assets/distanthorizons/shaders/antialias/gl/sharpen.frag",
+			"assets/rawvk/shaders/shared/gl/quad_apply.vert",
+			"assets/rawvk/shaders/antialias/gl/sharpen.frag",
 			"vPosition"
 		);
 		

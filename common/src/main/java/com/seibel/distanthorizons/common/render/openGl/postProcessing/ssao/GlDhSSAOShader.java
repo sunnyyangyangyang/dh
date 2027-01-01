@@ -75,8 +75,8 @@ public class GlDhSSAOShader extends GlAbstractShaderRenderer
 	public void onInit()
 	{
 		this.shader = new GlShaderProgram(
-			"assets/distanthorizons/shaders/shared/gl/quad_apply.vert",
-			"assets/distanthorizons/shaders/ssao/gl/ao.frag",
+			"assets/rawvk/shaders/shared/gl/quad_apply.vert",
+			"assets/rawvk/shaders/ssao/gl/ao.frag",
 			"vPosition"
 		);
 		

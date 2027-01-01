@@ -85,7 +85,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 	private static final DhLogger LOGGER = new DhLoggerBuilder().build();
 	public static final RawVkDhTerrainRenderer INSTANCE = new RawVkDhTerrainRenderer();
 
-	private static final String TERRAIN_SPV = "/assets/distanthorizons/shaders/rawvk/terrain.spv";
+	private static final String TERRAIN_SPV = "/assets/rawvk/shaders/rawvk/terrain.spv";
 	private static final boolean ENABLED = !"false".equals(System.getProperty("rawvk.terrain", "true"));
 	private static final int VERTEX_STAGE = 0x00000001;
 	private static final int FRAGMENT_STAGE = 0x00000010;

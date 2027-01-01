@@ -81,4 +81,4 @@ include("common")
 }
 
 
-rootProject.name = "DistantHorizons"
+rootProject.name = "RawVK"

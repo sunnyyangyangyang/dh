@@ -150,9 +150,9 @@ public class MixinOptionsScreen extends Screen
 				(buttonWidget) -> DhScreenUtil.setScreen(GetConfigScreen.getScreen(this)),
 				// Add a title to the button
                 #if MC_VER < MC_1_19_2
-				new TranslatableComponent(ModInfo.ID + ".title"));
+				new TranslatableComponent(ModInfo.TRANSLATION_PREFIX + ".title"));
                 #else
-				Component.translatable(ModInfo.ID + ".title"));
+				Component.translatable(ModInfo.TRANSLATION_PREFIX + ".title"));
 				#endif
 		}
 		

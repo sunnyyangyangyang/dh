@@ -91,8 +91,8 @@ public class GlDhTaaShader extends GlAbstractShaderRenderer
 	public void onInit()
 	{
 		this.shader = new GlShaderProgram(
-			"assets/distanthorizons/shaders/shared/gl/quad_apply.vert",
-			"assets/distanthorizons/shaders/antialias/gl/taa.frag",
+			"assets/rawvk/shaders/shared/gl/quad_apply.vert",
+			"assets/rawvk/shaders/antialias/gl/taa.frag",
 			"vPosition"
 		);
 		

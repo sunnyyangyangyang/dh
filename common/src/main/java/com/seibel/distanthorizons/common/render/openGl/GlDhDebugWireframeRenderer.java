@@ -86,8 +86,8 @@ public class GlDhDebugWireframeRenderer extends AbstractDebugWireframeRenderer
 		this.va.setVertexAttribute(0, 0, GlVertexPointer.addVec3Pointer(false));
 		this.va.completeAndCheck(Float.BYTES * 3);
 		this.basicShader = new GlShaderProgram(
-			"assets/distanthorizons/shaders/debug/gl/vert.vert",
-			"assets/distanthorizons/shaders/debug/gl/frag.frag",
+			"assets/rawvk/shaders/debug/gl/vert.vert",
+			"assets/rawvk/shaders/debug/gl/frag.frag",
 			"vPosition"
 		);
 		this.createBuffer();

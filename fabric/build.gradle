@@ -100,7 +100,7 @@ processResources {
     dependsOn(copyCoreResources)
     dependsOn(tasks.named('compileRawVkSlang'))
     from(layout.buildDirectory.dir('rawvk-slang')) {
-        into 'assets/distanthorizons/shaders/rawvk'
+        into 'assets/rawvk/shaders/rawvk'
     }
     // dependsOn(copyCommonLoaderResources)
 }

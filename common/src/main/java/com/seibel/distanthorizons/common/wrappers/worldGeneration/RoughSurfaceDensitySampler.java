@@ -27,6 +27,7 @@ public class RoughSurfaceDensitySampler { }
 import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
+import com.seibel.distanthorizons.coreapi.ModInfo;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 #if MC_VER <= MC_26_2_0
@@ -91,7 +92,7 @@ public final class RoughSurfaceDensitySampler
 	
 	#else
 	private static final ContextKey<DhCacheContainer> CACHE_CONTEXT_KEY = new ContextKey<>(
-		Identifier.fromNamespaceAndPath("distanthorizons", "rough_surface_request"));
+		Identifier.fromNamespaceAndPath(ModInfo.ID, "rough_surface_request"));
 	
 	private final DensitySampler densitySampler;
 	private final int cacheCount;

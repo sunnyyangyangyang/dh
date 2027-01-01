@@ -83,8 +83,8 @@ public class GlDhVanillaFadeShader extends GlAbstractShaderRenderer
 	public void onInit()
 	{
 		this.shader = new GlShaderProgram(
-			"assets/distanthorizons/shaders/shared/gl/quad_apply.vert",
-			"assets/distanthorizons/shaders/fade/gl/vanilla_fade.frag",
+			"assets/rawvk/shaders/shared/gl/quad_apply.vert",
+			"assets/rawvk/shaders/fade/gl/vanilla_fade.frag",
 			"vPosition"
 		);
 		

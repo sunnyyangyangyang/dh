@@ -1,6 +1,6 @@
 {
     "schemaVersion": 1,
-    "id": "distanthorizons",
+    "id": "rawvk",
     "version": "${version}",
 
     "provides": [ "lod" ],
@@ -16,10 +16,10 @@
         "issues": "${issues}"
     },
     
-    "license": "LGPL-3",
-    "icon": "assets/distanthorizons/icon.png",
+    "license": "GPL-3.0-only",
+    "icon": "assets/rawvk/icon.png",
     
-    "accessWidener": "${accessWidenerVersion}.distanthorizons.accesswidener",
+    "accessWidener": "${accessWidenerVersion}.rawvk.accesswidener",
     
     "environment": "*",
     "entrypoints": {
@@ -35,7 +35,7 @@
     },
     
     "mixins": [
-        "DistantHorizons.fabric.mixins.json"
+        "RawVK.fabric.mixins.json"
     ],
     
     "depends": {
@@ -45,14 +45,6 @@
         "fabric-resource-loader-v0": "*",
         "minecraft": $compatible_minecraft_versions,
         "java": ">=${java_version}"
-    },
-    
-    "custom": {
-        "modmenu": {
-            "links": {
-                "modmenu.discord": "${discord}"
-            }
-        }
     },
     
     "suggests": {

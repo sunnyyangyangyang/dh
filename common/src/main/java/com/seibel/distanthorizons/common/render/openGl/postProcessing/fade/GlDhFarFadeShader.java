@@ -75,8 +75,8 @@ public class GlDhFarFadeShader extends GlAbstractShaderRenderer
 	public void onInit()
 	{
 		this.shader = new GlShaderProgram(
-			"assets/distanthorizons/shaders/shared/gl/quad_apply.vert",
-			"assets/distanthorizons/shaders/fade/gl/dh_fade.frag",
+			"assets/rawvk/shaders/shared/gl/quad_apply.vert",
+			"assets/rawvk/shaders/fade/gl/dh_fade.frag",
 			"vPosition"
 		);
 		

@@ -206,7 +206,7 @@ if (isNotCommonProject) {
     unimined.minecraft {
         fabric {
             loader gradle.ext.fabric_loader_version
-            accessWidener project.file("src/main/resources/${gradle.ext.accessWidenerVersion}.distanthorizons.accesswidener")
+            accessWidener project.file("src/main/resources/${gradle.ext.accessWidenerVersion}.rawvk.accesswidener")
         }
         defaultRemapJar = false
         runs.off = true
@@ -601,7 +601,7 @@ if (isNotCommonProject) {
             fabric_loader_version        : rootProject.fabric_loader_version,
             
             
-            logo_path                    : "assets/distanthorizons/icon.png",
+            logo_path                    : "assets/rawvk/icon.png",
         ]
 
         inputs.properties replaceProperties
@@ -612,10 +612,7 @@ if (isNotCommonProject) {
 
         // Remove unused access wideners/transformers
         exclude { file ->
-            if ((file.name.contains(".distanthorizons.accesswidener") && file.name != "${rootProject.accessWidenerVersion}.distanthorizons.accesswidener")) {
-                return true
-            }
-            if (file.name.contains(".distanthorizons_at.cfg") && file.name != "${rootProject.accessWidenerVersion}.distanthorizons_at.cfg") {
+            if ((file.name.contains(".rawvk.accesswidener") && file.name != "${rootProject.accessWidenerVersion}.rawvk.accesswidener")) {
                 return true
             }
             return false
