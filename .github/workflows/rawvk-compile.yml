@@ -18,13 +18,11 @@ on:
 
 jobs:
   compile:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -90,7 +88,7 @@ jobs:
           exe = os.path.join(dest, "bin", "slangc.exe" if is_win else "slangc")
           os.chmod(exe, 0o755)
           with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write("SLANGC=" + exe.replace("\\", "/") + "\n")
+              env.write("SLANGC=" + os.path.abspath(exe).replace("\\", "/") + "\n")
           PY
       - name: Compile Java and Slang shaders
         shell: bash

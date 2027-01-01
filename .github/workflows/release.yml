@@ -111,7 +111,7 @@ jobs:
           exe = os.path.join(dest, "bin", "slangc.exe" if is_win else "slangc")
           os.chmod(exe, 0o755)
           with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write("SLANGC=" + exe.replace("\\", "/") + "\n")
+              env.write("SLANGC=" + os.path.abspath(exe).replace("\\", "/") + "\n")
           PY
       - name: Build Fabric jar
         shell: bash
