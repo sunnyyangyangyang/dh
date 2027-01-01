@@ -388,7 +388,12 @@ public final class DescriptorHeap
 				{
 					region.freeSlots.addLast(Integer.valueOf(slot));
 				}
-				this.retired.remove(i);
+				int last = this.retired.size() - 1;
+				if (i != last)
+				{
+					this.retired.set(i, this.retired.get(last));
+				}
+				this.retired.remove(last);
 			}
 		}
 	}

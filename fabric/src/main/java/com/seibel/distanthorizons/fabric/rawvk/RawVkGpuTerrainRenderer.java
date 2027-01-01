@@ -1406,7 +1406,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.putHandle(push, 176, hMeshCounts);
 						push.position(SELECT_PUSH_DATA_BYTES);
 						push.flip();
-						RawVkPushData.push(cmd, push, stack);
+						RawVkPushData.push(cmd, push);
 					}
 					VK12.vkCmdDispatch(cmd, Math.max(1, (this.sceneNodeHighWater + 63) / 64), 1, 1);
 					if (passIndex == 2 && TRANS_SELECT_SORT && this.transSortPipeline != 0L)
@@ -1423,7 +1423,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							push.putInt(20, 3 + countIndex);
 							push.position(24);
 							push.flip();
-							RawVkPushData.push(cmd, push, stack);
+							RawVkPushData.push(cmd, push);
 						}
 						VK12.vkCmdDispatch(cmd, 1, 1, 1);
 					}
@@ -1623,7 +1623,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						root.putInt(220, 0);
 						root.position(TERRAIN_ROOT_BYTES);
 						root.flip();
-						RawVkPushData.push(cmd, root, stack);
+						RawVkPushData.push(cmd, root);
 					}
 					long indirectOffset = (long)passBase * INDIRECT_STRIDE;
 					// GPU LOD pass also bounds the transparent draw by the select count (visibleCount[3 + countIndex]);
@@ -2284,7 +2284,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			RawVkPushData.putHandle(push, 32, hMeshInput);
 			push.position(MESH_PUSH_DATA_BYTES);
 			push.flip();
-			RawVkPushData.push(cmd, push, stack);
+			RawVkPushData.push(cmd, push);
 			// All jobs in the frame share one dispatch; each thread resolves its job from
 			// the job table, and jobs write disjoint slots/pages so no inter-job barriers
 			// are needed. When both split pipelines exist, box faces and model quads are
@@ -3941,7 +3941,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		push.putInt(228, hzbMode);
 		push.position(CULL_PUSH_DATA_BYTES);
 		push.flip();
-		RawVkPushData.push(cmd, push, stack);
+		RawVkPushData.push(cmd, push);
 	}
 
 	private void timestampMark(VkCommandBuffer cmd, int mark, long stage)
@@ -4045,7 +4045,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				push.putInt(44, 0);
 				push.position(HZB_PUSH_DATA_BYTES);
 				push.flip();
-				RawVkPushData.push(cmd, push, stack);
+				RawVkPushData.push(cmd, push);
 			}
 			VK12.vkCmdDispatch(cmd, (dstW + 7) / 8, (dstH + 7) / 8, 1);
 			if (level + 1 < this.hzbLevelCount)

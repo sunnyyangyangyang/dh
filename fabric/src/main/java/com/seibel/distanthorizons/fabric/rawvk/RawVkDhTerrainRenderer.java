@@ -107,6 +107,14 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 	private RawVkDescriptorCache.SamplerSlot atlasSamplerSlot = null;
 	private RawVkDescriptorCache.RecordTextureCache recordTextureCache = null;
 	private final ByteBuffer drawPush = ByteBuffer.allocateDirect(TERRAIN_ROOT_BYTES).order(ByteOrder.nativeOrder());
+	// Reused flat draw list built by prewarmRecordTextures() for the current pass.
+	private BlazeVertexBufferWrapper[] drawWrappers = new BlazeVertexBufferWrapper[64];
+	private VulkanGpuBuffer[] drawIndexBuffers = new VulkanGpuBuffer[64];
+	private int[] drawRecordHandles = new int[64];
+	private int[] drawMinX = new int[64];
+	private int[] drawMinY = new int[64];
+	private int[] drawMinZ = new int[64];
+	private int drawEntryCount = 0;
 
 	private long opaquePipeline = 0L;
 	private long transparentPipeline = 0L;
@@ -458,80 +466,32 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 							VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
 							opaquePass ? this.opaquePipeline : this.transparentPipeline);
 
-					for (int lodIndex = 0; lodIndex < bufferContainers.size(); lodIndex++)
+					for (int entryIndex = 0; entryIndex < this.drawEntryCount; entryIndex++)
 					{
-						int containerIndex = opaquePass ? lodIndex : (bufferContainers.size() - 1 - lodIndex);
-						IDhApiTerrainBufferContainer apiBufferContainer = bufferContainers.get(containerIndex);
-						DhApiVec3i minCorner = apiBufferContainer.getMinCornerBlockPos();
-						IDhApiVertexBufferWrapper[] bufferWrapperList;
-						if (!opaquePass)
+						BlazeVertexBufferWrapper bufferWrapper = this.drawWrappers[entryIndex];
+						// fire render event
 						{
-							bufferWrapperList = apiBufferContainer.getVboTransparentWrappers();
-						}
-						else
-						{
-							bufferWrapperList = (terrainPass == EDhApiTerrainRenderPass.OPAQUE_WITHOUT_SSAO)
-									? apiBufferContainer.getVboWithoutSsaoWrappers()
-									: apiBufferContainer.getVboOpaqueWrappers();
-						}
-						if (bufferWrapperList == null)
-						{
-							continue;
+							DhVec3d camPos = renderEventParam.exactCameraPosition;
+							MODEL_POS.set(
+									(float) (this.drawMinX[entryIndex] - camPos.x),
+									(float) (this.drawMinY[entryIndex] - camPos.y),
+									(float) (this.drawMinZ[entryIndex] - camPos.z));
+							BEFORE_BUFFER_RENDER_EVENT_PARAM.update(renderEventParam, MODEL_POS);
+							ApiEventInjector.INSTANCE.fireAllEvents(DhApiBeforeBufferRenderEvent.class, BEFORE_BUFFER_RENDER_EVENT_PARAM);
+							BEFORE_BUFFER_RENDER_EVENT_PARAM.clearLevelReferences();
 						}
 
-						for (int i = 0; i < bufferWrapperList.length; i++)
-						{
-							if (!(bufferWrapperList[i] instanceof BlazeVertexBufferWrapper bufferWrapper))
-							{
-								continue;
-							}
-							if (!bufferWrapper.uploaded || bufferWrapper.vertexCount == 0 || bufferWrapper.indexCount <= 0)
-							{
-								continue;
-							}
-							BlazeTextureWrapper recordTexture = bufferWrapper.recordTexture;
-							if (recordTexture == null || recordTexture.getTexture() == null || recordTexture.getTexture().isClosed())
-							{
-								continue;
-							}
-							if (!(recordTexture.getTextureView() instanceof VulkanGpuTextureView recordView))
-							{
-								continue;
-							}
-							GpuBuffer indexObject = bufferWrapper.getIndexGpuBuffer();
-							if (!(indexObject instanceof VulkanGpuBuffer indexBuffer) || indexObject.isClosed())
-							{
-								continue;
-							}
-
-							// fire render event
-							{
-								DhApiVec3i minCornerBlockPos = minCorner;
-								DhVec3d camPos = renderEventParam.exactCameraPosition;
-								MODEL_POS.set(
-										(float) (minCornerBlockPos.x - camPos.x),
-										(float) (minCornerBlockPos.y - camPos.y),
-										(float) (minCornerBlockPos.z - camPos.z));
-								BEFORE_BUFFER_RENDER_EVENT_PARAM.update(renderEventParam, MODEL_POS);
-								ApiEventInjector.INSTANCE.fireAllEvents(DhApiBeforeBufferRenderEvent.class, BEFORE_BUFFER_RENDER_EVENT_PARAM);
-								BEFORE_BUFFER_RENDER_EVENT_PARAM.clearLevelReferences();
-							}
-
-							int hRecordImage = this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
-							this.drawPush.putInt(160, minCorner.x).putInt(164, minCorner.y).putInt(168, minCorner.z).putInt(172, 0);
-							RawVkPushData.putHandle(this.drawPush, 176, hLightMapImage);
-							RawVkPushData.putHandle(this.drawPush, 184, hLightMapSampler);
-							RawVkPushData.putHandle(this.drawPush, 192, hAtlasImage);
-							RawVkPushData.putHandle(this.drawPush, 200, hAtlasSampler);
-							RawVkPushData.putHandle(this.drawPush, 208, hRecordImage);
-							RawVkPushData.putHandle(this.drawPush, 216, hModelTable);
-							try (MemoryStack stack = MemoryStack.stackPush())
-							{
-								RawVkPushData.push(cmd, this.drawPush, stack);
-							}
-							VK12.vkCmdBindIndexBuffer(cmd, indexBuffer.vkBuffer(), 0L, VK12.VK_INDEX_TYPE_UINT32);
-							VK12.vkCmdDrawIndexed(cmd, bufferWrapper.indexCount, 1, 0, 0, 0);
-						}
+						this.drawPush.putInt(160, this.drawMinX[entryIndex]).putInt(164, this.drawMinY[entryIndex])
+								.putInt(168, this.drawMinZ[entryIndex]).putInt(172, 0);
+						RawVkPushData.putHandle(this.drawPush, 176, hLightMapImage);
+						RawVkPushData.putHandle(this.drawPush, 184, hLightMapSampler);
+						RawVkPushData.putHandle(this.drawPush, 192, hAtlasImage);
+						RawVkPushData.putHandle(this.drawPush, 200, hAtlasSampler);
+						RawVkPushData.putHandle(this.drawPush, 208, this.drawRecordHandles[entryIndex]);
+						RawVkPushData.putHandle(this.drawPush, 216, hModelTable);
+						RawVkPushData.push(cmd, this.drawPush);
+						VK12.vkCmdBindIndexBuffer(cmd, this.drawIndexBuffers[entryIndex].vkBuffer(), 0L, VK12.VK_INDEX_TYPE_UINT32);
+						VK12.vkCmdDrawIndexed(cmd, bufferWrapper.indexCount, 1, 0, 0, 0);
 					}
 				}
 				finally
@@ -548,15 +508,17 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	/** Ensures every quad-record descriptor used by this pass is allocated before the render pass starts. */
+	/** Ensures every quad-record descriptor is allocated and builds the flat draw list for this pass. */
 	private void prewarmRecordTextures(VkDevice vk, DescriptorHeap heap,
 			IDhApiReadOnlyList<? extends IDhApiTerrainBufferContainer> bufferContainers,
 			EDhApiTerrainRenderPass terrainPass, boolean opaquePass, long frame)
 	{
+		this.drawEntryCount = 0;
 		for (int lodIndex = 0; lodIndex < bufferContainers.size(); lodIndex++)
 		{
 			int containerIndex = opaquePass ? lodIndex : (bufferContainers.size() - 1 - lodIndex);
 			IDhApiTerrainBufferContainer apiBufferContainer = bufferContainers.get(containerIndex);
+			DhApiVec3i minCorner = apiBufferContainer.getMinCornerBlockPos();
 			IDhApiVertexBufferWrapper[] bufferWrapperList;
 			if (!opaquePass)
 			{
@@ -591,9 +553,38 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 				{
 					continue;
 				}
-				this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
+				GpuBuffer indexObject = bufferWrapper.getIndexGpuBuffer();
+				if (!(indexObject instanceof VulkanGpuBuffer indexBuffer) || indexObject.isClosed())
+				{
+					continue;
+				}
+				int recordHandle = this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
+				int entryIndex = this.drawEntryCount;
+				this.ensureDrawCapacity(entryIndex + 1);
+				this.drawWrappers[entryIndex] = bufferWrapper;
+				this.drawIndexBuffers[entryIndex] = indexBuffer;
+				this.drawRecordHandles[entryIndex] = recordHandle;
+				this.drawMinX[entryIndex] = minCorner.x;
+				this.drawMinY[entryIndex] = minCorner.y;
+				this.drawMinZ[entryIndex] = minCorner.z;
+				this.drawEntryCount = entryIndex + 1;
 			}
 		}
+	}
+
+	private void ensureDrawCapacity(int required)
+	{
+		if (required <= this.drawWrappers.length)
+		{
+			return;
+		}
+		int capacity = Math.max(required, this.drawWrappers.length * 2);
+		this.drawWrappers = java.util.Arrays.copyOf(this.drawWrappers, capacity);
+		this.drawIndexBuffers = java.util.Arrays.copyOf(this.drawIndexBuffers, capacity);
+		this.drawRecordHandles = java.util.Arrays.copyOf(this.drawRecordHandles, capacity);
+		this.drawMinX = java.util.Arrays.copyOf(this.drawMinX, capacity);
+		this.drawMinY = java.util.Arrays.copyOf(this.drawMinY, capacity);
+		this.drawMinZ = java.util.Arrays.copyOf(this.drawMinZ, capacity);
 	}
 
 	private void destroyPipelines(VkDevice vk)

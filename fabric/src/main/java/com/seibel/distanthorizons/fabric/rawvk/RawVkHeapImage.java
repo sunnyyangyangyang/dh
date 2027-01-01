@@ -50,6 +50,26 @@ final class RawVkHeapImage
 				cubemap ? 6 : 1);
 	}
 
+	/** Allocation-free equality check against the current fields of the given view. */
+	boolean matches(VulkanGpuTextureView view)
+	{
+		VulkanGpuTexture texture = view.texture();
+		if (texture == null)
+		{
+			return false;
+		}
+		GpuFormat gpuFormat = texture.getFormat();
+		boolean cubemap = (texture.usage() & 16) != 0;
+		return this.image == texture.vkImage()
+				&& this.format == VulkanConst.toVk(gpuFormat)
+				&& this.aspectMask == VulkanConst.formatAspectMask(gpuFormat)
+				&& this.viewType == (cubemap ? VK12.VK_IMAGE_VIEW_TYPE_CUBE : VK12.VK_IMAGE_VIEW_TYPE_2D)
+				&& this.baseMipLevel == view.baseMipLevel()
+				&& this.levelCount == view.mipLevels()
+				&& this.baseArrayLayer == 0
+				&& this.layerCount == (cubemap ? 6 : 1);
+	}
+
 	VkImageViewCreateInfo createInfo(MemoryStack stack)
 	{
 		VkImageViewCreateInfo info = VkImageViewCreateInfo.calloc(stack)

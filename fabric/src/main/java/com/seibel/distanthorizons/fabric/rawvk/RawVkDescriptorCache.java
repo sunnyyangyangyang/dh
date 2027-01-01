@@ -66,11 +66,12 @@ final class RawVkDescriptorCache
 
 		int handle(final DescriptorHeap heap, final VkDevice vk, final VulkanGpuTextureView view, final long frame)
 		{
-			RawVkHeapImage current = RawVkHeapImage.from(view);
-			if (this.handle >= 0 && view == this.viewSnapshot && current.equals(this.snapshot))
+			if (this.handle >= 0 && view == this.viewSnapshot
+					&& this.snapshot != null && this.snapshot.matches(view))
 			{
 				return this.handle;
 			}
+			RawVkHeapImage current = RawVkHeapImage.from(view);
 			int newHandle;
 			try (MemoryStack stack = MemoryStack.stackPush())
 			{
@@ -145,13 +146,14 @@ final class RawVkDescriptorCache
 		int handle(final DescriptorHeap heap, final VkDevice vk, final Object key,
 				final VulkanGpuTextureView view, final long frame)
 		{
-			RawVkHeapImage current = RawVkHeapImage.from(view);
 			Entry entry = this.entries.get(key);
-			if (entry != null && entry.viewSnapshot == view && entry.snapshot.equals(current))
+			if (entry != null && entry.viewSnapshot == view
+					&& entry.snapshot != null && entry.snapshot.matches(view))
 			{
 				entry.lastUsedFrame = frame;
 				return entry.handle;
 			}
+			RawVkHeapImage current = RawVkHeapImage.from(view);
 			int newHandle;
 			try (MemoryStack stack = MemoryStack.stackPush())
 			{
