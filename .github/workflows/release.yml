@@ -67,11 +67,19 @@ jobs:
           candidates = []
           for a in rel.get("assets", []):
               name = a["name"].lower()
-              if want_os in name and "arm" not in name and ("x86_64" in name or "64" in name):
-                  if name.endswith(".zip") or name.endswith(".tar.gz"):
-                      candidates.append(a)
+              if want_os not in name or "x86_64" not in name or "debug-info" in name:
+                  continue
+              if not (name.endswith(".zip") or name.endswith(".tar.gz")):
+                  continue
+              candidates.append(a)
           if not candidates:
               raise SystemExit("no suitable Slang asset in " + rel.get("tag_name", "?"))
+          # Prefer the plain archive over debug-info/glibc variants.
+          candidates.sort(key=lambda a: (
+              "glibc" in a["name"].lower(),
+              not a["name"].lower().endswith(".zip" if is_win else ".tar.gz"),
+              len(a["name"]),
+          ))
           asset = candidates[0]
           data = urllib.request.urlopen(urllib.request.Request(asset["browser_download_url"],
               headers={"User-Agent": "rawvk-ci"})).read()
