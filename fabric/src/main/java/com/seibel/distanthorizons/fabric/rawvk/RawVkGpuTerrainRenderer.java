@@ -453,7 +453,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	/** Free page runs (sorted by start, coalesced within each slab) for the mesh record arena. */
 	private final int[] meshFreeRunStart = new int[RawVkGpuMesher.MAX_PAGES];
 	private final int[] meshFreeRunLen = new int[RawVkGpuMesher.MAX_PAGES];
-	private final boolean[] meshPageIsFree = new boolean[RawVkGpuMesher.MAX_PAGES];
+	private final boolean[] meshPageAllocated = new boolean[RawVkGpuMesher.MAX_PAGES];
 	private int meshFreeRunCount = 0;
 	private int meshFreePageCount = 0;
 	private int meshPageAssigned = 0;
@@ -578,6 +578,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			return;
 		}
+		if (this.deviceRef != null && this.deviceRef != device)
+		{
+			this.release();
+		}
 		VkDevice vk = device.vkDevice();
 		VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
 		if (physicalDevice == null)
@@ -643,7 +647,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.meshSlabCount = 0;
 		this.meshFreeRunCount = 0;
 		this.meshFreePageCount = 0;
-		java.util.Arrays.fill(this.meshPageIsFree, false);
+		java.util.Arrays.fill(this.meshPageAllocated, false);
 		this.meshPageAssigned = 0;
 		this.meshPagePeakAssigned = 0;
 		this.meshAllocFailLogged = false;
@@ -709,11 +713,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	{
 		if (this.renderPass == 0L || this.colorFormat != newColorFormat || this.depthFormat != newDepthFormat)
 		{
-			this.destroyPipelinesAndPass(vk);
+			VK12.vkDeviceWaitIdle(vk);
+			this.destroyGraphicsPipelinesAndPass(vk);
 			this.colorFormat = newColorFormat;
 			this.depthFormat = newDepthFormat;
 			this.createRenderPass(vk);
-			this.createPipelines(vk);
+			this.createGraphicsPipelines(vk);
+			if (this.computePipeline == 0L)
+			{
+				this.createComputePipelines(vk);
+			}
 			this.currentColorView = 0L;
 			this.currentDepthView = 0L;
 		}
@@ -725,6 +734,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			if (this.framebuffer != 0L)
 			{
+				VK12.vkDeviceWaitIdle(vk);
 				VK12.vkDestroyFramebuffer(vk, this.framebuffer, null);
 				this.framebuffer = 0L;
 			}
@@ -797,7 +807,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private void createPipelines(VkDevice vk)
+	private void createGraphicsPipelines(VkDevice vk)
 	{
 		ByteBuffer gpuSpv = readSpv(GPU_SPV);
 		try (MemoryStack stack = MemoryStack.stackPush())
@@ -912,6 +922,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 		}
 
+	}
+
+	private void createComputePipelines(VkDevice vk)
+	{
 		this.computePipeline = this.createComputePipeline(vk, CULL_SPV);
 		this.selectPipeline = this.createComputePipeline(vk, SELECT_SPV);
 		this.transSortPipeline = this.createComputePipeline(vk, TRANS_SORT_SPV);
@@ -1475,6 +1489,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					VK12.vkCmdDispatch(cmd, Math.max(1, (this.sceneNodeHighWater + 63) / 64), 1, 1);
 					if (passIndex == 2 && TRANS_SELECT_SORT && this.transSortPipeline != 0L)
 					{
+						// Select writes the compacted items/counts that transSort reads and reorders.
+						computeToComputeWriteBarrier(cmd);
 						VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.transSortPipeline);
 						try (MemoryStack stack = MemoryStack.stackPush())
 						{
@@ -1842,6 +1858,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			RawVkGpuMesher.GpuMeshJob job = this.carryJobs.get(ci);
 			int slot = this.carryJobSlots.get(ci).intValue();
+			SectionMeshEntry entry = this.meshSections.get(job.pos);
+			if (entry == null || entry.slot != slot || entry.sequence != job.sequence)
+			{
+				// Section was closed/replaced while this job was carried; drop it and return its arena block.
+				RawVkGpuMesher.releaseInputBlock(job.input, 0L);
+				ci++;
+				continue;
+			}
 			this.addFrameJob(job, slot, job.inputBaseWord);
 			ci++;
 			dirty = true;
@@ -2074,12 +2098,13 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			for (int p = 0; p < take; p++)
 			{
 				int page = runStart + p;
-				if (this.meshPageIsFree[page])
+				if (this.meshPageAllocated[page])
 				{
-					LOGGER.warn("[rawvk] free page list contains already-free page " + page);
-					continue;
+					// Continuing here would consume the run while leaving the scratch slot unwritten,
+					// which then ends up in the page table. Fail the fast path instead of corrupting it.
+					throw new IllegalStateException("free page list contains already-allocated page " + page);
 				}
-				this.meshPageIsFree[page] = true;
+				this.meshPageAllocated[page] = true;
 				this.meshSlotScratchPages[outOffset + got + p] = page;
 				this.meshSlabUsedPages[page / MESH_SLAB_PAGES]++;
 				this.meshPageAssigned++;
@@ -2170,11 +2195,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			LOGGER.warn("[rawvk] freeing page " + page + " from inactive slab " + slab);
 			return;
 		}
-		if (!this.meshPageIsFree[page])
+		if (!this.meshPageAllocated[page])
 		{
 			return;
 		}
-		this.meshPageIsFree[page] = false;
+		this.meshPageAllocated[page] = false;
 		this.addMeshFreeRun(page, 1);
 		this.meshPageAssigned--;
 		this.meshSlabUsedPages[slab]--;
@@ -2343,7 +2368,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			{
 				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshBoxPipeline);
 				VK12.vkCmdDispatch(cmd, groups, 1, 1);
-				computeToComputeBarrier(cmd);
+				// Both kernels update the same per-pass record counters with atomic RMWs.
+				computeToComputeWriteBarrier(cmd);
 				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.meshModelPipeline);
 				VK12.vkCmdDispatch(cmd, groups, 1, 1);
 			}
@@ -4141,14 +4167,20 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private static void computeToDrawBarrier(VkCommandBuffer commandBuffer)
+	private void computeToDrawBarrier(VkCommandBuffer commandBuffer)
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
 			VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack).sType$Default();
 			barrier.srcStageMask(VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 			barrier.srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT);
-			barrier.dstStageMask(VK12.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK12.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+			long dstStageMask = VK12.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK12.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+			if (this.meshShaderUsable)
+			{
+				// The meshlet path reads the culler's DrawItems / indirect data from the mesh shader stage.
+				dstStageMask |= KHRSynchronization2.VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+			}
+			barrier.dstStageMask(dstStageMask);
 			barrier.dstAccessMask(VK12.VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK12.VK_ACCESS_SHADER_READ_BIT);
 			VkDependencyInfo dependency = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(barrier);
 			KHRSynchronization2.vkCmdPipelineBarrier2KHR(commandBuffer, dependency);
@@ -4174,7 +4206,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 	}
 
-	private void destroyPipelinesAndPass(VkDevice vk)
+	private void destroyGraphicsPipelinesAndPass(VkDevice vk)
 	{
 		if (this.framebuffer != 0L) { VK12.vkDestroyFramebuffer(vk, this.framebuffer, null); this.framebuffer = 0L; }
 		if (this.opaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.opaquePipeline, null); this.opaquePipeline = 0L; }
@@ -4182,6 +4214,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (this.transparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transparentPipeline, null); this.transparentPipeline = 0L; }
 		if (this.meshOpaquePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshOpaquePipeline, null); this.meshOpaquePipeline = 0L; }
 		if (this.meshTransparentPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshTransparentPipeline, null); this.meshTransparentPipeline = 0L; }
+		if (this.renderPass != 0L) { VK12.vkDestroyRenderPass(vk, this.renderPass, null); this.renderPass = 0L; }
+		this.currentColorView = 0L;
+		this.currentDepthView = 0L;
+		this.currentWidth = 0;
+		this.currentHeight = 0;
+	}
+
+	/** Compute pipelines do not depend on the render pass / attachment formats and survive target rebuilds. */
+	private void destroyComputePipelines(VkDevice vk)
+	{
 		if (this.computePipeline != 0L) { VK12.vkDestroyPipeline(vk, this.computePipeline, null); this.computePipeline = 0L; }
 		if (this.selectPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.selectPipeline, null); this.selectPipeline = 0L; }
 		if (this.transSortPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.transSortPipeline, null); this.transSortPipeline = 0L; }
@@ -4190,11 +4232,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (this.meshBoxPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshBoxPipeline, null); this.meshBoxPipeline = 0L; }
 		if (this.meshModelPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.meshModelPipeline, null); this.meshModelPipeline = 0L; }
 		if (this.hzbPipeline != 0L) { VK12.vkDestroyPipeline(vk, this.hzbPipeline, null); this.hzbPipeline = 0L; }
-		if (this.renderPass != 0L) { VK12.vkDestroyRenderPass(vk, this.renderPass, null); this.renderPass = 0L; }
-		this.currentColorView = 0L;
-		this.currentDepthView = 0L;
-		this.currentWidth = 0;
-		this.currentHeight = 0;
 	}
 
 	public void release()
@@ -4202,10 +4239,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		VulkanDevice device = this.deviceRef;
 		if (device != null)
 		{
-			try
+				try
 			{
 				VkDevice vk = device.vkDevice();
-				this.destroyPipelinesAndPass(vk);
+				VK12.vkDeviceWaitIdle(vk);
+				this.destroyGraphicsPipelinesAndPass(vk);
+				this.destroyComputePipelines(vk);
 				if (this.timestamps != null) { this.timestamps.destroy(); this.timestamps = null; }
 				if (this.resourceHeap != null) { this.resourceHeap.destroy(vk); this.resourceHeap = null; }
 				if (this.samplerHeap != null) { this.samplerHeap.destroy(vk); this.samplerHeap = null; }
@@ -4228,8 +4267,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				// Stage 4b GPU mesh resources
 				if (this.meshCountsBuffer != null) { this.meshCountsBuffer.destroy(); this.meshCountsBuffer = null; }
 				if (this.meshSlabHandleBuffer != null) { this.meshSlabHandleBuffer.destroy(); this.meshSlabHandleBuffer = null; }
-				if (this.meshInputArenaBuffer != null) { this.meshInputArenaBuffer.destroy(); this.meshInputArenaBuffer = null; }
 				RawVkGpuMesher.releaseInputArena();
+				if (this.meshInputArenaBuffer != null) { this.meshInputArenaBuffer.destroy(); this.meshInputArenaBuffer = null; }
 				for (RawVkDeviceBuffer slab : this.meshSlabs)
 				{
 					if (slab != null) { try { slab.destroy(); } catch (Throwable ignored) { } }
@@ -4277,7 +4316,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.retiredMeshSlabs.clear();
 		this.meshFreeRunCount = 0;
 		this.meshFreePageCount = 0;
-		java.util.Arrays.fill(this.meshPageIsFree, false);
+		java.util.Arrays.fill(this.meshPageAllocated, false);
 		this.meshPageAssigned = 0;
 		this.meshPagePeakAssigned = 0;
 		this.meshAllocFailLogged = false;

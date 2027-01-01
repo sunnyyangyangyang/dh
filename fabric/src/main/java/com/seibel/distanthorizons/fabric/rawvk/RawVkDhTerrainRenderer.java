@@ -141,6 +141,10 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			return;
 		}
+		if (this.deviceRef != null && this.deviceRef != device)
+		{
+			this.release();
+		}
 		VkDevice vk = device.vkDevice();
 		VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
 		if (physicalDevice == null)
@@ -165,6 +169,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 	{
 		if (this.renderPass == 0L || this.colorFormat != newColorFormat || this.depthFormat != newDepthFormat)
 		{
+			VK12.vkDeviceWaitIdle(vk);
 			this.destroyPipelinesAndPass(vk);
 			this.colorFormat = newColorFormat;
 			this.depthFormat = newDepthFormat;
@@ -182,6 +187,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			if (this.framebuffer != 0L)
 			{
+				VK12.vkDeviceWaitIdle(vk);
 				VK12.vkDestroyFramebuffer(vk, this.framebuffer, null);
 				this.framebuffer = 0L;
 			}
@@ -425,7 +431,8 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 				this.frameCounter++;
 				this.resourceHeap.reclaim(this.frameCounter);
 				this.samplerHeap.reclaim(this.frameCounter);
-				if (this.frameCounter % 120 == 0)
+				if (this.frameCounter % 30 == 0
+						|| this.resourceHeap.remainingCapacity(VK12.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) < 512)
 				{
 					this.recordTextureCache.prune(this.resourceHeap, this.frameCounter);
 				}
@@ -731,6 +738,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 			try
 			{
 				VkDevice vk = device.vkDevice();
+				VK12.vkDeviceWaitIdle(vk);
 				this.destroyPipelinesAndPass(vk);
 				if (this.resourceHeap != null) { this.resourceHeap.destroy(vk); this.resourceHeap = null; }
 				if (this.samplerHeap != null) { this.samplerHeap.destroy(vk); this.samplerHeap = null; }

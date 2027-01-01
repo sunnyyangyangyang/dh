@@ -23,12 +23,20 @@ public final class RawVkDeviceBuffer
 	private final long size;
 	private final int usage;
 	private final long deviceAddress;
+	private boolean destroyed = false;
 
 	private RawVkDeviceBuffer(VkDevice vk, VkPhysicalDevice physicalDevice, long size, int usage)
 	{
+		if (size <= 0L)
+		{
+			throw new IllegalArgumentException("buffer size must be positive: " + size);
+		}
 		this.vk = vk;
 		this.size = size;
 		this.usage = usage;
+		long createdBuffer = 0L;
+		long createdMemory = 0L;
+		long createdAddress = 0L;
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
 			VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
@@ -38,10 +46,10 @@ public final class RawVkDeviceBuffer
 					.sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE);
 			var handle = stack.callocLong(1);
 			check(VK12.vkCreateBuffer(vk, bufferInfo, null, handle), "vkCreateBuffer(device)");
-			this.buffer = handle.get(0);
+			createdBuffer = handle.get(0);
 
 			VkMemoryRequirements requirements = VkMemoryRequirements.calloc(stack);
-			VK12.vkGetBufferMemoryRequirements(vk, this.buffer, requirements);
+			VK12.vkGetBufferMemoryRequirements(vk, createdBuffer, requirements);
 			VkPhysicalDeviceMemoryProperties memoryProperties = VkPhysicalDeviceMemoryProperties.calloc(stack);
 			VK12.vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
 			int memoryType = findMemoryType(memoryProperties, requirements.memoryTypeBits(),
@@ -53,11 +61,20 @@ public final class RawVkDeviceBuffer
 			allocateInfo.pNext(VkMemoryAllocateFlagsInfo.calloc(stack).sType$Default().flags(0x2 /* DEVICE_ADDRESS */));
 			var memoryHandle = stack.callocLong(1);
 			check(VK12.vkAllocateMemory(vk, allocateInfo, null, memoryHandle), "vkAllocateMemory(device)");
-			this.memory = memoryHandle.get(0);
-			check(VK12.vkBindBufferMemory(vk, this.buffer, this.memory, 0L), "vkBindBufferMemory(device)");
-			VkBufferDeviceAddressInfo addressInfo = VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(this.buffer);
-			this.deviceAddress = VK12.vkGetBufferDeviceAddress(vk, addressInfo);
+			createdMemory = memoryHandle.get(0);
+			check(VK12.vkBindBufferMemory(vk, createdBuffer, createdMemory, 0L), "vkBindBufferMemory(device)");
+			VkBufferDeviceAddressInfo addressInfo = VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(createdBuffer);
+			createdAddress = VK12.vkGetBufferDeviceAddress(vk, addressInfo);
 		}
+		catch (RuntimeException | Error t)
+		{
+			if (createdBuffer != 0L) { try { VK12.vkDestroyBuffer(vk, createdBuffer, null); } catch (Throwable ignored) { } }
+			if (createdMemory != 0L) { try { VK12.vkFreeMemory(vk, createdMemory, null); } catch (Throwable ignored) { } }
+			throw t;
+		}
+		this.buffer = createdBuffer;
+		this.memory = createdMemory;
+		this.deviceAddress = createdAddress;
 	}
 
 	public static RawVkDeviceBuffer create(VkDevice vk, VkPhysicalDevice physicalDevice, long size, int usage)
@@ -72,6 +89,8 @@ public final class RawVkDeviceBuffer
 
 	public void destroy()
 	{
+		if (this.destroyed) { return; }
+		this.destroyed = true;
 		VK12.vkDestroyBuffer(this.vk, this.buffer, null);
 		VK12.vkFreeMemory(this.vk, this.memory, null);
 	}

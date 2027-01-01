@@ -185,6 +185,7 @@ public final class RawVkProbe
 	{
 		if (pipeline == 0L || currentFormat != colorFormat || currentDepthFormat != depthFormat)
 		{
+			VK12.vkDeviceWaitIdle(vk);
 			destroySceneObjects(vk);
 			createRenderPass(vk, colorFormat, depthFormat);
 			createPipeline(vk);
@@ -202,6 +203,7 @@ public final class RawVkProbe
 		{
 			if (framebuffer != 0L)
 			{
+				VK12.vkDeviceWaitIdle(vk);
 				VK12.vkDestroyFramebuffer(vk, framebuffer, null);
 				framebuffer = 0L;
 			}
@@ -655,6 +657,7 @@ public final class RawVkProbe
 		{
 			try
 			{
+				VK12.vkDeviceWaitIdle(device.vkDevice());
 				destroySceneObjects(device.vkDevice());
 			}
 			catch (Throwable ignored)

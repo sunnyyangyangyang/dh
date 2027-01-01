@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.lwjgl.system.MemoryUtil;
 
 /**
@@ -162,6 +163,9 @@ public final class RawVkGpuMesher
 	// goes through the CPU mesher and costs ~0.2 ms/section amortized).
 	public static final int INPUT_ARENA_BYTES = 512 * 1024 * 1024;
 	private static final Object INPUT_LOCK = new Object();
+	/** Guards the lifetime of the mapped arena pointer: packers hold the read lock while
+	 *  writing, init/release take the write lock so the mapping cannot vanish underneath them. */
+	private static final ReentrantReadWriteLock INPUT_ARENA_LOCK = new ReentrantReadWriteLock();
 	private static long inputArenaPointer = 0L;
 	private static int inputArenaCapacityWords = 0;
 	private static int inputArenaBumpWord = 0;
@@ -207,30 +211,48 @@ public final class RawVkGpuMesher
 
 	public static void initInputArena(long mappedPointer, int capacityBytes)
 	{
-		synchronized (INPUT_LOCK)
+		INPUT_ARENA_LOCK.writeLock().lock();
+		try
 		{
-			inputArenaPointer = mappedPointer;
-			inputArenaCapacityWords = capacityBytes / 4;
-			inputArenaBumpWord = 0;
-			inputFreeBlocks.clear();
-			inputRetiredBlocks.clear();
+			synchronized (INPUT_LOCK)
+			{
+				inputArenaPointer = mappedPointer;
+				inputArenaCapacityWords = capacityBytes / 4;
+				inputArenaBumpWord = 0;
+				inputFreeBlocks.clear();
+				inputRetiredBlocks.clear();
+			}
+		}
+		finally
+		{
+			INPUT_ARENA_LOCK.writeLock().unlock();
 		}
 	}
 
 	public static void releaseInputArena()
 	{
-		synchronized (INPUT_LOCK)
+		INPUT_ARENA_LOCK.writeLock().lock();
+		try
 		{
-			inputArenaPointer = 0L;
-			inputArenaCapacityWords = 0;
-			inputArenaBumpWord = 0;
-			inputFreeBlocks.clear();
-			inputRetiredBlocks.clear();
+			synchronized (INPUT_LOCK)
+			{
+				inputArenaPointer = 0L;
+				inputArenaCapacityWords = 0;
+				inputArenaBumpWord = 0;
+				inputFreeBlocks.clear();
+				inputRetiredBlocks.clear();
+			}
+		}
+		finally
+		{
+			INPUT_ARENA_LOCK.writeLock().unlock();
 		}
 	}
 
 	private static InputBlock allocateInputBlock(int words)
 	{
+		// terrain_mesh.slang reads points as uint4; every job block must stay 16B-aligned.
+		words = (words + 3) & ~3;
 		synchronized (INPUT_LOCK)
 		{
 			if (inputArenaPointer == 0L || words <= 0 || words > inputArenaCapacityWords)
@@ -248,8 +270,11 @@ public final class RawVkGpuMesher
 				if (free.words - words >= INPUT_BLOCK_MIN_SPLIT_WORDS)
 				{
 					inputFreeBlocks.add(new InputBlock(free.startWord + words, free.words - words));
+					return new InputBlock(free.startWord, words);
 				}
-				return new InputBlock(free.startWord, words);
+				// Too small to split: hand back the whole block so the tail is not lost forever.
+				// GpuMeshJob.inputWords still records the exact words written by this job.
+				return new InputBlock(free.startWord, free.words);
 			}
 			if (inputArenaBumpWord + words <= inputArenaCapacityWords)
 			{
@@ -417,6 +442,8 @@ public final class RawVkGpuMesher
 			return false;
 		}
 		InputBlock allocatedBlock = null;
+		ReentrantReadWriteLock.ReadLock arenaReadLock = INPUT_ARENA_LOCK.readLock();
+		boolean arenaReadLockHeld = false;
 		try
 		{
 			if (renderDefinition.getTerrainVertexFormat() != EDhApiTerrainVertexFormat.INDEXED_POS_TEXTURE_SIZE_COLORS_OFFSET_BLOCK_MATERIAL_META)
@@ -529,6 +556,13 @@ public final class RawVkGpuMesher
 			int sideHiddenOffset = pointOffset + GRID * GRID * verticalSlices * POINT_WORDS;
 			// terrain_mesh.slang reads points as uint4: every job block must start 16B-aligned (4 words).
 			int totalWords = (sideHiddenOffset + modelSetCount * modelSetCount + 3) & ~3;
+			arenaReadLock.lock();
+			arenaReadLockHeld = true;
+			if (inputArenaPointer == 0L)
+			{
+				return false;
+			}
+			long arenaPointer = inputArenaPointer;
 			allocatedBlock = allocateInputBlock(totalWords);
 			if (allocatedBlock == null)
 			{
@@ -539,9 +573,10 @@ public final class RawVkGpuMesher
 				}
 				return false;
 			}
-			MemoryUtil.memSet(inputArenaPointer + (long) allocatedBlock.startWord * 4L, 0, (long) totalWords * 4L);
+			long blockPointer = arenaPointer + (long) allocatedBlock.startWord * 4L;
+			MemoryUtil.memSet(blockPointer, 0, (long) totalWords * 4L);
 			if (LOAD_TIMING) { long now = System.nanoTime(); tAlloc = now - tPhase; tPhase = now; }
-			WordSink words = new WordSink(inputArenaPointer + (long) allocatedBlock.startWord * 4L);
+			WordSink words = new WordSink(blockPointer);
 			float saturation = Config.Client.Advanced.Graphics.Quality.saturationMultiplier.get();
 			float brightness = Config.Client.Advanced.Graphics.Quality.brightnessMultiplier.get();
 
@@ -761,7 +796,7 @@ public final class RawVkGpuMesher
 			boolean hasNoSsao = drawModels && dataDetail == 0;
 			GpuMeshJob job = new GpuMeshJob(source.pos, seq, allocatedBlock, allocatedBlock.startWord,
 					totalWords, verticalSlices, hasNoSsao);
-			LATEST.put(source.pos, job);
+			LATEST.merge(source.pos, job, (a, b) -> b.sequence > a.sequence ? b : a);
 			PENDING.add(job);
 			long n = HANDLED_COUNT.incrementAndGet();
 			if (n == 1)
@@ -784,6 +819,13 @@ public final class RawVkGpuMesher
 				LOGGER.warn("[rawvk] GPU mesh job build failed, falling back to CPU meshing: " + t, t);
 			}
 			return false;
+		}
+		finally
+		{
+			if (arenaReadLockHeld)
+			{
+				arenaReadLock.unlock();
+			}
 		}
 	}
 
