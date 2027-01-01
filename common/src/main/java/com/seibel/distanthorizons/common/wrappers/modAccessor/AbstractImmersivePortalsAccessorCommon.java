@@ -98,8 +98,8 @@ public abstract class AbstractImmersivePortalsAccessorCommon extends AbstractImm
 			
 			String message =
 				MinecraftTextFormat.ORANGE + "RawVK: Immersive Portals Mixin Fail." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
-					"RawVK' mixin into Immersive Portals\n" +
-					"hasn't run, Disant Horizons rendering may\n" +
+					"RawVK's mixin into Immersive Portals\n" +
+					"hasn't run, RawVK rendering may\n" +
 					"fail or look corrupted.\n";
 			ClientApi.INSTANCE.queueSlowChatMessage(message);
 			

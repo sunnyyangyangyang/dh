@@ -530,7 +530,7 @@ public abstract class AbstractModInitializer
 					EDhApiRenderingEngine recommendedEngine = versionConstants.getDefaultRenderingEngine();
 					if (recommendedEngine != EDhApiRenderingEngine.OPEN_GL)
 					{
-						LOGGER.warn("Changing RawVK' rendering engine to [" + EDhApiRenderingEngine.OPEN_GL + "] to allow for Iris rendering.");
+						LOGGER.warn("Changing RawVK's rendering engine to [" + EDhApiRenderingEngine.OPEN_GL + "] to allow for Iris rendering.");
 					}
 				}
 			}

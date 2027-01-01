@@ -173,7 +173,7 @@ public class GLProxy
 					+ " and discovered this GPU doesn't meet the OpenGL requirements. Sorry I couldn't tell you sooner :(\n" +
 					"Additional info:\n" + supportedVersionInfo;
 				IMinecraftClientWrapper MC = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
-				MC.crashMinecraft(errorMessage, new UnsupportedOperationException("Distant Horizon OpenGL requirements not met"));
+				MC.crashMinecraft(errorMessage, new UnsupportedOperationException("RawVK OpenGL requirements not met"));
 			}
 		}
 	 	LOGGER.info("minecraftGlCapabilities:\n" + this.versionInfoToString());

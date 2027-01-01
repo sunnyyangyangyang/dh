@@ -202,7 +202,7 @@ public class DependencySetup implements IDependencySetup
 		EDhApiRenderingApi mcRenderApi = MinecraftRenderWrapper.INSTANCE.getMcRenderingApi();
 		if (mcRenderApi != renderDefinition.getRenderApi())
 		{
-			String message = "The rendering definition ["+renderDefinition.getName()+"]-["+renderDefinition.getRenderApi().name()+"] cannot be used since it's API doesn't match what Minecraft is currently set to use: ["+mcRenderApi.name()+"]. Please either change Minecraft's rendering API or RawVK'.";
+			String message = "The rendering definition ["+renderDefinition.getName()+"]-["+renderDefinition.getRenderApi().name()+"] cannot be used since it's API doesn't match what Minecraft is currently set to use: ["+mcRenderApi.name()+"]. Please either change Minecraft's rendering API or RawVK's.";
 			return CompletableFuture.completedFuture(message);
 		}
 		
