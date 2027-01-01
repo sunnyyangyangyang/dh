@@ -812,7 +812,12 @@ public final class RawVkGpuMesher
 			}
 			long blockPointer = arenaPointer + (long) allocatedBlock.startWord * 4L;
 			MemoryUtil.memCopy(packPointer, blockPointer, (long) totalWords * 4L);
-			if (LOAD_TIMING) { long now = System.nanoTime(); tAlloc = now - tPhase; tPhase = now; }
+			if (LOAD_TIMING)
+			{
+				long now = System.nanoTime();
+				tAlloc = now - tPhase;
+				tPhase = now;
+			}
 			if (LOAD_TIMING)
 			{
 				long now = System.nanoTime();

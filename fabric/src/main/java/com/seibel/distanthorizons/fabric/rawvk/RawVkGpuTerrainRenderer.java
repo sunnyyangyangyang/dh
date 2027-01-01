@@ -3088,7 +3088,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					{
 						long childPos = DhSectionPos.getChildByIndex(pos, k);
 						if (tree.tryGetNode(childPos) != null) missTreeKids++;
-						if (this.sceneNodeByPos.containsKey(childPos)) missSceneKids++;
+						if (this.sceneNodeByPos.containsKey(childPos))
+						{
+							missSceneKids++;
+						}
 					}
 					long missParentPos = DhSectionPos.getParentPos(pos);
 					LOGGER.warn("[rawvk] scene validate: node missing pos=" + DhSectionPos.toString(pos)
@@ -3180,17 +3183,26 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		int extraNodes = 0;
 		for (long pos : this.sceneNodeByPos.keySet())
 		{
-			if (!collectorPositions.contains(pos)) extraNodes++;
+			if (!collectorPositions.contains(pos))
+			{
+				extraNodes++;
+			}
 		}
 		int rootMismatches = 0;
 		if (collectorRootCount != this.sceneRootCount) rootMismatches = Math.abs(collectorRootCount - this.sceneRootCount);
 		else
 		{
 			LongOpenHashSet actualRootPositions = new LongOpenHashSet();
-			for (int i = 0; i < this.sceneRootCount; i++) actualRootPositions.add(this.sceneNodePositions[this.sceneRoots[i]]);
+			for (int i = 0; i < this.sceneRootCount; i++)
+			{
+				actualRootPositions.add(this.sceneNodePositions[this.sceneRoots[i]]);
+			}
 			for (int i = 0; i < collectorRootCount; i++)
 			{
-				if (!actualRootPositions.contains(collector.nodePositions[collectorRoots[i]])) rootMismatches++;
+				if (!actualRootPositions.contains(collector.nodePositions[collectorRoots[i]]))
+				{
+					rootMismatches++;
+				}
 			}
 		}
 		LOGGER.info("[rawvk] scene validate: collectorNodes=" + collector.nodeCount + " canonicalNodes=" + this.sceneNodeUsedCount
@@ -4233,7 +4245,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				if (this.meshCountsBuffer != null) { this.meshCountsBuffer.destroy(); this.meshCountsBuffer = null; }
 				if (this.meshSlabHandleBuffer != null) { this.meshSlabHandleBuffer.destroy(); this.meshSlabHandleBuffer = null; }
 				RawVkGpuMesher.releaseInputArena();
-				if (this.meshInputArenaBuffer != null) { this.meshInputArenaBuffer.destroy(); this.meshInputArenaBuffer = null; }
+				if (this.meshInputArenaBuffer != null)
+				{
+					this.meshInputArenaBuffer.destroy();
+					this.meshInputArenaBuffer = null;
+				}
 				for (RawVkDeviceBuffer slab : this.meshSlabs)
 				{
 					if (slab != null) { try { slab.destroy(); } catch (Throwable ignored) { } }
