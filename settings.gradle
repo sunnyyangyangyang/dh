@@ -19,6 +19,15 @@ If you still need help with compiling, please read the Readme.md
 
 
 def loadVersionProperties() {
+    // Historical MC version order for the Manifold preprocessor symbols used by
+    // `//#if MC_VER ...` blocks in source. Only 26.4.1 is buildable now, but the
+    // old version constants must stay defined so those conditionals evaluate.
+    def preprocessorVersions = [
+        "1.7.10", "1.12.2", "1.16.5", "1.17.1", "1.18.2", "1.19.2", "1.19.4",
+        "1.20.1", "1.20.2", "1.20.4", "1.20.6",
+        "1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.8", "1.21.9", "1.21.10", "1.21.11",
+        "26.1.2", "26.2.0", "26.3.0", "26.4.1",
+    ]
     def mcVers = fileTree("versionProperties").files.collect { it.name.replaceAll("\\.properties", "") }
         .sort { a, b ->
             def aParts = a.tokenize('.'); def bParts = b.tokenize('.')
@@ -35,7 +44,7 @@ def loadVersionProperties() {
     def mcIndex = mcVers.indexOf(mcVersion)
 
     if (mcIndex == -1) {
-        def defaultVersion = "1.20.1"
+        def defaultVersion = "26.4.1"
         println "No mcVer set or invalid. Defaulting to ${defaultVersion}."
         println "Tip: Use -PmcVer=\"${defaultVersion}\" to set the MC version."
         mcVersion = defaultVersion
@@ -51,7 +60,8 @@ def loadVersionProperties() {
 
     props.each { key, value -> gradle.ext.set(key, value) }
     gradle.ext.mcVers = mcVers
-    gradle.ext.mcIndex = mcIndex
+    gradle.ext.preprocessorVersions = preprocessorVersions
+    gradle.ext.mcIndex = preprocessorVersions.indexOf(mcVersion)
 }
 loadVersionProperties()
 

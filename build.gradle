@@ -28,7 +28,7 @@ forgix {
     autoRun = (loaderCount > 1);
 
     // merged jars are named in the format: 
-    // "DistantHorizons-3.0.1-b-dev-26.1-fabric-neoforge.jar"
+    // "DistantHorizons-3.0.1-b-dev-26.4.1-fabric.jar"
     archiveClassifier = modLoaders
 }
 

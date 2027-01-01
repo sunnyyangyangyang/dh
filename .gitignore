@@ -25,10 +25,6 @@ hs_err_pid*
 
 **/src/generated/
 Merged/
-# Folder created by the buildAll scripts
-buildAllJars/
-_buildAllJars/
-_buildWorkers/
 
 relocate_natives/.venv/
 relocate_natives/__pycache__/

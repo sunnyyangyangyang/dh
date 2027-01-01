@@ -41,16 +41,8 @@ dependencies {
 	// Lithium
     addMod("maven.modrinth:lithium:${rootProject.lithium_version}", rootProject.enable_lithium)
     
-    // Iris
-    if (rootProject.mcVer != "26.3.0"
-        && rootProject.mcVer != "26.4.1") // TODO remove once Iris has a stable release
-    {
-        addMod("maven.modrinth:iris:${rootProject.iris_version}", rootProject.enable_iris)
-    }
-    else
-    {
-        dependencies { compileOnly(files('../tempLibJars/iris-fabric-1.12.0-snapshot+mc26.3-local.jar')) }
-    }
+    // Iris (26.4.1 uses the local snapshot jar)
+    dependencies { compileOnly(files('../tempLibJars/iris-fabric-1.12.0-snapshot+mc26.3-local.jar')) }
     
     // BCLib
     addMod("com.github.quiqueck:BCLib:${rootProject.bclib_version}", rootProject.enable_bclib)

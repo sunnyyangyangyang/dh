@@ -37,12 +37,9 @@ Guidelines: [translations.md](translations.md)
 
 <br>
 
-## Switching Versions
+## Supported Version
 
-To switch between different Minecraft versions, change `mcVer=1.?` in the `gradle.properties` file.
-
-If running in an IDE, to ensure the IDE noticed the version change, run any gradle command to refresh gradle.\
-In IntelliJ, you will also need to do a gradle sync if it didn't happen automatically.
+This fork targets Minecraft 26.4.1 on Fabric only.
 
 <br>
 
@@ -55,17 +52,15 @@ From the command line:
 1. `git clone --recurse-submodules https://gitlab.com/distant-horizons-team/distant-horizons.git`
 2. `cd distant-horizons`
 3. `./gradlew assemble`
-5. The compiled jar file will be in the folder `\build\libs`
+5. The compiled jar file will be in the folder `fabric/build/libs`
 
 From the File Explorer:
 1. Download and extract the project zip
 2. Download the core from https://gitlab.com/distant-horizons-team/distant-horizons-core and extract into a folder called `coreSubProjects`
 3. Open command prompt/terminal in the project folder
 4. Run the commands: `./gradlew assemble`
-6. The compiled jar file will be in the folder `\build\libs`
+6. The compiled jar file will be in the folder `fabric/build/libs`
 
->Note: You can add the argument `-PmcVer=?` to tell gradle to build a selected MC version instead of having to modify the `gradle.properties` file.\
-> For example: `./gradlew assemble -PmcVer=1.18.2`
 
 <br>
 
@@ -73,14 +68,10 @@ From the File Explorer:
 
 Run the standalone jar: `./gradlew run` <br>
 Build the standalone jar: `./gradlew core:build` <br>
-Only build Fabric: `./gradlew fabric:assemble` or `./gradlew fabric:build` <br>
-Only build Forge: `./gradlew forge:assemble` or `./gradlew forge:build` <br>
+Build Fabric: `./gradlew fabric:assemble` or `./gradlew fabric:build` <br>
 Run the Fabric client (for debugging): `./gradlew fabric:runClient` <br>
-Run the Forge client (for debugging): `./gradlew forge:runClient` <br>
 Delete all compiled code: `./gradlew clean` <br>
 Refresh local dependencies: `./gradlew --refresh-dependencies`
-
-To build all versions: `./buildAll`
 
 <br>
 
