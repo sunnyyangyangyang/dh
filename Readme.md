@@ -8,8 +8,18 @@ RawVK is a Vulkan-first fork of [Distant Horizons](https://gitlab.com/distant-ho
 
 - Minecraft 26.4.1 with Fabric
 - Java 25
-- A modern Vulkan GPU/driver supporting the rawvk renderer feature set
 - [Slang](https://github.com/shader-slang/slang) compiler (`slangc`) to build the shaders
+- A modern Vulkan GPU/driver that exposes all required extensions/features below
+
+> [!WARNING]
+> RawVK targets a modern Vulkan 2026-era baseline and has **no fallback path** for drivers that lack these requirements.
+> The following Vulkan extensions and features are hard requirements (`RawVkFeatureSets.REQUIRED`):
+>
+> - **Extensions:** `VK_EXT_descriptor_heap`, `VK_EXT_mesh_shader`, `VK_KHR_maintenance5`, `VK_KHR_dynamic_rendering`, `VK_KHR_shader_untyped_pointers`
+> - **Features:** `bufferDeviceAddress` (Vulkan 1.2), `shaderUntypedPointers`, `descriptorHeap`, `meshShader`, `taskShader`
+> - **GPU-driven culling additionally relies on Vulkan 1.2 descriptor-indexing features:** `descriptorIndexing`, `shaderSampledImageArrayDynamicIndexing`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `drawIndirectCount`
+>
+> If your GPU or driver does not expose these (for example, an older Vulkan driver without `VK_EXT_descriptor_heap`), RawVK will not run. Check your driver's Vulkan support before installing.
 
 ## Building
 
