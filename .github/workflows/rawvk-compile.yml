@@ -31,13 +31,16 @@ jobs:
           java-version: '25'
       - name: Install Slang
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
           import io, json, os, shutil, tarfile, urllib.request, zipfile
           is_win = os.environ.get("RUNNER_OS") == "Windows"
           req = urllib.request.Request(
               "https://api.github.com/repos/shader-slang/slang/releases/latest",
-              headers={"User-Agent": "rawvk-ci"})
+              headers={"User-Agent": "rawvk-ci",
+                       "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"]})
           rel = json.load(urllib.request.urlopen(req))
           want_os = "windows" if is_win else "linux"
           candidates = []
