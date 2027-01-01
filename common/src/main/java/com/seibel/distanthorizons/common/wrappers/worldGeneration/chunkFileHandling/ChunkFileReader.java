@@ -256,7 +256,7 @@ public class ChunkFileReader implements AutoCloseable
 						boolean isShutdownException = ExceptionUtil.isShutdownException(actualThrowable);
 						if (!isShutdownException)
 						{
-							CHUNK_LOAD_LOGGER.warn("DistantHorizons: Couldn't load or make chunk ["+chunkPos+"], error: ["+actualThrowable.getMessage()+"].", actualThrowable);
+							CHUNK_LOAD_LOGGER.warn("RawVK: Couldn't load or make chunk ["+chunkPos+"], error: ["+actualThrowable.getMessage()+"].", actualThrowable);
 						}
 						
 						return null;
@@ -299,7 +299,7 @@ public class ChunkFileReader implements AutoCloseable
 				if (!WORLD_OPTIMIZATION_ERROR_LOGGED_REF.getAndSet(true))
 				{
 					CHUNK_LOAD_LOGGER.error(
-						"DistantHorizons: couldn't load or make chunk at [" + chunkPos + "]." +
+						"RawVK: couldn't load or make chunk at [" + chunkPos + "]." +
 							"Please try optimizing your world to fix this issue. \n" +
 							"World optimization can be done from the singleplayer world selection screen. \n" +
 							"This error will only be logged once. \n" +
@@ -308,8 +308,8 @@ public class ChunkFileReader implements AutoCloseable
 					
 					if (MC_CLIENT != null)
 					{
-						MC_CLIENT.sendChatMessage(MinecraftTextFormat.ORANGE + "Distant Horizons: World Import Error." + MinecraftTextFormat.CLEAR_FORMATTING);
-						MC_CLIENT.sendChatMessage("Distant Horizons couldn't load or make the chunk at [" + chunkPos + "],");
+						MC_CLIENT.sendChatMessage(MinecraftTextFormat.ORANGE + "RawVK: World Import Error." + MinecraftTextFormat.CLEAR_FORMATTING);
+						MC_CLIENT.sendChatMessage("RawVK couldn't load or make the chunk at [" + chunkPos + "],");
 						MC_CLIENT.sendChatMessage("pre-existing chunks may not appear in LODs.");
 						MC_CLIENT.sendChatMessage("Please try optimizing your world to fix this issue.");
 						MC_CLIENT.sendChatMessage("World optimization can be done from the singleplayer world selection screen.");

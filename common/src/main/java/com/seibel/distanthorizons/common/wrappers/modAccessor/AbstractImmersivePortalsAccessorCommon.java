@@ -97,8 +97,8 @@ public abstract class AbstractImmersivePortalsAccessorCommon extends AbstractImm
 			mixinWarningLogged = true;
 			
 			String message =
-				MinecraftTextFormat.ORANGE + "Distant Horizons: Immersive Portals Mixin Fail." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
-					"Distant Horizons' mixin into Immersive Portals\n" +
+				MinecraftTextFormat.ORANGE + "RawVK: Immersive Portals Mixin Fail." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
+					"RawVK' mixin into Immersive Portals\n" +
 					"hasn't run, Disant Horizons rendering may\n" +
 					"fail or look corrupted.\n";
 			ClientApi.INSTANCE.queueSlowChatMessage(message);

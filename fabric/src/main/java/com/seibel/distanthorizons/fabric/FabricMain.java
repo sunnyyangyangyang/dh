@@ -114,8 +114,8 @@ public class FabricMain extends AbstractModInitializer implements ClientModIniti
 					NativeDialogUtil.showDialog(ModInfo.READABLE_NAME, indiumMissingMessage, "ok", "error");
 					
 					IMinecraftClientWrapper mc = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
-					String errorMessage = "loading Distant Horizons. Distant Horizons requires Indium in order to run with Sodium.";
-					String exceptionError = "Distant Horizons conditional mod Exception";
+					String errorMessage = "loading RawVK. RawVK requires Indium in order to run with Sodium.";
+					String exceptionError = "RawVK conditional mod Exception";
 					mc.crashMinecraft(errorMessage, new Exception(exceptionError));
 				}
 			}

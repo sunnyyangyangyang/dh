@@ -1,108 +1,41 @@
-# <img src="https://gitlab.com/distant-horizons-team/distant-horizons-core/-/raw/main/_Misc%20Files/logo%20files/new/SVG/Distant-Horizons.svg" height="128px"> 
-_See farther without turning your game into a slide show._
+# <img src="icon.png" width="128" height="128" alt="RawVK icon">
 
-<br>
+# RawVK
 
-# What is Distant Horizons?
+RawVK is a Vulkan-first fork of [Distant Horizons](https://gitlab.com/distant-horizons-team/distant-horizons) for Minecraft 26.4.1 on Fabric. It adds a raw Vulkan LOD terrain renderer (Linux-first, modern Vulkan feature set) on top of Distant Horizons' level-of-detail terrain system.
 
-Distant Horizons is a mod which implements a [Level of Detail](https://en.wikipedia.org/wiki/Level_of_detail_(computer_graphics)) system to Minecraft.\
-This allows for far greater render distances without harming performance by gradually lowering the quality of distant terrain.
+## Requirements
 
-Below is a video demonstrating the system:
+- Minecraft 26.4.1 with Fabric
+- Java 25
+- A modern Vulkan GPU/driver supporting the rawvk renderer feature set
+- [Slang](https://github.com/shader-slang/slang) compiler (`slangc`) to build the shaders
 
-<a href="https://youtu.be/SxQdbtjGEsc" target="_blank">![Distant Horizons - Alpha 2.0](https://i.ytimg.com/vi/SxQdbtjGEsc/hqdefault.jpg)</a>
+## Building
 
-## Translations
+1. Clone the repository including submodules:
+   `git clone --recurse-submodules https://github.com/sunnyyangyangyang/dh.git`
+2. Build the Fabric jar:
+   `./gradlew fabric:build -PdhSlangc=/path/to/slangc`
+   (or `./gradlew fabric:assemble -PdhSlangc=/path/to/slangc`)
+3. The compiled jar file will be in `fabric/build/libs`.
 
-[![Crowdin](https://badges.crowdin.net/distant-horizons/localized.svg)](https://crowdin.com/project/distant-horizons)\
-Crowdin Project: [Distant Horizons](https://crowdin.com/project/distant-horizons)\
-Guidelines: [translations.md](translations.md)
-<br>
+To run the development client:
+`./gradlew fabric:runClient -PdhSlangc=/path/to/slangc`
 
-## Source Code Installation
+## Credits
 
-### Prerequisites
+- **Distant Horizons** — original project by James Seibel and contributors: https://gitlab.com/distant-horizons-team/distant-horizons
+- **Logo** — cube logo by Pankakes, licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); see [LICENSE-LOGOS.txt](LICENSE-LOGOS.txt). Used unmodified.
 
-* A Java Development Kit (JDK) for Java 25 (recommended) or newer. <br>
-  Visit https://www.oracle.com/java/technologies/downloads/ for installers.
-* Git or someway to clone git projects. <br> 
-  Visit https://git-scm.com/ for installers.
-* (Not required) Any Java IDE with plugins that support Manifold, for example IntelliJ IDEA.
+## License
 
-**If using IntelliJ:**
-1. Install the Manifold plugin
-   - https://plugins.jetbrains.com/plugin/10057-manifold-ij
-2. Open IDEA and import the build.gradle
-3. Refresh the Gradle project in IDEA if required
-
-<br>
-
-## Supported Version
-
-This fork targets Minecraft 26.4.1 on Fabric only.
-
-<br>
-
-## Compiling
-
-Prerequisites:
-- JDK 25 or newer
-
-From the command line:
-1. `git clone --recurse-submodules https://gitlab.com/distant-horizons-team/distant-horizons.git`
-2. `cd distant-horizons`
-3. `./gradlew assemble`
-5. The compiled jar file will be in the folder `fabric/build/libs`
-
-From the File Explorer:
-1. Download and extract the project zip
-2. Download the core from https://gitlab.com/distant-horizons-team/distant-horizons-core and extract into a folder called `coreSubProjects`
-3. Open command prompt/terminal in the project folder
-4. Run the commands: `./gradlew assemble`
-6. The compiled jar file will be in the folder `fabric/build/libs`
-
-
-<br>
-
-## Other commands
-
-Run the standalone jar: `./gradlew run` <br>
-Build the standalone jar: `./gradlew core:build` <br>
-Build Fabric: `./gradlew fabric:assemble` or `./gradlew fabric:build` <br>
-Run the Fabric client (for debugging): `./gradlew fabric:runClient` <br>
-Delete all compiled code: `./gradlew clean` <br>
-Refresh local dependencies: `./gradlew --refresh-dependencies`
-
-<br>
+RawVK is released under GPL-3.0-only. Upstream Distant Horizons code remains under LGPL-3.0 as noted in the source file headers. See [LICENSE.txt](LICENSE.txt), [LICENSE.LESSER.txt](LICENSE.LESSER.txt), [LICENSE-LOGOS.txt](LICENSE-LOGOS.txt), and [NOTICE](NOTICE).
 
 ## Open Source Libraries
 
-Forgix (To merge multiple mod versions into one jar) [_Formerly_ [_DHJarMerger_](https://github.com/Ran-helo/DHJarMerger)]\
-https://github.com/PacifistMC/Forgix
-
-LZ4 for Java (data compression)\
-https://github.com/lz4/lz4-java
-
-NightConfig for JSON & TOML (config handling)\
-https://github.com/TheElectronWill/night-config
-
-SVG Salamander for SVG support (not being used atm)\
-https://github.com/blackears/svgSalamander
-
-sqlite-jdbc\
-https://github.com/xerial/sqlite-jdbc
-
-
-## Acknowledgements
-
-Distant Horizons has been graciously provided an open source license for <a href="https://www.yourkit.com/java/profiler/">YourKit Java Profiler</a>.  
-
-> <img src="https://www.yourkit.com/images/yklogo.png">
->
-> YourKit supports open source projects with innovative and intelligent tools
-for monitoring and profiling Java and .NET applications.
-YourKit is the creator of <a href="https://www.yourkit.com/java/profiler/">YourKit Java Profiler</a>,
-<a href="https://www.yourkit.com/dotnet-profiler/">YourKit .NET Profiler</a>,
-and <a href="https://www.yourkit.com/youmonitor/">YourKit YouMonitor</a>.
-
-
+Forgix (to merge mod jars) https://github.com/PacifistMC/Forgix  
+LZ4 for Java (data compression) https://github.com/lz4/lz4-java  
+NightConfig for JSON & TOML (config handling) https://github.com/TheElectronWill/night-config  
+SVG Salamander for SVG support (not currently used) https://github.com/blackears/svgSalamander  
+sqlite-jdbc https://github.com/xerial/sqlite-jdbc

@@ -515,7 +515,7 @@ public class MinecraftClientWrapper extends AbstractMinecraftSharedWrapper imple
 	
 	public void disableVanillaClouds()
 	{
-		LOGGER.info("Disabling vanilla clouds... This is done to prevent vanilla clouds from rendering on top of Distant Horizons LODs.");
+		LOGGER.info("Disabling vanilla clouds... This is done to prevent vanilla clouds from rendering on top of RawVK LODs.");
 		
 		#if MC_VER <= MC_1_7_10
 		MINECRAFT.gameSettings.clouds = false;
@@ -530,7 +530,7 @@ public class MinecraftClientWrapper extends AbstractMinecraftSharedWrapper imple
 	
 	public void disableVanillaChunkFadeIn()
 	{
-		String message = "Disabling vanilla chunk fade in... This is done to prevent vanilla chunks from flashing on the Distant Horizons boarder when moving (which is distracting).";
+		String message = "Disabling vanilla chunk fade in... This is done to prevent vanilla chunks from flashing on the RawVK boarder when moving (which is distracting).";
 		
 		#if MC_VER <= MC_1_21_10
 		// chunk fade in was added MC 1.21.11
@@ -543,7 +543,7 @@ public class MinecraftClientWrapper extends AbstractMinecraftSharedWrapper imple
 	
 	public void disableFabulousTransparency()
 	{
-		String reasoning = "This is done to fix vanilla chunks (specifically water blocks) not fading into Distant Horizons LODs when DH's 'Vanilla Fade' option is enabled.";
+		String reasoning = "This is done to fix vanilla chunks (specifically water blocks) not fading into RawVK LODs when DH's 'Vanilla Fade' option is enabled.";
 		
 		#if MC_VER <= MC_1_12_2
 		// fabulous graphics was added in MC 1.16

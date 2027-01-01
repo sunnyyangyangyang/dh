@@ -270,7 +270,7 @@ public final class DhChunkGenerator implements IChunkGenerator
 		if (!this.unsafeThreadingRecorded && !future.isDone())
 		{
 			LOGGER.warn(
-				"Unsafe MultiThreading in Distant Horizons Chunk Generator. \n" +
+				"Unsafe MultiThreading in RawVK Chunk Generator. \n" +
 					"This can happen if world generation is run on one of Minecraft's thread pools " +
 					"instead of the thread DH provided. \n" +
 					"This can likely be ignored, however if world generator crashes occur " +

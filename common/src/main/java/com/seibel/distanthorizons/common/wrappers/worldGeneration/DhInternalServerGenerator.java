@@ -322,7 +322,7 @@ public class DhInternalServerGenerator
 											|| throwableMessage.contains("Unloaded chunk");
 										if (!isShutdownException)
 										{
-											CHUNK_LOAD_LOGGER.warn("DistantHorizons: Couldn't load chunk [" + chunkPos + "] from server, error: [" + throwableMessage + "].", actualThrowable);
+											CHUNK_LOAD_LOGGER.warn("RawVK: Couldn't load chunk [" + chunkPos + "] from server, error: [" + throwableMessage + "].", actualThrowable);
 										}
 									}
 								});
@@ -489,7 +489,7 @@ public class DhInternalServerGenerator
 			if (Config.Common.Logging.Warning.showSlowWorldGenSettingWarnings.get())
 			{
 				String message =
-					MinecraftTextFormat.ORANGE + "Distant Horizons: slow world gen." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
+					MinecraftTextFormat.ORANGE + "RawVK: slow world gen." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
 						c2meWarning;
 				ClientApi.INSTANCE.queueSlowChatMessage(message);
 			}

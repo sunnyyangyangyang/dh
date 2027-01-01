@@ -174,7 +174,7 @@ public class DependencySetup implements IDependencySetup
 		// crash if an invalid API is set
 		if (!validApi)
 		{
-			String message = "The Distant Horizons rendering engine ["+renderingApiEnum+"] is not supported with this Minecraft config, reverting to ["+ EDhApiRenderingEngine.AUTO+"].";
+			String message = "The RawVK rendering engine ["+renderingApiEnum+"] is not supported with this Minecraft config, reverting to ["+ EDhApiRenderingEngine.AUTO+"].";
 			Config.Client.Advanced.Graphics.Experimental.renderingEngine.set(EDhApiRenderingEngine.AUTO);
 			return CompletableFuture.completedFuture(message);
 		}
@@ -202,7 +202,7 @@ public class DependencySetup implements IDependencySetup
 		EDhApiRenderingApi mcRenderApi = MinecraftRenderWrapper.INSTANCE.getMcRenderingApi();
 		if (mcRenderApi != renderDefinition.getRenderApi())
 		{
-			String message = "The rendering definition ["+renderDefinition.getName()+"]-["+renderDefinition.getRenderApi().name()+"] cannot be used since it's API doesn't match what Minecraft is currently set to use: ["+mcRenderApi.name()+"]. Please either change Minecraft's rendering API or Distant Horizons'.";
+			String message = "The rendering definition ["+renderDefinition.getName()+"]-["+renderDefinition.getRenderApi().name()+"] cannot be used since it's API doesn't match what Minecraft is currently set to use: ["+mcRenderApi.name()+"]. Please either change Minecraft's rendering API or RawVK'.";
 			return CompletableFuture.completedFuture(message);
 		}
 		

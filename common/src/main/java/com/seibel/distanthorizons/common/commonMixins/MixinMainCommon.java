@@ -20,7 +20,7 @@ public class MixinMainCommon
 		
 		if (EPlatform.get() != EPlatform.WINDOWS)
 		{
-			LOGGER.debug("Distant Horizons is unable to inject Render Doc on OS ["+EPlatform.get().name()+"]");
+			LOGGER.debug("RawVK is unable to inject Render Doc on OS ["+EPlatform.get().name()+"]");
 			return;
 		}
 		
@@ -30,7 +30,7 @@ public class MixinMainCommon
 		try
 		{
 			System.load(renderDocDllPath);
-			LOGGER.info("Distant Horizons has successfully injected Render Doc for debugging.");
+			LOGGER.info("RawVK has successfully injected Render Doc for debugging.");
 		}
 		catch (Throwable e) // UnsatisfiedLinkError is likely what will be thrown if the DLL is missing
 		{

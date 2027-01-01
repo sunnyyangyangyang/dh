@@ -78,7 +78,7 @@ public class GLProxy
 		
 		if (irisPresent)
 		{
-			LOGGER.info("Iris detected, Distant Horizons OpenGL error logging won't be sent in the chat due to Iris throwing known (harmless) OpenGL errors. This is a bug with Iris, not Distant Horizons.");
+			LOGGER.info("Iris detected, RawVK OpenGL error logging won't be sent in the chat due to Iris throwing known (harmless) OpenGL errors. This is a bug with Iris, not RawVK.");
 		}
 	}
 	
@@ -309,7 +309,7 @@ public class GLProxy
 		if (onlyLogOnce)
 		{
 			errorMessage += " This message will only be logged once.";
-			errorMessage += " Note: Distant Horizons will catch and log OpenGL errors from other mods, not just DH itself; if everything is rendering correctly these errors can probably be ignored.";
+			errorMessage += " Note: RawVK will catch and log OpenGL errors from other mods, not just DH itself; if everything is rendering correctly these errors can probably be ignored.";
 		}
 		
 		

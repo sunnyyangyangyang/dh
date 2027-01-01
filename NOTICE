@@ -1,0 +1,12 @@
+RawVK — a modified fork of Distant Horizons.
+
+RawVK is distributed under the GNU General Public License version 3 only (GPL-3.0-only).
+Distant Horizons is Copyright (C) James Seibel and contributors, licensed under the
+GNU Lesser General Public License version 3 (LGPL-3.0-only). Existing source-file
+copyright and license notices are left unchanged.
+
+Per LGPLv3 section 4, this distribution is accompanied by copies of the GNU General
+Public License v3 (LICENSE.txt) and the GNU Lesser General Public License v3
+(LICENSE.LESSER.txt).
+
+Upstream project: https://gitlab.com/distant-horizons-team/distant-horizons

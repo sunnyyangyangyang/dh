@@ -5,7 +5,7 @@
             "min_inclusive": 64,
             "max_inclusive": 90000
         },
-        "description": "Distant Horizons",
+        "description": "RawVK",
         "min_format": 64,
         "max_format": 90000
     }

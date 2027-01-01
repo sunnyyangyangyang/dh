@@ -363,7 +363,7 @@ public abstract class AbstractModInitializer
 		IModChecker modChecker = SingletonInjector.INSTANCE.get(IModChecker.class);
 		IVersionConstants versionConstants = SingletonInjector.INSTANCE.get(IVersionConstants.class);
 		
-		String startingString = "Partially Incompatible Distant Horizons mod detected: ";
+		String startingString = "Partially Incompatible RawVK mod detected: ";
 		
 		
 		
@@ -380,12 +380,12 @@ public abstract class AbstractModInitializer
 			if (showChatWarnings)
 			{
 				String message =
-					MinecraftTextFormat.ORANGE + "Distant Horizons: Alex's Cave detected." + MinecraftTextFormat.CLEAR_FORMATTING +
+					MinecraftTextFormat.ORANGE + "RawVK: Alex's Cave detected." + MinecraftTextFormat.CLEAR_FORMATTING +
 								"You may have to change Alex's config for DH to render. ";
 				ClientApi.INSTANCE.queueSlowChatMessage(message);
 			}
 			
-			LOGGER.warn(startingString + "[Alex's Caves] may require some config changes in order to render Distant Horizons correctly.");
+			LOGGER.warn(startingString + "[Alex's Caves] may require some config changes in order to render RawVK correctly.");
 		}
 		//endregion
 		
@@ -410,7 +410,7 @@ public abstract class AbstractModInitializer
 			if (showChatWarnings)
 			{
 				String message =
-					MinecraftTextFormat.ORANGE + "Distant Horizons: WWOO detected." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
+					MinecraftTextFormat.ORANGE + "RawVK: WWOO detected." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
 								wwooWarning;
 				ClientApi.INSTANCE.queueSlowChatMessage(message);
 			}
@@ -447,7 +447,7 @@ public abstract class AbstractModInitializer
 			if (showChatWarnings)
 			{
 				String message =
-					MinecraftTextFormat.ORANGE + "Distant Horizons: Chunky detected." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
+					MinecraftTextFormat.ORANGE + "RawVK: Chunky detected." + MinecraftTextFormat.CLEAR_FORMATTING + "\n" +
 								chunkyWarning;
 				ClientApi.INSTANCE.queueSlowChatMessage(message);
 			}
@@ -489,8 +489,8 @@ public abstract class AbstractModInitializer
 				NativeDialogUtil.showDialog(ModInfo.READABLE_NAME, irisUnsupportedMessage, "ok", "error");
 				
 				IMinecraftClientWrapper mc = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
-				String errorMessage = "loading Distant Horizons. "+irisUnsupportedMessage;
-				String exceptionError = "Distant Horizons conditional mod config Exception";
+				String errorMessage = "loading RawVK. "+irisUnsupportedMessage;
+				String exceptionError = "RawVK conditional mod config Exception";
 				mc.crashMinecraft(errorMessage, new Exception(exceptionError));
 			}
 			#endif
@@ -519,8 +519,8 @@ public abstract class AbstractModInitializer
 					NativeDialogUtil.showDialog(ModInfo.READABLE_NAME, irisUnsupportedMessage, "ok", "error");
 					
 					IMinecraftClientWrapper mc = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
-					String errorMessage = "loading Distant Horizons. "+irisUnsupportedMessage;
-					String exceptionError = "Distant Horizons conditional mod config Exception";
+					String errorMessage = "loading RawVK. "+irisUnsupportedMessage;
+					String exceptionError = "RawVK conditional mod config Exception";
 					mc.crashMinecraft(errorMessage, new Exception(exceptionError));
 				}
 				else if (renderEngine == EDhApiRenderingEngine.AUTO)
@@ -530,7 +530,7 @@ public abstract class AbstractModInitializer
 					EDhApiRenderingEngine recommendedEngine = versionConstants.getDefaultRenderingEngine();
 					if (recommendedEngine != EDhApiRenderingEngine.OPEN_GL)
 					{
-						LOGGER.warn("Changing Distant Horizons' rendering engine to [" + EDhApiRenderingEngine.OPEN_GL + "] to allow for Iris rendering.");
+						LOGGER.warn("Changing RawVK' rendering engine to [" + EDhApiRenderingEngine.OPEN_GL + "] to allow for Iris rendering.");
 					}
 				}
 			}

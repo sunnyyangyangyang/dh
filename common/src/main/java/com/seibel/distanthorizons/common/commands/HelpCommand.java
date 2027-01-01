@@ -18,7 +18,7 @@ public class HelpCommand extends AbstractDhCommand
 	{
 		StringBuilder help = new StringBuilder();
 		
-		help.append("Distant Horizons commands:\n");
+		help.append("RawVK commands:\n");
 		help.append("§e/dh help§r - Show this command summary.\n");
 		help.append("  Shape: /dh help\n");
 		help.append("\n");
@@ -27,7 +27,7 @@ public class HelpCommand extends AbstractDhCommand
 		help.append("  Config key names can be viewed with /help dh config.\n");
 		help.append("  Use /dh config <name> without a value for the entry description and current value.\n");
 		help.append("\n");
-		help.append("§e/dh debug§r - Print Distant Horizons debug/F3 information.\n");
+		help.append("§e/dh debug§r - Print RawVK debug/F3 information.\n");
 		help.append("  Shape: /dh debug\n");
 		help.append("\n");
 		help.append("§e/dh pregen status§r - Show current pregeneration progress.\n");

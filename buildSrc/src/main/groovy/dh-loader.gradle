@@ -148,7 +148,8 @@ if (isNotCommonProject) {
     }
 
     jar {
-        from "LICENSE.txt"
+        // LICENSE*.txt are already packaged from coreSubProjects/core resources;
+        // NOTICE is added by processResources so remapped/shadow jars include it too.
         manifest {
             attributes(
                 'Implementation-Title': rootProject.mod_name,
@@ -560,6 +561,8 @@ if (isNotCommonProject) {
 
 if (isNotCommonProject) {
     processResources {
+        from rootProject.file("NOTICE")
+
         def resourceTargets = [
             "build_info.json",
             "fabric.mod.json",
