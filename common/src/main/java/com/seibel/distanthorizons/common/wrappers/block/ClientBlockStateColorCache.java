@@ -863,7 +863,9 @@ public class ClientBlockStateColorCache
 						BLOCK_STATES_THAT_NEED_LEVEL.add(this.blockState);
 						#else
 						// only display the error once per block/biome type to reduce log spam
-						if (!BROKEN_BLOCK_STATES.contains(this.blockState))
+						// (and never permanently blacklist a block because of a failure during early load,
+						// before the client level/biome registry is available)
+						if (Minecraft.getInstance().level != null && !BROKEN_BLOCK_STATES.contains(this.blockState))
 						{
 							LOGGER.warn("Failed to get block color for block: [" + this.blockState + "] and biome: [" + biomeWrapper + "] at pos: " + blockPos + ". Error: [" + e.getMessage() + "]. Note: future errors for this block/biome will be ignored.", e);
 							BROKEN_BLOCK_STATES.add(this.blockState);
