@@ -52,23 +52,34 @@ jobs:
           java-version: '25'
       - name: Install Slang
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
           import io, json, os, shutil, tarfile, urllib.request, zipfile
           is_win = os.environ.get("RUNNER_OS") == "Windows"
           req = urllib.request.Request(
               "https://api.github.com/repos/shader-slang/slang/releases/latest",
-              headers={"User-Agent": "rawvk-ci"})
+              headers={"User-Agent": "rawvk-ci",
+                       "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"]})
           rel = json.load(urllib.request.urlopen(req))
           want_os = "windows" if is_win else "linux"
           candidates = []
           for a in rel.get("assets", []):
               name = a["name"].lower()
-              if want_os in name and "arm" not in name and ("x86_64" in name or "64" in name):
-                  if name.endswith(".zip") or name.endswith(".tar.gz"):
-                      candidates.append(a)
+              if want_os not in name or "x86_64" not in name or "debug-info" in name:
+                  continue
+              if not (name.endswith(".zip") or name.endswith(".tar.gz")):
+                  continue
+              candidates.append(a)
           if not candidates:
               raise SystemExit("no suitable Slang asset in " + rel.get("tag_name", "?"))
+          # Prefer the plain archive over debug-info/glibc variants.
+          candidates.sort(key=lambda a: (
+              "glibc" in a["name"].lower(),
+              not a["name"].lower().endswith(".zip" if is_win else ".tar.gz"),
+              len(a["name"]),
+          ))
           asset = candidates[0]
           data = urllib.request.urlopen(urllib.request.Request(asset["browser_download_url"],
               headers={"User-Agent": "rawvk-ci"})).read()
@@ -100,7 +111,7 @@ jobs:
           exe = os.path.join(dest, "bin", "slangc.exe" if is_win else "slangc")
           os.chmod(exe, 0o755)
           with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write("SLANGC=" + exe.replace("\\", "/") + "\n")
+              env.write("SLANGC=" + os.path.abspath(exe).replace("\\", "/") + "\n")
           PY
       - name: Build Fabric jar
         shell: bash
