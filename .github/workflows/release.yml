@@ -1,0 +1,150 @@
+name: Release Build
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  release-gate:
+    # Publish only when mod_version in gradle.properties changes relative to the first parent.
+    # Works for both direct pushes to main and merge commits (HEAD^1 is the previous main).
+    runs-on: ubuntu-latest
+    outputs:
+      should-release: ${{ steps.check.outputs.should }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          old=""
+          if git rev-parse --verify -q HEAD^1 >/dev/null; then
+            old=$(git show HEAD^1:gradle.properties | sed -n 's/^mod_version=//p' | head -n1 | tr -d '\r')
+          fi
+          new=$(sed -n 's/^mod_version=//p' gradle.properties | head -n1 | tr -d '\r')
+          echo "old_version=${old:-<none>} new_version=${new:-<none>}"
+          if [ -n "$new" ] && [ "$new" != "$old" ]; then
+            echo "should=true" >> "$GITHUB_OUTPUT"
+            echo "version=$new" >> "$GITHUB_OUTPUT"
+            echo "mod_version bump detected ($old -> $new) - release will be published"
+          else
+            echo "should=false" >> "$GITHUB_OUTPUT"
+            echo "No mod_version bump - skipping release build"
+          fi
+
+  build:
+    needs: release-gate
+    if: needs.release-gate.outputs.should-release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Slang
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import io, json, os, shutil, tarfile, urllib.request, zipfile
+          is_win = os.environ.get("RUNNER_OS") == "Windows"
+          req = urllib.request.Request(
+              "https://api.github.com/repos/shader-slang/slang/releases/latest",
+              headers={"User-Agent": "rawvk-ci"})
+          rel = json.load(urllib.request.urlopen(req))
+          want_os = "windows" if is_win else "linux"
+          candidates = []
+          for a in rel.get("assets", []):
+              name = a["name"].lower()
+              if want_os in name and "arm" not in name and ("x86_64" in name or "64" in name):
+                  if name.endswith(".zip") or name.endswith(".tar.gz"):
+                      candidates.append(a)
+          if not candidates:
+              raise SystemExit("no suitable Slang asset in " + rel.get("tag_name", "?"))
+          asset = candidates[0]
+          data = urllib.request.urlopen(urllib.request.Request(asset["browser_download_url"],
+              headers={"User-Agent": "rawvk-ci"})).read()
+          tmp = "/tmp/slang-dl"
+          shutil.rmtree(tmp, ignore_errors=True)
+          os.makedirs(tmp)
+          arc = os.path.join(tmp, "slang-archive")
+          open(arc, "wb").write(data)
+          out = os.path.join(tmp, "x")
+          os.makedirs(out)
+          if arc.endswith(".zip"):
+              zipfile.ZipFile(arc).extractall(out)
+          else:
+              tarfile.open(arc).extractall(out)
+          found = None
+          for root, dirs, files in os.walk(out):
+              for f in files:
+                  if f == ("slangc.exe" if is_win else "slangc"):
+                      found = os.path.join(root, f)
+                      break
+              if found: break
+          if not found:
+              raise SystemExit("slangc not found in archive")
+          root = os.path.dirname(os.path.dirname(found))
+          dest = os.path.join("tools", "slangc", "2026.21")
+          shutil.rmtree(dest, ignore_errors=True)
+          os.makedirs(os.path.dirname(dest), exist_ok=True)
+          shutil.copytree(root, dest)
+          exe = os.path.join(dest, "bin", "slangc.exe" if is_win else "slangc")
+          os.chmod(exe, 0o755)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write("SLANGC=" + exe.replace("\\", "/") + "\n")
+          PY
+      - name: Build Fabric jar
+        shell: bash
+        run: ./gradlew :fabric:build -PdhSlangc="$SLANGC" --no-daemon
+      - name: Collect release jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          shopt -s nullglob
+          jars=(fabric/build/libs/RawVK-fabric-*.jar)
+          [ ${#jars[@]} -gt 0 ] || { echo 'No jars produced' >&2; exit 1; }
+          for j in "${jars[@]}"; do
+            case "$j" in
+              *-all.jar|*-dev.jar|*-sources.jar) ;;
+              *) cp "$j" release-artifacts/ ;;
+            esac
+          done
+          ls -la release-artifacts
+          [ -n "$(ls -A release-artifacts)" ] || { echo 'No release jar selected' >&2; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rawvk-release-jar
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  release:
+    needs: [ release-gate, build ]
+    if: needs.release-gate.outputs.should-release == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rawvk-release-jar
+          path: release-artifacts
+      - name: List release files
+        shell: bash
+        run: find release-artifacts -type f -maxdepth 2 | sort
+      - name: Publish GitHub release
+        uses: ncipollo/release-action@v1
+        with:
+          allowUpdates: true
+          tag: ${{ needs.release-gate.outputs.version }}
+          name: RawVK ${{ needs.release-gate.outputs.version }}
+          artifacts: release-artifacts/**
+          generateReleaseNotes: true
+          commit: ${{ github.sha }}
