@@ -79,6 +79,7 @@ import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderPropertiesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
+import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupProperties;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
@@ -152,6 +153,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
 	/** Optional HZB cull statistics (atomic counters in count buffer words 6..14); -Drawvk.hzbStats=true. */
 	private static final boolean HZB_STATS = Boolean.getBoolean("rawvk.hzbStats");
+	private static final boolean MESH_CULL_STATS = Boolean.getBoolean("rawvk.meshStats");
 	/** Log client frame gaps above the threshold with DH context (-Drawvk.frameSpikes=true). */
 	private static final boolean FRAME_SPIKE_LOG = Boolean.getBoolean("rawvk.frameSpikes");
 	private static final double FRAME_SPIKE_MS = Double.parseDouble(System.getProperty("rawvk.frameSpikeMs", "25"));
@@ -215,7 +217,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int CULL_PUSH_DATA_BYTES = 232;
 	private static final int HZB_PUSH_DATA_BYTES = 48;
 	private static final int MESH_PUSH_DATA_BYTES = 40;
-	private static final int TERRAIN_ROOT_BYTES = 224;
+	private static final int TERRAIN_ROOT_BYTES = 232;
 	private static final int MESH_THREADS_PER_JOB = 4096;
 	private static final int MESH_GROUPS_PER_JOB = MESH_THREADS_PER_JOB / 64;
 	private static final int MESH_RECORD_BYTES = 32;
@@ -380,6 +382,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int sceneHzbFrames = 0;
 	private final long[] hzbStatsTotals = new long[17];
 	private final long[] hzbQuadTotals = new long[3];
+	private long meshCulledQuads = 0L;
 	private int hzbStatsFrames = 0;
 	private int sceneTreeCenterX = Integer.MIN_VALUE;
 	private int sceneTreeCenterZ = Integer.MIN_VALUE;
@@ -607,6 +610,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					(long)MAX_ITEMS * INDIRECT_STRIDE, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
 			this.countBuffers[i] = RawVkHostBuffer.create(vk, physicalDevice,
 					128L, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+			MemoryUtil.memSet(this.countBuffers[i].mappedPointer(), 0, this.countBuffers[i].size());
 		}
 		for (int i = 0; i < SCENE_SLOTS; i++)
 		{
@@ -788,6 +792,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
 				int maxVerts;
 				int maxPrims;
+				int subgroupSize;
 				try (MemoryStack stack = MemoryStack.stackPush())
 				{
 					VkPhysicalDeviceMeshShaderPropertiesEXT props = VkPhysicalDeviceMeshShaderPropertiesEXT.calloc(stack).sType$Default();
@@ -795,11 +800,17 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, props2);
 					maxVerts = props.maxMeshOutputVertices();
 					maxPrims = props.maxMeshOutputPrimitives();
+					VkPhysicalDeviceSubgroupProperties subgroupProps = VkPhysicalDeviceSubgroupProperties.calloc(stack).sType$Default();
+					VkPhysicalDeviceProperties2 subgroupQuery = VkPhysicalDeviceProperties2.calloc(stack).sType$Default()
+							.pNext(subgroupProps.address());
+					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, subgroupQuery);
+					subgroupSize = subgroupProps.subgroupSize();
 				}
-				if (maxVerts < 128 || maxPrims < 64)
+				if (maxVerts < 128 || maxPrims < 64 || subgroupSize < 32)
 				{
 					LOGGER.warn("[rawvk] mesh shader path unavailable (maxMeshOutputVertices=" + maxVerts
-							+ ", maxMeshOutputPrimitives=" + maxPrims + ") using indexed path");
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSize=" + subgroupSize
+							+ ") using indexed path");
 				}
 				else
 				{
@@ -826,7 +837,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						MemoryUtil.memFree(meshSpv);
 					}
 					LOGGER.info("[rawvk] mesh shader terrain draw active (maxMeshOutputVertices=" + maxVerts
-							+ ", maxMeshOutputPrimitives=" + maxPrims + ")");
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSize=" + subgroupSize + ")");
 				}
 			}
 			catch (Throwable t)
@@ -1189,6 +1200,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						this.hzbQuadTotals[i] += MemoryUtil.memGetInt(countPtr + (long) (24 + i) * 4L) & 0xFFFFFFFFL;
 						MemoryUtil.memPutInt(countPtr + (long) (24 + i) * 4L, 0);
 					}
+					this.meshCulledQuads += MemoryUtil.memGetInt(countPtr + 27L * 4L) & 0xFFFFFFFFL;
+					MemoryUtil.memPutInt(countPtr + 27L * 4L, 0);
 					this.hzbStatsFrames++;
 				}
 				this.resourceHeap.reclaim(this.frameCounter);
@@ -1620,7 +1633,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						RawVkPushData.putHandle(root, 200, hSlabTable);
 						RawVkPushData.putHandle(root, 208, hIndirect);
 						root.putInt(216, passBase);
-						root.putInt(220, 0);
+						root.putInt(220, (MESH_CULL_STATS && HZB_STATS) ? 1 : 0);
+						RawVkPushData.putHandle(root, 224, hVisibleCount);
 						root.position(TERRAIN_ROOT_BYTES);
 						root.flip();
 						RawVkPushData.push(cmd, root);
@@ -3305,9 +3319,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				sb.append(" | quads=opaque:").append(this.hzbQuadTotals[0] / this.hzbStatsFrames)
 						.append(" nosa:").append(this.hzbQuadTotals[1] / this.hzbStatsFrames)
 						.append(" trans:").append(this.hzbQuadTotals[2] / this.hzbStatsFrames);
+				if (MESH_CULL_STATS)
+				{
+					sb.append(" | meshCulled:").append(this.meshCulledQuads / this.hzbStatsFrames);
+				}
 				LOGGER.info(sb.toString());
 				Arrays.fill(this.hzbStatsTotals, 0L);
 				Arrays.fill(this.hzbQuadTotals, 0L);
+				this.meshCulledQuads = 0L;
 				this.hzbStatsFrames = 0;
 			}
 		}
