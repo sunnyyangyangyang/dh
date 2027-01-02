@@ -3,16 +3,18 @@
 
 // Mesh-shader terrain path (VK_EXT_mesh_shader): replaces the vertex/index pull with
 // one thread per quad in a 32-quad workgroup (128 output vertices / 64 triangles).
+// Per-quad clip-space/sub-pixel culling compacts surviving quads with wave prefix counts.
 // The indirect draw command carries the DrawItem index in its 4th word (see dh_cull.slangh).
 struct TerrainVarying
 {
     float4 position : SV_Position;
     [[vk::location(0)]] float4 vertexColor;
-    [[vk::location(1)]] float3 vertexWorldPos;
-    [[vk::location(2)]] float3 vBlockPos;
-    // bits 0..2 normal index, 3..18 texture tile id, 19 model-uv flag; packing cuts mesh output bandwidth
+    // Texel-projected face UV when textureTileId != 0, block-local position when textureTileId == 0
+    // (the two uses are mutually exclusive in fragMain, so one float3 serves both).
+    [[vk::location(1)]] float3 vPosOrUv;
+    [[vk::location(2)]] float vViewDist;
+    // bits 0..2 normal index, 3..18 texture tile id, 19 model-uv flag
     [[vk::location(3)]] nointerpolation uint vPackedIds;
-    [[vk::location(4)]] float2 vModelUv;
 };
 
 static const float FLAT_MODEL_PULL = 0.001;
@@ -35,19 +37,13 @@ float2 TAAJitter(float2 coord, float w)
     return coord + offset;
 }
 
-TerrainVarying computeTerrainVertex(DhVertex vertex, int3 modelOffset, float4 lightMapColor)
+void computeTerrainPosition(DhVertex vertex, int3 modelOffset, out float3 vertexWorldPos, out float4 position)
 {
     float3 vPosition = vertex.position;
     uint meta = vertex.meta;
 
-    TerrainVarying o;
-    o.vBlockPos = vPosition;
-    o.vPackedIds = (vertex.normalIndex & 7u) | ((vertex.textureTileId & 0xFFFFu) << 3u)
-            | (((vertex.flags & DH_MODEL_UV_FLAG) != 0u ? 1u : 0u) << 19u);
-    o.vModelUv = vertex.modelUv;
-
     int3 relOffset = modelOffset - root.vertShared.uCorseCameraPos;
-    float3 vertexWorldPos = vPosition + (float3(relOffset) - root.vertShared.uFineCameraPos);
+    vertexWorldPos = vPosition + (float3(relOffset) - root.vertShared.uFineCameraPos);
     float vertexYPos = vPosition.y + root.vertShared.uWorldYOffset;
 
     uint mirco = (meta & 0xFF00u) >> 8u;
@@ -70,25 +66,48 @@ TerrainVarying computeTerrainVertex(DhVertex vertex, int3 modelOffset, float4 li
         }
     }
 
-    float4 vertexColor = float4(lightMapColor.xyz, 1.0);
-    if (root.vertShared.uIsWhiteWorld == 0)
-    {
-        vertexColor *= vertex.color;
-    }
-
     // keeps flat models from z-fighting with the block behind them
     if ((vertex.flags & DH_FLAT_NEAR_SIDE_FLAG) != 0u)
     {
         vertexWorldPos *= 1.0 - FLAT_MODEL_PULL;
     }
 
-    float4 position = mul(root.vertShared.uCombinedMatrix, float4(vertexWorldPos, 1.0));
+    position = mul(root.vertShared.uCombinedMatrix, float4(vertexWorldPos, 1.0));
     if (root.vertShared.uFrameMod8 >= 0.0)
     {
         position.xy = TAAJitter(position.xy, position.w);
     }
+}
 
-    o.vertexWorldPos = vertexWorldPos;
+TerrainVarying computeTerrainVertex(DhVertex vertex, int3 modelOffset, float4 lightMapColor)
+{
+    float3 vPosition = vertex.position;
+
+    TerrainVarying o;
+    o.vPackedIds = (vertex.normalIndex & 7u) | ((vertex.textureTileId & 0xFFFFu) << 3u)
+            | (((vertex.flags & DH_MODEL_UV_FLAG) != 0u ? 1u : 0u) << 19u);
+    if (vertex.textureTileId != 0u)
+    {
+        float2 uv = ((vertex.flags & DH_MODEL_UV_FLAG) != 0u)
+                ? vertex.modelUv : blockFaceUv(vertex.position, vertex.normalIndex);
+        o.vPosOrUv = float3(uv, 0.0);
+    }
+    else
+    {
+        o.vPosOrUv = vPosition;
+    }
+
+    float3 vertexWorldPos;
+    float4 position;
+    computeTerrainPosition(vertex, modelOffset, vertexWorldPos, position);
+
+    float4 vertexColor = float4(lightMapColor.xyz, 1.0);
+    if (root.vertShared.uIsWhiteWorld == 0)
+    {
+        vertexColor *= vertex.color;
+    }
+
+    o.vViewDist = length(vertexWorldPos);
     o.position = position;
     o.vertexColor = vertexColor;
     return o;
@@ -111,24 +130,86 @@ void meshMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
     uint quadCount = uint(item.minIndexCount.w) / 6u;
     uint groupBase = groupId.x * 32u;
     uint remaining = quadCount > groupBase ? min(32u, quadCount - groupBase) : 0u;
-    SetMeshOutputCounts(remaining * 4u, remaining * 2u);
     uint lane = groupThreadId.x;
-    if (lane >= remaining) return;
     uint quad = groupBase + lane;
-    uint baseVertex = lane * 4u;
-    // All four corners share one record and one lightmap sample: read them once per quad.
-    uint4 firstWords;
-    uint4 lastWords;
-    dh_readRecordSelect(recordSlot, int(quad), firstWords, lastWords);
+    bool keep = lane < remaining;
+    uint4 firstWords = uint4(0u, 0u, 0u, 0u);
+    uint4 lastWords = uint4(0u, 0u, 0u, 0u);
+    float4 clipPos[4];
+    if (keep)
+    {
+        dh_readRecordSelect(recordSlot, int(quad), firstWords, lastWords);
+        [unroll]
+        for (uint c = 0u; c < 4u; c++)
+        {
+            DhVertex vertex = dh_decodeVertexFromRecord(c, firstWords, lastWords);
+            float3 vertexWorldPos;
+            computeTerrainPosition(vertex, modelOffset, vertexWorldPos, clipPos[c]);
+        }
+        // Conservative per-quad visibility: keep any quad that crosses the camera/near
+        // plane, or whose screen bbox contains a pixel center inside the viewport.
+        bool anyBehind = false;
+        float2 ndcMin = float2(1e30, 1e30);
+        float2 ndcMax = float2(-1e30, -1e30);
+        [unroll]
+        for (uint c = 0u; c < 4u; c++)
+        {
+            float4 clip = clipPos[c];
+            if (!(clip.w > 1e-5) || !(clip.x == clip.x) || !(clip.y == clip.y) || !(clip.z == clip.z))
+            {
+                anyBehind = true;
+            }
+            else
+            {
+                float3 ndc = clip.xyz / clip.w;
+                ndcMin = min(ndcMin, ndc.xy);
+                ndcMax = max(ndcMax, ndc.xy);
+            }
+        }
+        if (!anyBehind)
+        {
+            bool outsideFrustum = ndcMax.x < -1.0 || ndcMin.x > 1.0
+                    || ndcMax.y < -1.0 || ndcMin.y > 1.0;
+            if (!outsideFrustum)
+            {
+                float2 viewSize = 1.0 / float2(root.vertShared.uInvViewWidth, root.vertShared.uInvViewHeight);
+                float2 pxMin = (ndcMin * 0.5 + 0.5) * viewSize;
+                float2 pxMax = (ndcMax * 0.5 + 0.5) * viewSize;
+                bool outsideView = pxMax.x < 0.0 || pxMax.y < 0.0
+                        || pxMin.x > viewSize.x || pxMin.y > viewSize.y;
+                float2 expandedMin = max(pxMin, float2(0.0, 0.0)) - 0.01;
+                float2 expandedMax = min(pxMax, viewSize) + 0.01;
+                float2 firstCenter = ceil(expandedMin - 0.5);
+                float2 lastCenter = floor(expandedMax - 0.5);
+                bool noPixelCenter = firstCenter.x > lastCenter.x || firstCenter.y > lastCenter.y;
+                keep = !outsideView && !noPixelCenter;
+            }
+            else
+            {
+                keep = false;
+            }
+        }
+    }
+    uint keepCount = WaveReadLaneFirst(WaveActiveCountBits(keep));
+    uint outSlot = WavePrefixCountBits(keep);
+    if (root.meshStatsEnabled != 0u && lane == 0u && keepCount < remaining)
+    {
+        DescriptorHandle<RWStructuredBuffer<uint>> meshStats =
+            (DescriptorHandle<RWStructuredBuffer<uint>>)root.meshStats;
+        InterlockedAdd((*meshStats)[27u], remaining - keepCount);
+    }
+    SetMeshOutputCounts(keepCount * 4u, keepCount * 2u);
+    if (!keep) return;
     float4 lightMapColor = dh_sampleLightMap(lastWords.w & 0xFFu);
+    uint base = outSlot * 4u;
+    [unroll]
     for (uint c = 0u; c < 4u; c++)
     {
         DhVertex vertex = dh_decodeVertexFromRecord(c, firstWords, lastWords);
-        verts[baseVertex + c] = computeTerrainVertex(vertex, modelOffset, lightMapColor);
+        verts[base + c] = computeTerrainVertex(vertex, modelOffset, lightMapColor);
     }
-    uint base = lane * 4u;
-    tris[lane * 2u + 0u] = uint3(base, base + 1u, base + 2u);
-    tris[lane * 2u + 1u] = uint3(base + 2u, base + 3u, base);
+    tris[outSlot * 2u + 0u] = uint3(base, base + 1u, base + 2u);
+    tris[outSlot * 2u + 1u] = uint3(base + 2u, base + 3u, base);
 }
 
 [shader("fragment")]
@@ -137,8 +218,6 @@ float4 fragMain(TerrainVarying input) : SV_Target
     uint textureTileId = (input.vPackedIds >> 3u) & 0xFFFFu;
     uint usesModelUv = (input.vPackedIds >> 19u) & 1u;
     uint normalIndex = input.vPackedIds & 7u;
-    float viewDist = length(input.vertexWorldPos);
-    float2 uvRaw = (usesModelUv != 0u) ? input.vModelUv : blockFaceUv(input.vBlockPos, normalIndex);
     return terrainFrag(input.vertexColor, input.position.xy, textureTileId, usesModelUv, normalIndex,
-            uvRaw, input.vBlockPos, viewDist);
+            input.vPosOrUv.xy, input.vPosOrUv, input.vViewDist);
 }
