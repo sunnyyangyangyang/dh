@@ -79,7 +79,6 @@ import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderPropertiesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
-import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupProperties;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
@@ -792,7 +791,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
 				int maxVerts;
 				int maxPrims;
-				int subgroupSize;
 				try (MemoryStack stack = MemoryStack.stackPush())
 				{
 					VkPhysicalDeviceMeshShaderPropertiesEXT props = VkPhysicalDeviceMeshShaderPropertiesEXT.calloc(stack).sType$Default();
@@ -800,17 +798,11 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, props2);
 					maxVerts = props.maxMeshOutputVertices();
 					maxPrims = props.maxMeshOutputPrimitives();
-					VkPhysicalDeviceSubgroupProperties subgroupProps = VkPhysicalDeviceSubgroupProperties.calloc(stack).sType$Default();
-					VkPhysicalDeviceProperties2 subgroupQuery = VkPhysicalDeviceProperties2.calloc(stack).sType$Default()
-							.pNext(subgroupProps.address());
-					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, subgroupQuery);
-					subgroupSize = subgroupProps.subgroupSize();
 				}
-				if (maxVerts < 128 || maxPrims < 64 || subgroupSize < 32)
+				if (maxVerts < 128 || maxPrims < 64)
 				{
 					LOGGER.warn("[rawvk] mesh shader path unavailable (maxMeshOutputVertices=" + maxVerts
-							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSize=" + subgroupSize
-							+ ") using indexed path");
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ") using indexed path");
 				}
 				else
 				{
@@ -837,7 +829,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						MemoryUtil.memFree(meshSpv);
 					}
 					LOGGER.info("[rawvk] mesh shader terrain draw active (maxMeshOutputVertices=" + maxVerts
-							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSize=" + subgroupSize + ")");
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ")");
 				}
 			}
 			catch (Throwable t)

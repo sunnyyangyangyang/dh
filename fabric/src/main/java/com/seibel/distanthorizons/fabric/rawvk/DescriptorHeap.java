@@ -133,10 +133,12 @@ public final class DescriptorHeap
 		this.reservedOffset = contentBytes;
 		this.reservedSize = minReserved;
 		long totalSize = contentBytes + minReserved;
-		if (samplerHeap ? totalSize > heapProperties.maxSamplerHeapSize : totalSize > heapProperties.maxResourceHeapSize)
+		long maxHeapSize = samplerHeap ? heapProperties.maxSamplerHeapSize : heapProperties.maxResourceHeapSize;
+		// VkDeviceSize is unsigned: RADV reports UINT64_MAX (unlimited), which is -1 as a signed long.
+		if (Long.compareUnsigned(totalSize, maxHeapSize) > 0)
 		{
 			throw new IllegalStateException("descriptor heap too large: " + totalSize + " bytes (device max "
-					+ (samplerHeap ? heapProperties.maxSamplerHeapSize : heapProperties.maxResourceHeapSize) + ")");
+					+ Long.toUnsignedString(maxHeapSize) + ")");
 		}
 		this.size = totalSize;
 		if (totalSize <= 0L)

@@ -19,6 +19,11 @@ struct TerrainVarying
 
 static const float FLAT_MODEL_PULL = 0.001;
 
+// Subgroup-size agnostic workgroup compaction state (no Wave intrinsics needed).
+groupshared uint gMeshKeep[32];
+groupshared uint gMeshOffset[32];
+groupshared uint gMeshKeepCount;
+
 static const float2 jitterOffsets[8] =
 {
     float2(0.125, -0.375),
@@ -190,8 +195,22 @@ void meshMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
             }
         }
     }
-    uint keepCount = WaveReadLaneFirst(WaveActiveCountBits(keep));
-    uint outSlot = WavePrefixCountBits(keep);
+    gMeshKeep[lane] = keep ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        uint sum = 0u;
+        [unroll]
+        for (uint i = 0u; i < 32u; i++)
+        {
+            gMeshOffset[i] = sum;
+            sum += gMeshKeep[i];
+        }
+        gMeshKeepCount = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint keepCount = gMeshKeepCount;
+    uint outSlot = gMeshOffset[lane];
     if (root.meshStatsEnabled != 0u && lane == 0u && keepCount < remaining)
     {
         DescriptorHandle<RWStructuredBuffer<uint>> meshStats =
