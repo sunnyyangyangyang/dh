@@ -145,8 +145,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final boolean LOD_SELECTION_ENABLED = !"false".equals(System.getProperty("rawvk.gpuLodSelect", "true"));
 	/** GPU meshing (compute quad generation) is on by default; -Drawvk.gpuMesh=false falls back to CPU ColumnRenderBufferBuilder. */
 	private static final boolean GPU_MESH_ENABLED = !"false".equals(System.getProperty("rawvk.gpuMesh", "true"));
-	/** VK_EXT_mesh_shader terrain draw path is opt-in; the indexed vertex path is faster on this GPU. */
-	private static final boolean MESH_SHADER_ENABLED = Boolean.getBoolean("rawvk.meshShader");
+	/** VK_EXT_mesh_shader terrain draw path (default on; -Drawvk.meshShader=false falls back to the indexed vertex path). */
+	private static final boolean MESH_SHADER_ENABLED = !"false".equalsIgnoreCase(System.getProperty("rawvk.meshShader", "true"));
 	/** Incremental GPU scene updates; -Drawvk.incrementalScene=false rebuilds the full scene on every change. */
 	private static final boolean INCREMENTAL_SCENE_ENABLED = !"false".equals(System.getProperty("rawvk.incrementalScene", "true"));
 	private static final boolean VALIDATE_SCENE = Boolean.getBoolean("rawvk.validateScene");
