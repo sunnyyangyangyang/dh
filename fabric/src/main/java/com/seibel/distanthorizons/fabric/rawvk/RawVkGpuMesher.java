@@ -153,6 +153,9 @@ public final class RawVkGpuMesher
 	public static final ConcurrentLinkedQueue<GpuMeshJob> PENDING = new ConcurrentLinkedQueue<>();
 	public static final ConcurrentLinkedQueue<CloseEvent> CLOSED = new ConcurrentLinkedQueue<>();
 	private static final ConcurrentHashMap<Long, GpuMeshJob> LATEST = new ConcurrentHashMap<>();
+	private static final ConcurrentHashMap<Long, Long> CLOSED_SEQUENCE = new ConcurrentHashMap<>();
+	private static final ReentrantReadWriteLock SCRATCH_LOCK = new ReentrantReadWriteLock();
+	private static final java.util.Set<BuilderScratch> SCRATCHES = ConcurrentHashMap.newKeySet();
 	private static final AtomicLong SEQUENCE = new AtomicLong();
 	private static final AtomicLong HANDLED_COUNT = new AtomicLong();
 	private static final AtomicLong FAILED_COUNT = new AtomicLong();
@@ -215,12 +218,28 @@ public final class RawVkGpuMesher
 				this.packBuffer = MemoryUtil.memAlloc(capacity * 4);
 				this.packPointer = MemoryUtil.memAddress(this.packBuffer);
 				this.packCapacityWords = capacity;
+				SCRATCHES.add(this);
 			}
 			return this.packPointer;
 		}
+
+		void release()
+		{
+			if (this.packBuffer != null)
+			{
+				MemoryUtil.memFree(this.packBuffer);
+				this.packBuffer = null;
+			}
+			this.packPointer = 0L;
+			this.packCapacityWords = 0;
+		}
 	}
 
-	private static final ThreadLocal<BuilderScratch> SCRATCH = ThreadLocal.withInitial(BuilderScratch::new);
+	private static final ThreadLocal<BuilderScratch> SCRATCH = ThreadLocal.withInitial(() -> {
+		BuilderScratch scratch = new BuilderScratch();
+		SCRATCHES.add(scratch);
+		return scratch;
+	});
 	private static final long INPUT_BLOCK_MIN_SPLIT_WORDS = 4096L;
 
 	private static final class WordSink
@@ -253,6 +272,19 @@ public final class RawVkGpuMesher
 
 	public static void releaseInputArena()
 	{
+		SCRATCH_LOCK.writeLock().lock();
+		try
+		{
+			for (BuilderScratch scratch : SCRATCHES)
+			{
+				scratch.release();
+			}
+			SCRATCHES.clear();
+		}
+		finally
+		{
+			SCRATCH_LOCK.writeLock().unlock();
+		}
 		INPUT_ARENA_LOCK.writeLock().lock();
 		try
 		{
@@ -406,7 +438,9 @@ public final class RawVkGpuMesher
 	/** called from LodRenderSection.close (any thread) */
 	public static void onSectionClosed(long pos)
 	{
-		CLOSED.add(new CloseEvent(pos, SEQUENCE.get()));
+		long sequence = SEQUENCE.incrementAndGet();
+		CLOSED_SEQUENCE.merge(pos, sequence, Math::max);
+		CLOSED.add(new CloseEvent(pos, sequence));
 	}
 
 	/** true if any pending work exists (for quick checks) */
@@ -466,6 +500,9 @@ public final class RawVkGpuMesher
 		InputBlock allocatedBlock = null;
 		ReentrantReadWriteLock.ReadLock arenaReadLock = INPUT_ARENA_LOCK.readLock();
 		boolean arenaReadLockHeld = false;
+		ReentrantReadWriteLock.ReadLock scratchReadLock = SCRATCH_LOCK.readLock();
+		scratchReadLock.lock();
+		long seq = SEQUENCE.incrementAndGet();
 		try
 		{
 			if (renderDefinition.getTerrainVertexFormat() != EDhApiTerrainVertexFormat.INDEXED_POS_TEXTURE_SIZE_COLORS_OFFSET_BLOCK_MATERIAL_META)
@@ -829,7 +866,17 @@ public final class RawVkGpuMesher
 				PACK_CALLS.incrementAndGet();
 				PACK_WORDS.addAndGet(totalWords);
 			}
-			long seq = SEQUENCE.incrementAndGet();
+			Long closedSeq = CLOSED_SEQUENCE.get(source.pos);
+			if (closedSeq != null && closedSeq >= seq)
+			{
+				releaseInputBlock(allocatedBlock, 0L);
+				allocatedBlock = null;
+				return true;
+			}
+			if (closedSeq != null)
+			{
+				CLOSED_SEQUENCE.remove(source.pos, closedSeq);
+			}
 			boolean hasNoSsao = drawModels && dataDetail == 0;
 			GpuMeshJob job = new GpuMeshJob(source.pos, seq, allocatedBlock, allocatedBlock.startWord,
 					totalWords, verticalSlices, hasNoSsao);
@@ -863,6 +910,7 @@ public final class RawVkGpuMesher
 			{
 				arenaReadLock.unlock();
 			}
+			scratchReadLock.unlock();
 		}
 	}
 
@@ -878,6 +926,7 @@ public final class RawVkGpuMesher
 	{
 		PENDING.clear();
 		CLOSED.clear();
+		CLOSED_SEQUENCE.clear();
 		LATEST.clear();
 	}
 }

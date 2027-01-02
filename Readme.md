@@ -20,6 +20,21 @@ RawVK is a Vulkan-first fork of [Distant Horizons](https://gitlab.com/distant-ho
 > - **GPU-driven culling additionally relies on Vulkan 1.2 descriptor-indexing features:** `descriptorIndexing`, `shaderSampledImageArrayDynamicIndexing`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `drawIndirectCount`
 >
 > If your GPU or driver does not expose these (for example, an older Vulkan driver without `VK_EXT_descriptor_heap`), RawVK will not run. Check your driver's Vulkan support before installing.
+>
+> The mesh-shader terrain path additionally locks its mesh stage to subgroup size 32 with `VK_EXT_subgroup_size_control`. If the device cannot lock a 32-lane subgroup on the mesh stage, the renderer falls back to the indexed vertex path.
+
+## Known issues
+
+### AMD RDNA2 integrated GPUs with RADV (native mesh shader path)
+
+On Linux with the RADV Mesa driver, AMD RDNA2 (GFX10.3) integrated GPUs can hang the graphics ring (`amdgpu: ring gfx_0.1.0 timeout`) and trigger a GPU reset when the native `VK_EXT_mesh_shader` terrain path is active. This was reproduced on a Radeon 610M (`RAPHAEL_MENDOCINO`) with Mesa 26.3.3; the reset can take down the desktop session (GNOME shell). The indexed vertex path works on the same hardware.
+
+Workarounds:
+
+- Launch with `-Drawvk.meshShader=false` to use the indexed vertex path.
+- Or render on a discrete GPU (for example NVIDIA; XMCL's NVIDIA offload selects it by default).
+
+No brand- or device-specific code fallback is added; RawVK only checks Vulkan capabilities.
 
 ## Building
 

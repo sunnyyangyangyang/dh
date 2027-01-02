@@ -79,7 +79,7 @@ import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderPropertiesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
-import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupSizeControlProperties;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfo;
@@ -91,6 +91,7 @@ import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineRenderingCreateInfoKHR;
 import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+import org.lwjgl.vulkan.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo;
 import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
 import org.lwjgl.vulkan.VkPushConstantRange;
@@ -247,8 +248,9 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private static final int MAX_RECORD_SLOTS = 8192;
 	// Static storage descriptors (~33) + one per mesh slab (MAX_SLABS) + retired-slab/model-table churn headroom.
 	private static final int HEAP_STORAGE_BUFFERS = RawVkGpuMesher.MAX_SLABS + 128;
-	// keep under the 1 MiB maxResourceHeapSize reported by RADV (3 passes * 4096 wrappers)
-	private static final int HEAP_SAMPLED_IMAGES = 3 * MAX_RECORD_SLOTS + 8;
+	// CPU fallback record textures only (GPU meshing uses storage-buffer records); keep the
+	// static reservation under a possible 1 MiB maxResourceHeapSize on RADV.
+	private static final int HEAP_SAMPLED_IMAGES = 3 * 4096 + 8;
 	private static final int HEAP_SAMPLERS = 16;
 
 	private static final IMinecraftClientWrapper MC_CLIENT = SingletonInjector.INSTANCE.get(IMinecraftClientWrapper.class);
@@ -347,6 +349,15 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private int sceneVersion = 0;
 	private int currentSceneSlot = 0;
 	private boolean sceneUsable = false;
+	private final HashSet<String> sceneLimitWarnings = new HashSet<>();
+
+	private void warnSceneLimit(String key, String message)
+	{
+		if (this.sceneLimitWarnings.add(key))
+		{
+			LOGGER.warn("[rawvk] GPU LOD scene limit exceeded (" + message + "); rendering partial scene");
+		}
+	}
 	private boolean sceneRebuiltOnce = false;
 	private int sceneNodeCount = 0;
 	private int sceneRootCount = 0;
@@ -457,6 +468,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	private final int[] meshSlotScratchPages = new int[MESH_SLOT_PAGES];
 	private final int[] slotPageAlloc = new int[RawVkGpuMesher.MAX_SLOTS * 3];
 	private boolean meshAllocFailLogged = false;
+	private boolean meshSlotFailLogged = false;
+	private boolean drawItemLimitWarned = false;
 	private RawVkHostBuffer meshCountsBuffer = null;
 	private final int[] meshFreeSlots = new int[RawVkGpuMesher.MAX_SLOTS];
 	private int meshFreeSlotCount = 0;
@@ -650,6 +663,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.meshPageAssigned = 0;
 		this.meshPagePeakAssigned = 0;
 		this.meshAllocFailLogged = false;
+		this.meshSlotFailLogged = false;
+		this.drawItemLimitWarned = false;
 		this.meshInputArenaBuffer = RawVkHostBuffer.create(vk, physicalDevice,
 				MESH_INPUT_ARENA_BYTES, VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		this.meshInputArenaHandle = this.resourceHeap.createStorageBuffer(vk,
@@ -792,7 +807,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				VkPhysicalDevice physicalDevice = RawVkRuntime.physicalDevice();
 				int maxVerts;
 				int maxPrims;
-				int subgroupSize;
+				int minSubgroup;
+				int maxSubgroup;
+				int subgroupStages;
+				boolean subgroupControl;
 				try (MemoryStack stack = MemoryStack.stackPush())
 				{
 					VkPhysicalDeviceMeshShaderPropertiesEXT props = VkPhysicalDeviceMeshShaderPropertiesEXT.calloc(stack).sType$Default();
@@ -800,16 +818,23 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, props2);
 					maxVerts = props.maxMeshOutputVertices();
 					maxPrims = props.maxMeshOutputPrimitives();
-					VkPhysicalDeviceSubgroupProperties subgroupProps = VkPhysicalDeviceSubgroupProperties.calloc(stack).sType$Default();
+					VkPhysicalDeviceSubgroupSizeControlProperties subgroupProps = VkPhysicalDeviceSubgroupSizeControlProperties.calloc(stack).sType$Default();
 					VkPhysicalDeviceProperties2 subgroupQuery = VkPhysicalDeviceProperties2.calloc(stack).sType$Default()
 							.pNext(subgroupProps.address());
 					VK12.vkGetPhysicalDeviceProperties2(physicalDevice, subgroupQuery);
-					subgroupSize = subgroupProps.subgroupSize();
+					minSubgroup = subgroupProps.minSubgroupSize();
+					maxSubgroup = subgroupProps.maxSubgroupSize();
+					subgroupStages = subgroupProps.requiredSubgroupSizeStages();
+					subgroupControl = RawVkFeatureSets.SUBGROUP_CONTROL.isSupported(physicalDevice);
 				}
-				if (maxVerts < 128 || maxPrims < 64 || subgroupSize < 32)
+				boolean subgroupLockable = subgroupControl && minSubgroup <= 32 && 32 <= maxSubgroup
+						&& (subgroupStages & EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT) != 0;
+				if (maxVerts < 128 || maxPrims < 64 || !subgroupLockable)
 				{
 					LOGGER.warn("[rawvk] mesh shader path unavailable (maxMeshOutputVertices=" + maxVerts
-							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSize=" + subgroupSize
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSizeControl=" + subgroupControl
+							+ ", minSubgroup=" + minSubgroup + ", maxSubgroup=" + maxSubgroup
+							+ ", meshStageSubgroupSize=" + ((subgroupStages & EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT) != 0)
 							+ ") using indexed path");
 				}
 				else
@@ -837,7 +862,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 						MemoryUtil.memFree(meshSpv);
 					}
 					LOGGER.info("[rawvk] mesh shader terrain draw active (maxMeshOutputVertices=" + maxVerts
-							+ ", maxMeshOutputPrimitives=" + maxPrims + ", subgroupSize=" + subgroupSize + ")");
+							+ ", maxMeshOutputPrimitives=" + maxPrims + ", requiredSubgroupSize=32)");
 				}
 			}
 			catch (Throwable t)
@@ -938,7 +963,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			var depthStencil = VkPipelineDepthStencilStateCreateInfo.calloc(stack)
 					.sType$Default()
 					.depthTestEnable(true)
-					.depthWriteEnable(true)
+					.depthWriteEnable(!transparent)
 					.depthCompareOp(VK12.VK_COMPARE_OP_GREATER)
 					.depthBoundsTestEnable(false)
 					.stencilTestEnable(false)
@@ -1001,8 +1026,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 	{
 		try (MemoryStack stack = MemoryStack.stackPush())
 		{
+			VkPipelineShaderStageRequiredSubgroupSizeCreateInfo requiredSubgroup = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo.calloc(stack)
+					.sType$Default()
+					.requiredSubgroupSize(32);
 			VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
-			stages.get(0).sType$Default().stage(EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT).module(module).pName(stack.UTF8("meshMain"));
+			stages.get(0).sType$Default().stage(EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT).module(module).pName(stack.UTF8("meshMain"))
+					.pNext(requiredSubgroup.address());
 			stages.get(1).sType$Default().stage(FRAGMENT_STAGE).module(module).pName(stack.UTF8("fragMain"));
 			var viewportState = VkPipelineViewportStateCreateInfo.calloc(stack)
 					.sType$Default()
@@ -1020,7 +1049,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			var depthStencil = VkPipelineDepthStencilStateCreateInfo.calloc(stack)
 					.sType$Default()
 					.depthTestEnable(true)
-					.depthWriteEnable(true)
+					.depthWriteEnable(!transparent)
 					.depthCompareOp(VK12.VK_COMPARE_OP_GREATER)
 					.depthBoundsTestEnable(false)
 					.stencilTestEnable(false)
@@ -1526,7 +1555,12 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							}
 							if (this.frameItemCount >= MAX_ITEMS)
 							{
-								throw new IllegalStateException("too many terrain draw items (" + MAX_ITEMS + ")");
+								if (!this.drawItemLimitWarned)
+								{
+									this.drawItemLimitWarned = true;
+									LOGGER.warn("[rawvk] terrain draw item limit reached (>" + MAX_ITEMS + "); skipping remaining items");
+								}
+								break;
 							}
 							int recordHandle = this.recordTextureCache.handle(heap, vk, recordTexture, recordView, frame);
 
@@ -1703,6 +1737,7 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		catch (Throwable t)
 		{
+			try { this.release(); } catch (Throwable ignored) { }
 			this.failed = true;
 			GPU_CULL_ACTIVE = false;
 			GPU_LOD_ACTIVE = false;
@@ -1823,6 +1858,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			}
 			RawVkGpuMesher.PENDING.poll();
 			int slot = this.allocMeshSlot();
+			if (slot < 0)
+			{
+				RawVkGpuMesher.PENDING.add(job);
+				if (!this.meshSlotFailLogged)
+				{
+					this.meshSlotFailLogged = true;
+					LOGGER.warn("[rawvk] GPU mesh slot limit reached (>" + RawVkGpuMesher.MAX_SLOTS + "); deferring mesh jobs");
+				}
+				break;
+			}
 			if (!this.allocateSlotPages(slot))
 			{
 				this.meshFreeSlots[this.meshFreeSlotCount++] = slot;
@@ -1956,7 +2001,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 			slot = this.meshNextSlot++;
 			if (slot >= RawVkGpuMesher.MAX_SLOTS)
 			{
-				throw new IllegalStateException("too many GPU mesh slots (>" + RawVkGpuMesher.MAX_SLOTS + ")");
+				this.meshNextSlot--;
+				return -1;
 			}
 		}
 		return slot;
@@ -2463,22 +2509,21 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				continue;
 			}
 			int rootIndex = collector.collect(root);
-			if (collector.overflow)
-			{
-				throw new IllegalStateException(collector.overflowReason);
-			}
 			if (rootIndex >= 0)
 			{
-				if (rootCount >= MAX_SCENE_ROOTS)
+				if (rootCount < MAX_SCENE_ROOTS)
 				{
-					throw new IllegalStateException("too many GPU LOD scene roots (>" + MAX_SCENE_ROOTS + ")");
+					rootSlots[rootCount++] = rootIndex;
 				}
-				rootSlots[rootCount++] = rootIndex;
+				else
+				{
+					this.warnSceneLimit("roots", "too many GPU LOD scene roots (>" + MAX_SCENE_ROOTS + ")");
+				}
 			}
 		}
 		if (collector.overflow)
 		{
-			throw new IllegalStateException(collector.overflowReason);
+			this.warnSceneLimit("collector", collector.overflowReason);
 		}
 
 		// geometry changed: the previous frame's HZB may no longer match the opaque scene
@@ -2698,6 +2743,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		if (created)
 		{
 			slot = this.allocSceneNodeSlot(pos);
+			if (slot < 0)
+			{
+				return false;
+			}
 		}
 		int base = slot * SCENE_NODE_WORDS;
 		int[] w = this.sceneNodeScratch;
@@ -2767,6 +2816,10 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 					}
 				}
 				int first = count > 0 ? this.allocWrapperRange(pass, count) : -1;
+				if (count > 0 && first < 0)
+				{
+					count = 0;
+				}
 				if (count > 0)
 				{
 					if (meshEntry != null)
@@ -2909,7 +2962,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			if (this.sceneNodeHighWater >= MAX_SCENE_NODES)
 			{
-				throw new IllegalStateException("too many GPU LOD scene nodes (> " + MAX_SCENE_NODES + ")");
+				this.warnSceneLimit("nodes", "too many GPU LOD scene nodes (> " + MAX_SCENE_NODES + ")");
+				return -1;
 			}
 			slot = this.sceneNodeHighWater++;
 		}
@@ -2963,11 +3017,14 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		{
 			if (index < 0)
 			{
-				if (this.sceneRootCount >= MAX_SCENE_ROOTS)
+				if (this.sceneRootCount < MAX_SCENE_ROOTS)
 				{
-					throw new IllegalStateException("too many GPU LOD scene roots (>" + MAX_SCENE_ROOTS + ")");
+					this.sceneRoots[this.sceneRootCount++] = slot;
 				}
-				this.sceneRoots[this.sceneRootCount++] = slot;
+				else
+				{
+					this.warnSceneLimit("roots", "too many GPU LOD scene roots (>" + MAX_SCENE_ROOTS + ")");
+				}
 			}
 		}
 		else if (index >= 0)
@@ -2999,7 +3056,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		if (this.sceneWrapperBump[pass] + count > MAX_RECORD_SLOTS)
 		{
-			throw new IllegalStateException("too many terrain wrappers for pass " + pass + " (> " + MAX_RECORD_SLOTS + ")");
+			this.warnSceneLimit("wrappers", "too many terrain wrappers for pass " + pass + " (> " + MAX_RECORD_SLOTS + ")");
+			return -1;
 		}
 		int start = this.sceneWrapperBump[pass];
 		this.sceneWrapperBump[pass] += count;
@@ -3681,10 +3739,6 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 				if (child != null)
 				{
 					childIndices[i] = this.collect(child);
-					if (this.overflow)
-					{
-						return -1;
-					}
 				}
 			}
 			boolean childrenCover = true;
@@ -3753,14 +3807,16 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							{
 								this.overflow = true;
 								this.overflowReason = "too many terrain wrappers for one pass (>" + MAX_RECORD_SLOTS + ")";
-								return -1;
 							}
-							int slot = first + count;
-							this.wrapperInts[pass][slot * 4] = 0x80000000 | meshEntry.slot;
-							this.wrapperInts[pass][slot * 4 + 1] = 0;
-							this.wrapperInts[pass][slot * 4 + 2] = 0;
-							this.wrapperInts[pass][slot * 4 + 3] = 0;
-							count++;
+							else
+							{
+								int slot = first + count;
+								this.wrapperInts[pass][slot * 4] = 0x80000000 | meshEntry.slot;
+								this.wrapperInts[pass][slot * 4 + 1] = 0;
+								this.wrapperInts[pass][slot * 4 + 2] = 0;
+								this.wrapperInts[pass][slot * 4 + 3] = 0;
+								count++;
+							}
 						}
 					}
 					else
@@ -3802,13 +3858,13 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 							{
 								this.overflow = true;
 								this.overflowReason = "terrain buffers use different index buffers (single IBO expected)";
-								return -1;
+								break;
 							}
 							if (first + count >= MAX_RECORD_SLOTS || first + count >= GPU_MAX_ITEMS_PER_PASS)
 							{
 								this.overflow = true;
 								this.overflowReason = "too many terrain wrappers for one pass (>" + MAX_RECORD_SLOTS + ")";
-								return -1;
+								break;
 							}
 							int slot = first + count;
 							this.wrapperInts[pass][slot * 4] = wrapper.indexCount;
@@ -4321,6 +4377,8 @@ public final class RawVkGpuTerrainRenderer implements IDhApiTerrainRenderer
 		this.meshPageAssigned = 0;
 		this.meshPagePeakAssigned = 0;
 		this.meshAllocFailLogged = false;
+		this.meshSlotFailLogged = false;
+		this.drawItemLimitWarned = false;
 		this.meshSlotsCounted = 0L;
 		this.meshCapHits = 0L;
 		this.meshOverflowRecords = 0L;

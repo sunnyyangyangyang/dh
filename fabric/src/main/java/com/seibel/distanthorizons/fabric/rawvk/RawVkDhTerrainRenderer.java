@@ -503,6 +503,7 @@ public final class RawVkDhTerrainRenderer implements IDhApiTerrainRenderer
 		}
 		catch (Throwable t)
 		{
+			try { this.release(); } catch (Throwable ignored) { }
 			this.failed = true;
 			LOGGER.error("[rawvk] raw terrain renderer failed, falling back to Blaze from next frame", t);
 		}
