@@ -88,6 +88,7 @@ public final class DescriptorHeap
 	private final long buffer;
 	private final long memory;
 	private final long deviceAddress;
+	private final long bufferBaseOffset;
 	private final long size;
 	private final long reservedOffset;
 	private final long reservedSize;
@@ -133,12 +134,16 @@ public final class DescriptorHeap
 		this.reservedOffset = contentBytes;
 		this.reservedSize = minReserved;
 		long totalSize = contentBytes + minReserved;
-		if (samplerHeap ? totalSize > heapProperties.maxSamplerHeapSize : totalSize > heapProperties.maxResourceHeapSize)
+		long maxHeapSize = samplerHeap ? heapProperties.maxSamplerHeapSize : heapProperties.maxResourceHeapSize;
+		// VkDeviceSize is unsigned: RADV reports UINT64_MAX (unlimited), which is -1 as a signed long.
+		if (Long.compareUnsigned(totalSize, maxHeapSize) > 0)
 		{
 			throw new IllegalStateException("descriptor heap too large: " + totalSize + " bytes (device max "
-					+ (samplerHeap ? heapProperties.maxSamplerHeapSize : heapProperties.maxResourceHeapSize) + ")");
+					+ Long.toUnsignedString(maxHeapSize) + ")");
 		}
 		this.size = totalSize;
+		long heapAlignment = Math.max(alignment, 1L);
+		long bufferAllocSize = totalSize + heapAlignment - 1L;
 		if (totalSize <= 0L)
 		{
 			throw new IllegalArgumentException("descriptor heap size must be positive: " + totalSize);
@@ -147,6 +152,7 @@ public final class DescriptorHeap
 		long heapBuffer = 0L;
 		long heapMemory = 0L;
 		long heapAddress = 0L;
+		long bufferBaseOffset = 0L;
 		long hostStagingBuffer = 0L;
 		long hostStagingMemory = 0L;
 		long hostStagingPointer = 0L;
@@ -158,7 +164,7 @@ public final class DescriptorHeap
 			// device-local descriptor heap; GPU reads descriptors straight from VRAM
 			VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
 					.sType$Default()
-					.size(totalSize)
+					.size(bufferAllocSize)
 					.usage(VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT
 							| VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
 							| EXTDescriptorHeap.VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT)
@@ -183,7 +189,9 @@ public final class DescriptorHeap
 			check(VK12.vkBindBufferMemory(device, heapBuffer, heapMemory, 0L), "vkBindBufferMemory(heap)");
 
 			var info = org.lwjgl.vulkan.VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(heapBuffer);
-			heapAddress = VK12.vkGetBufferDeviceAddress(device, info);
+			long rawAddress = VK12.vkGetBufferDeviceAddress(device, info);
+			heapAddress = align(rawAddress, heapAlignment);
+			bufferBaseOffset = heapAddress - rawAddress;
 
 			// host-visible coherent staging shadow: descriptor writes land here and are
 			// copied into the device-local heap only when something actually changed
@@ -228,6 +236,7 @@ public final class DescriptorHeap
 		this.buffer = heapBuffer;
 		this.memory = heapMemory;
 		this.deviceAddress = heapAddress;
+		this.bufferBaseOffset = bufferBaseOffset;
 		this.stagingBuffer = hostStagingBuffer;
 		this.stagingMemory = hostStagingMemory;
 		this.stagingPointer = hostStagingPointer;
@@ -448,7 +457,7 @@ public final class DescriptorHeap
 			for (int i = 0; i < merged.size(); i++)
 			{
 				ByteRange range = merged.get(i);
-				copies.get(i).srcOffset(range.offset).dstOffset(range.offset).size(range.length);
+				copies.get(i).srcOffset(range.offset).dstOffset(this.bufferBaseOffset + range.offset).size(range.length);
 			}
 			VK12.vkCmdCopyBuffer(commandBuffer, this.stagingBuffer, this.buffer, copies);
 
